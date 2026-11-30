@@ -116,6 +116,22 @@ pip install pysplashsurf
 ```
 Please see the [`README`](pysplashsurf/README.md) of the Python bindings for more details.
 
+### Optimizing for your CPU
+
+Binaries installed with `cargo install` or `pip` are built for a portable baseline of the target architecture.
+The most performance critical parts of the reconstruction (SPH kernel and level-set evaluation) still use AVX2+FMA (x86-64) or NEON (aarch64) instructions if the CPU supports them, because the matching code path is selected at runtime.
+If you want the compiler to optimize the remaining code for the CPU of your machine as well, you can opt in with `target-cpu=native`, e.g.:
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo install splashsurf
+```
+or, for the Python bindings, by building from source:
+```bash
+RUSTFLAGS="-C target-cpu=native" pip install --no-binary pysplashsurf pysplashsurf
+```
+The same works when building from a clone of this repository, e.g. `RUSTFLAGS="-C target-cpu=native" cargo build --release`.
+The gains are typically small (a few percent at most).
+Note that binaries built this way may crash with an "Illegal instruction" error on CPUs other than the one used for the build, so they should not be distributed.
+
 ## Usage
 
 ### Recommended settings

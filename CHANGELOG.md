@@ -2,7 +2,8 @@
 
 The following changes are present in the `main` branch of the repository and are not yet part of a release:
 
- - N/A
+ - All: Remove `-C target-cpu=native` from the default build configuration (`.cargo/config.toml`), so builds from this repository (e.g. Python wheels, conda packages) run on all CPUs of the target architecture. To optimize for the local CPU, set `RUSTFLAGS="-C target-cpu=native"` explicitly (#243)
+ - Lib: Run the AVX2 kernel test and benchmark based on runtime CPU feature detection instead of compile-time target features
 
 ## Version 0.14.1
 

@@ -199,9 +199,16 @@ pub fn grid_loop_neon(c: &mut Criterion) {
 #[allow(unreachable_code)]
 #[allow(unused_variables)]
 pub fn grid_loop_avx2(c: &mut Criterion) {
-    #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+    // Detect at runtime so that the benchmark also runs for builds without `-C target-cpu=native`
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
     {
-        println!("Skipping AVX2 benchmark because the target does not support AVX2 and FMA.");
+        println!("Skipping AVX2 benchmark because the CPU does not support AVX2 and FMA.");
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        println!("Skipping AVX2 benchmark because the target is not x86.");
         return;
     }
 
@@ -228,7 +235,7 @@ pub fn grid_loop_avx2(c: &mut Criterion) {
         params.levelset_grid
     };
 
-    #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         let avx_result = unsafe {
             let kernel = CubicSplineKernel::new(params.compact_support_radius);
@@ -264,7 +271,7 @@ pub fn grid_loop_avx2(c: &mut Criterion) {
     group.warm_up_time(Duration::from_secs(3));
     group.measurement_time(Duration::from_secs(20));
 
-    #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     unsafe {
         group.bench_function("grid_loop_avx2", |b| {
             b.iter(|| {

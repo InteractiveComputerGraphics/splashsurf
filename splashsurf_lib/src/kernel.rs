@@ -380,20 +380,18 @@ impl CubicSplineKernelAvxF32 {
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "avx2",
-        target_feature = "fma"
-    )),
+    not(any(target_arch = "x86_64", target_arch = "x86")),
     ignore = "Skipped on non-x86 targets"
 )]
 fn test_cubic_spline_kernel_avx() {
-    #[cfg(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "avx2",
-        target_feature = "fma"
-    ))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
+        // Detect at runtime so that the test also runs for builds without `-C target-cpu=native`
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            eprintln!("Skipping AVX kernel test because the CPU does not support AVX2 and FMA.");
+            return;
+        }
+
         #[cfg(target_arch = "x86")]
         use core::arch::x86::*;
         #[cfg(target_arch = "x86_64")]

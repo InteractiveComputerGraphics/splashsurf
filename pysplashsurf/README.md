@@ -23,6 +23,13 @@ This will add support for the `.bgeo` file extension to meshio, so that particle
 Meshio is also required for the `write_to_file` method from the bindings to work.
 The rest of the package, including the CLI, will still work even if meshio is not installed.
 
+The pre-built wheels are compiled for a portable baseline of each platform and select SIMD code paths (AVX2+FMA or NEON) at runtime.
+To additionally optimize the whole package for the CPU of your machine, you can build it from source with:
+```
+RUSTFLAGS="-C target-cpu=native" pip install --no-binary pysplashsurf pysplashsurf
+```
+Packages built this way may crash with an "Illegal instruction" error on other CPUs and should not be distributed.
+
 ## Usage
 pySplashsurf can either be used as a library in Python scripts or as a command line tool that provides the same interface as the original Rust [`splashsurf`](https://github.com/InteractiveComputerGraphics/splashsurf) CLI itself.
 
