@@ -914,7 +914,7 @@ pub fn density_grid_loop_neon<K: SymmetricKernel3d<f32>>(
         let particle_ys = vdupq_n_f32(p_i[1]);
         let particle_zs = vdupq_n_f32(p_i[2]);
 
-        // Function to evaluate kernel contribution of current particle to 8 grid points at once
+        // Function to evaluate kernel contribution of current particle to 4 grid points at once
         let evaluate_contribution =
             |k: usize, grid_xs: float32x4_t, grid_ys: float32x4_t| -> float32x4_t {
                 // Compute global k for 4 consecutive points
@@ -1338,6 +1338,10 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
         levelset_grid: Vec<R>,
         // Cache for indices
         index_cache: Vec<I>,
+        // Cache for edge to vertex mapping (sentinel value u32::MAX)
+        edge_to_vertex: Vec<u32>,
+        // Keeps track of the flattened edge indices that have been written to, for fast clearing
+        edge_to_vertex_clearing: Vec<usize>,
     }
 
     let workspace_tls = ThreadLocal::<RefCell<SubdomainWorkspace<I, R>>>::new();
@@ -1353,6 +1357,8 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
             subdomain_particle_densities,
             levelset_grid,
             index_cache,
+            edge_to_vertex,
+            edge_to_vertex_clearing,
         } = &mut *workspace;
 
         let flat_subdomain_idx: I = flat_subdomain_idx;
@@ -1465,7 +1471,14 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
 
         let mut exterior_vertex_edge_indices = Vec::new();
 
-        let mut edge_to_vertex = new_map();
+        let total_edges = mc_total_points.to_usize().unwrap() * 3;
+        if edge_to_vertex.len() < total_edges {
+            edge_to_vertex.resize(total_edges, u32::MAX);
+        }
+        for &idx in edge_to_vertex_clearing.iter() {
+            edge_to_vertex[idx] = u32::MAX;
+        }
+        edge_to_vertex_clearing.clear();
 
         let mut triangulate_cell = |flat_cell_idx: I| {
             let cell = mc_grid.try_unflatten_cell_index(flat_cell_idx).unwrap();
@@ -1495,7 +1508,14 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
                     let edge = cell
                         .global_edge_index_of(local_edge_index as usize)
                         .unwrap();
-                    let vertex_index = *edge_to_vertex.entry(edge).or_insert_with(|| {
+                    let flat_edge_idx = mc_grid
+                        .flatten_point_index(edge.origin())
+                        .to_usize()
+                        .unwrap()
+                        * 3
+                        + edge.axis().dim();
+                    let mut vertex_index = edge_to_vertex[flat_edge_idx];
+                    if vertex_index == u32::MAX {
                         // TODO: Nonlinear interpolation
 
                         let origin_coords = mc_grid.point_coordinates(edge.origin());
@@ -1520,7 +1540,9 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
                         let vertex_coords = interpolated_coords;
 
                         vertices.push(vertex_coords);
-                        let vertex_index = vertices.len() - 1;
+                        vertex_index = (vertices.len() - 1) as u32;
+                        edge_to_vertex[flat_edge_idx] = vertex_index;
+                        edge_to_vertex_clearing.push(flat_edge_idx);
 
                         let is_interior_vertex = !mc_grid.is_boundary_edge(&edge);
                         vertex_inside_count += is_interior_vertex as usize;
@@ -1534,11 +1556,9 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
                                 &edge,
                             ));
                         }
+                    }
 
-                        vertex_index
-                    });
-
-                    global_triangle[v_idx] = vertex_index;
+                    global_triangle[v_idx] = vertex_index as usize;
                 }
 
                 let all_tri_vertices_inside = global_triangle

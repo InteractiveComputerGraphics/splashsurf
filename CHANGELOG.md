@@ -4,6 +4,7 @@ The following changes are present in the `main` branch of the repository and are
 
  - All: Remove `-C target-cpu=native` from the default build configuration (`.cargo/config.toml`), so builds from this repository (e.g. Python wheels, conda packages) run on all CPUs of the target architecture. To optimize for the local CPU, set `RUSTFLAGS="-C target-cpu=native"` explicitly (#243)
  - Lib: Run the AVX2 kernel test and benchmark based on runtime CPU feature detection instead of compile-time target features
+ - Lib: Replace the hash map used for the edge to vertex mapping in the marching cubes triangulation of the subdomain-grid reconstruction with a reusable dense array (about 12-25% faster triangulation, 3-5% faster subdomain-grid reconstruction overall)
 
 ## Version 0.14.1
 
