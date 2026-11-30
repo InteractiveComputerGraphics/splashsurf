@@ -1684,122 +1684,206 @@ pub(crate) fn stitching<I: Index, R: Real>(
         .copied()
         .expect("there has to be at least one entry in the offset list");
 
-    let mut interior_vertices = vec![Vector3::<R>::zeros(); total_interior_vert_count];
-    let mut interior_triangles = vec![[0, 0, 0]; total_interior_tri_count];
+    // Upper bound for the number of (deduplicated) exterior vertices and exact number of exterior triangles
+    let (max_exterior_vert_count, exterior_tri_count) =
+        surface_patches.iter().fold((0, 0), |(verts, tris), patch| {
+            (
+                verts + (patch.vertices.len() - patch.vertex_inside_count),
+                tris + (patch.triangles.len() - patch.triangle_inside_count),
+            )
+        });
 
-    let mut exterior_vertices = Vec::new();
-    let mut exterior_triangles = Vec::new();
-    let mut exterior_vertex_mapping = new_map();
+    // Allocate the final storage up front: interior vertices/triangles of all patches come first
+    // (at the precomputed offsets), followed by the deduplicated exterior vertices and exterior triangles
+    let mut vertices = Vec::with_capacity(total_interior_vert_count + max_exterior_vert_count);
+    let mut triangles = Vec::with_capacity(total_interior_tri_count + exterior_tri_count);
+
+    // Mapping from local vertex indices of each patch to global vertex indices
+    let mut local_to_global_vertex_mappings: Vec<Vec<usize>> =
+        Vec::with_capacity(surface_patches.len());
 
     {
-        profile!("copy interior verts/tris and deduplicate exterior verts");
+        profile!("copy interior verts/tris");
 
-        if vert_and_tri_offsets.len() > 1 {
-            vert_and_tri_offsets
-                .windows(2)
-                .zip(surface_patches.iter())
-                .for_each(|(offsets, patch)| {
-                    if let [start_offsets, end_offsets] = offsets {
-                        let (start_verts, start_tris) = *start_offsets;
-                        let (end_verts, end_tris) = *end_offsets;
+        // Split the (uninitialized) interior storage into the disjoint chunks of the individual
+        // patches. This avoids initializing the large output buffers twice.
+        let mut vertex_chunks = Vec::with_capacity(surface_patches.len());
+        let mut triangle_chunks = Vec::with_capacity(surface_patches.len());
+        {
+            let mut remaining_vertices =
+                &mut vertices.spare_capacity_mut()[..total_interior_vert_count];
+            let mut remaining_triangles =
+                &mut triangles.spare_capacity_mut()[..total_interior_tri_count];
+            for patch in surface_patches.iter() {
+                let (chunk, rest) =
+                    std::mem::take(&mut remaining_vertices).split_at_mut(patch.vertex_inside_count);
+                vertex_chunks.push(chunk);
+                remaining_vertices = rest;
 
-                        let global_vertex_offset = start_verts;
+                let (chunk, rest) = std::mem::take(&mut remaining_triangles)
+                    .split_at_mut(patch.triangle_inside_count);
+                triangle_chunks.push(chunk);
+                remaining_triangles = rest;
+            }
+        }
 
-                        let mut local_to_global_vertex_mapping = vec![0; patch.vertices.len()];
+        // Copy the interior vertices and triangles of all patches in parallel
+        surface_patches
+            .par_iter()
+            .zip(vert_and_tri_offsets.par_iter())
+            .zip(vertex_chunks.into_par_iter())
+            .zip(triangle_chunks.into_par_iter())
+            .map(
+                |(((patch, &(global_vertex_offset, _)), out_verts), out_tris)| {
+                    // Entries of exterior vertices are filled in during deduplication below
+                    let mut local_to_global_vertex_mapping = vec![0; patch.vertices.len()];
 
-                        // Copy interior vertices
-                        {
-                            let out_verts = &mut interior_vertices[start_verts..end_verts];
+                    // Copy all interior vertices into global storage
+                    let mut verts_written = 0;
+                    patch
+                        .vertices
+                        .iter()
+                        .zip(patch.vertex_inside_flags.iter())
+                        .enumerate()
+                        // Skip all exterior vertices
+                        .filter_map(|(i, (v, is_interior))| is_interior.then_some((i, v)))
+                        .zip(out_verts.iter_mut())
+                        .for_each(|((old_local_idx, vert), out_vert)| {
+                            out_vert.write(*vert);
+                            local_to_global_vertex_mapping[old_local_idx] =
+                                global_vertex_offset + verts_written;
+                            verts_written += 1;
+                        });
 
-                            // Copy all interior vertices into global storage
-                            patch
-                                .vertices
-                                .iter()
-                                .zip(patch.vertex_inside_flags.iter())
-                                .enumerate()
-                                // Skip all exterior vertices
-                                .filter_map(|(i, (v, is_interior))| is_interior.then_some((i, v)))
-                                .enumerate()
-                                .for_each(|(new_local_idx, (old_local_idx, vert))| {
-                                    out_verts[new_local_idx] = *vert;
-                                    local_to_global_vertex_mapping[old_local_idx] =
-                                        global_vertex_offset + new_local_idx;
-                                });
-                        }
+                    // Copy all interior triangles into global storage (they only reference interior vertices)
+                    let mut tris_written = 0;
+                    patch
+                        .triangles
+                        .iter()
+                        .zip(patch.triangle_inside_flags.iter())
+                        // Skip all exterior triangles
+                        .filter_map(|(tri, is_interior)| is_interior.then_some(tri))
+                        .zip(out_tris.iter_mut())
+                        .for_each(|(tri, out_tri)| {
+                            out_tri.write(
+                                tri.map(|local_vert| local_to_global_vertex_mapping[local_vert]),
+                            );
+                            tris_written += 1;
+                        });
 
-                        // Copy interior triangles
-                        {
-                            let out_tris = &mut interior_triangles[start_tris..end_tris];
+                    // Required for soundness of `set_len` below: every slot has to be initialized
+                    assert_eq!(verts_written, out_verts.len());
+                    assert_eq!(tris_written, out_tris.len());
 
-                            // Copy all interior triangle into global storage
-                            patch
-                                .triangles
-                                .iter()
-                                .zip(patch.triangle_inside_flags.iter())
-                                // Skip all exterior triangles
-                                .filter_map(|(tri, is_interior)| is_interior.then_some(tri))
-                                // Count only the interior triangles
-                                .enumerate()
-                                .for_each(|(tri_idx, tri)| {
-                                    out_tris[tri_idx] = [
-                                        local_to_global_vertex_mapping[tri[0]],
-                                        local_to_global_vertex_mapping[tri[1]],
-                                        local_to_global_vertex_mapping[tri[2]],
-                                    ];
-                                });
-                        }
+                    local_to_global_vertex_mapping
+                },
+            )
+            .collect_into_vec(&mut local_to_global_vertex_mappings);
 
-                        // Insert & deduplicate exterior vertices
-                        {
-                            patch
-                                .vertices
-                                .iter()
-                                .zip(patch.vertex_inside_flags.iter())
-                                .enumerate()
-                                // Skip all interior vertices
-                                .filter_map(|(i, (v, is_interior))| {
-                                    (!is_interior).then_some((i, v))
-                                })
-                                // For each exterior vertex there is a corresponding globalized edge index
-                                .zip(patch.exterior_vertex_edge_indices.iter())
-                                .for_each(|((old_local_idx, vert), edge_index)| {
-                                    let global_index = *exterior_vertex_mapping
-                                        .entry(*edge_index)
-                                        .or_insert_with(|| {
-                                            // Exterior vertices will come after all interior vertices in the mesh
-                                            let global_index =
-                                                total_interior_vert_count + exterior_vertices.len();
-                                            exterior_vertices.push(*vert);
-                                            global_index
-                                        });
-                                    local_to_global_vertex_mapping[old_local_idx] = global_index;
-                                });
-                        }
-
-                        // Insert exterior triangles
-                        {
-                            patch
-                                .triangles
-                                .iter()
-                                .zip(patch.triangle_inside_flags.iter())
-                                // Skip all exterior triangles
-                                .filter_map(|(tri, is_interior)| (!is_interior).then_some(tri))
-                                .for_each(|tri| {
-                                    exterior_triangles.push(tri.map(|local_vert| {
-                                        local_to_global_vertex_mapping[local_vert]
-                                    }))
-                                });
-                        }
-                    }
-                });
+        // SAFETY: The capacity was reserved above and all interior slots were initialized by the
+        // patches (the chunks cover the full interior range and the asserts above ensure that each
+        // chunk was written completely).
+        unsafe {
+            vertices.set_len(total_interior_vert_count);
+            triangles.set_len(total_interior_tri_count);
         }
     }
 
-    let mut vertices = interior_vertices;
-    vertices.append(&mut exterior_vertices);
+    {
+        profile!("deduplicate exterior verts");
 
-    let mut triangles = interior_triangles;
-    triangles.append(&mut exterior_triangles);
+        // Exterior vertices that lie on the same (globalized) edge have to be merged into one vertex.
+        // The deduplicated vertices are numbered in the order of their first occurrence when visiting
+        // all exterior vertices in patch order and in local vertex order within each patch.
+
+        // Offsets of the exterior vertex occurrences of each patch in this global visiting order
+        let occurrence_offsets = std::iter::once(0)
+            .chain(surface_patches.iter().scan(0, |offset, patch| {
+                *offset += patch.vertices.len() - patch.vertex_inside_count;
+                Some(*offset)
+            }))
+            .collect::<Vec<_>>();
+        let occurrence_count = *occurrence_offsets.last().unwrap();
+
+        // Local vertex index of each occurrence
+        let mut occurrence_local_vertex = Vec::with_capacity(occurrence_count);
+        occurrence_local_vertex.par_extend(surface_patches.par_iter().flat_map_iter(|patch| {
+            patch
+                .vertex_inside_flags
+                .iter()
+                .enumerate()
+                .filter_map(|(i, is_interior)| (!is_interior).then_some(i))
+        }));
+
+        // Sort the occurrences by their edge (and by their position for occurrences of the same edge)
+        let mut sorted_occurrences = Vec::with_capacity(occurrence_count);
+        sorted_occurrences.par_extend(
+            surface_patches
+                .par_iter()
+                .zip(occurrence_offsets.par_iter())
+                .flat_map_iter(|(patch, &offset)| {
+                    // For each exterior vertex there is a corresponding globalized edge index
+                    patch
+                        .exterior_vertex_edge_indices
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(move |(k, edge_index)| (edge_index, offset + k))
+                }),
+        );
+        assert_eq!(sorted_occurrences.len(), occurrence_count);
+        sorted_occurrences.par_sort_unstable();
+
+        // First occurrence of the edge of each occurrence
+        let mut first_occurrence = vec![0; occurrence_count];
+        let mut group_first = 0;
+        for (i, &(edge_index, occurrence)) in sorted_occurrences.iter().enumerate() {
+            if i == 0 || sorted_occurrences[i - 1].0 != edge_index {
+                group_first = occurrence;
+            }
+            first_occurrence[occurrence] = group_first;
+        }
+        drop(sorted_occurrences);
+
+        // Assign global indices in visiting order (first occurrences always precede the others)
+        let mut occurrence_global_index = vec![0; occurrence_count];
+        for (patch_idx, patch) in surface_patches.iter().enumerate() {
+            let local_to_global_vertex_mapping = &mut local_to_global_vertex_mappings[patch_idx];
+            for occurrence in occurrence_offsets[patch_idx]..occurrence_offsets[patch_idx + 1] {
+                let local_vertex = occurrence_local_vertex[occurrence];
+                let first = first_occurrence[occurrence];
+                let global_index = if first == occurrence {
+                    // Exterior vertices come after all interior vertices in the mesh
+                    vertices.push(patch.vertices[local_vertex]);
+                    vertices.len() - 1
+                } else {
+                    occurrence_global_index[first]
+                };
+                occurrence_global_index[occurrence] = global_index;
+                local_to_global_vertex_mapping[local_vertex] = global_index;
+            }
+        }
+    }
+
+    {
+        profile!("copy exterior tris");
+
+        // Insert exterior triangles (the parallel extend preserves the patch order)
+        triangles.par_extend(
+            surface_patches
+                .par_iter()
+                .zip(local_to_global_vertex_mappings.par_iter())
+                .flat_map_iter(|(patch, local_to_global_vertex_mapping)| {
+                    patch
+                        .triangles
+                        .iter()
+                        .zip(patch.triangle_inside_flags.iter())
+                        // Skip all interior triangles
+                        .filter_map(|(tri, is_interior)| (!is_interior).then_some(tri))
+                        .map(|tri| tri.map(|local_vert| local_to_global_vertex_mapping[local_vert]))
+                }),
+        );
+    }
 
     TriMesh3d {
         vertices,
