@@ -4,6 +4,7 @@ The following changes are present in the `main` branch of the repository and are
 
  - Lib: Faster neighborhood search for the particle density computation in the subdomain-grid reconstruction using a dense cell grid instead of spatial hashing (identical results)
  - Lib: Faster NEON level-set evaluation by skipping grid points outside of the kernel support and precomputing grid coordinates (identical results)
+ - Lib: Faster stitching of the subdomain meshes in the subdomain-grid reconstruction by copying interior data in parallel and deduplicating boundary vertices by sorting instead of hashing (identical results)
 
 ## Version 0.14.2
 
