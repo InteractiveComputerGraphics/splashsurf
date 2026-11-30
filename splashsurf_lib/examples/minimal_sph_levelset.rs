@@ -338,24 +338,19 @@ fn reconstruct() -> Result<(), anyhow::Error> {
                                             particle_rest_mass / particle_densities[particle_idx];
                                         let kernel_r = kernel.evaluate(r);
 
-                                        let _ = function_values[index].fetch_update(
+                                        function_values[index].update(
                                             Ordering::Relaxed,
                                             Ordering::Relaxed,
-                                            |val| {
-                                                let val_f32 = f32::from_bits(val);
-                                                Some((val_f32 + vol * kernel_r).to_bits())
-                                            },
+                                            |val| (f32::from_bits(val) + vol * kernel_r).to_bits(),
                                         );
 
-                                        let _ = function_values_vol_frac[index].fetch_update(
+                                        function_values_vol_frac[index].update(
                                             Ordering::Relaxed,
                                             Ordering::Relaxed,
                                             |val| {
-                                                let val_f32 = f32::from_bits(val);
-                                                Some(
-                                                    (val_f32 + particle_rest_volume * kernel_r)
-                                                        .to_bits(),
-                                                )
+                                                (f32::from_bits(val)
+                                                    + particle_rest_volume * kernel_r)
+                                                    .to_bits()
                                             },
                                         );
                                     }
