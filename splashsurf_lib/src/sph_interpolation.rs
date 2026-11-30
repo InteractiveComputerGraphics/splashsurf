@@ -1,30 +1,41 @@
 //! Functions for interpolating quantities (e.g. normals, scalar fields) by evaluating SPH sums
 
-use crate::Real;
 use crate::kernel::SymmetricKernel3d;
 use crate::profile;
+use crate::{Aabb3d, Real};
 use crate::{ThreadSafe, kernel};
 use nalgebra::{SVector, Unit, Vector3};
 use rayon::prelude::*;
-use rstar::RTree;
-use rstar::primitives::GeomWithData;
 use std::ops::AddAssign;
 
 /// Acceleration structure for interpolating field quantities of the fluid to arbitrary points using SPH interpolation
 pub struct SphInterpolator<R: Real> {
     compact_support_radius: R,
-    tree: RTree<Particle<R>>,
+    grid: SortedCellGrid<R>,
 }
 
-/// Particle type that is stored in the R-tree for fast SPH neighbor queries
-type Particle<R> = GeomWithData<[R; 3], ParticleData<R>>;
-
-/// Data associated with each particle that is stored in the R-tree
-struct ParticleData<R: Real> {
-    /// Index of the particle in the global particle list
-    index: usize,
-    /// Volume associated with each particle which is needed to evaluate the SPH density field
-    volume: R,
+/// Particles sorted by the cells of a uniform background grid (cell size equal to the compact support radius)
+///
+/// Only non-empty cells are stored (as sorted flat cell indices), so memory usage does not depend on
+/// the size of the domain. Cells are flattened with z as the fastest varying index, so the cells
+/// `k-1, k, k+1` of a column of cells are contiguous in the sorted storage.
+struct SortedCellGrid<R: Real> {
+    /// Lower corner of the grid
+    min: Vector3<R>,
+    /// Inverse of the cell size
+    cell_size_inv: R,
+    /// Number of cells per dimension
+    n_cells: [i64; 3],
+    /// Sorted flat indices of all non-empty cells
+    cell_keys: Vec<u64>,
+    /// Offsets of the particles of each non-empty cell into the particle arrays (one additional entry at the end)
+    cell_starts: Vec<usize>,
+    /// Positions of the particles, sorted by cell
+    positions: Vec<Vector3<R>>,
+    /// Volumes of the particles (needed to evaluate SPH sums), sorted by cell
+    volumes: Vec<R>,
+    /// Indices of the particles in the original particle list, sorted by cell
+    indices: Vec<usize>,
 }
 
 /// Trait for per-particle quantities that can be interpolated using SPH
@@ -56,7 +67,7 @@ impl<R: Real, const D: usize> InterpolationQuantity<R> for SVector<R, D> {
 }
 
 impl<R: Real> SphInterpolator<R> {
-    /// Initializes the acceleration structure for interpolating values of the given fluid particles, this is a relatively expensive operation (builds an R-tree)
+    /// Initializes the acceleration structure for interpolating values of the given fluid particles (sorts the particles into a background grid, multi-threaded)
     pub fn new(
         particle_positions: &[Vector3<R>],
         particle_densities: &[R],
@@ -64,18 +75,27 @@ impl<R: Real> SphInterpolator<R> {
         compact_support_radius: R,
     ) -> Self {
         assert_eq!(particle_positions.len(), particle_densities.len());
+        assert!(
+            compact_support_radius > R::zero(),
+            "compact support radius has to be positive"
+        );
 
-        let tree = build_rtree(particle_positions, particle_densities, particle_rest_mass);
+        let grid = SortedCellGrid::new(
+            particle_positions,
+            particle_densities,
+            particle_rest_mass,
+            compact_support_radius,
+        );
 
         Self {
             compact_support_radius,
-            tree,
+            grid,
         }
     }
 
     /// Returns the number of particles stored in the interpolator
     pub fn size(&self) -> usize {
-        self.tree.size()
+        self.grid.positions.len()
     }
 
     /// Interpolates surface normals (i.e. normalized SPH gradient of the indicator function) of the fluid to the given points using SPH interpolation, appends to the given vector
@@ -96,25 +116,17 @@ impl<R: Real> SphInterpolator<R> {
                 let mut density_grad = Vector3::zeros();
 
                 // SPH: Iterate over all other particles within the squared support radius
-                let query_point = bytemuck::cast::<_, [R; 3]>(*x_i);
-                for p_j in self
-                    .tree
-                    .locate_within_distance(query_point, squared_support)
-                {
-                    // Volume of the neighbor particle
-                    let vol_j = p_j.data.volume;
-                    // Position of the neighbor particle
-                    let x_j = bytemuck::cast_ref::<_, Vector3<R>>(p_j.geom());
+                self.grid
+                    .for_each_particle_within(x_i, squared_support, |x_j, vol_j, _| {
+                        // Relative position `dx` and distance `r` of the neighbor particle
+                        let dx = x_j - x_i;
+                        let r = dx.norm();
 
-                    // Relative position `dx` and distance `r` of the neighbor particle
-                    let dx = x_j - x_i;
-                    let r = dx.norm();
-
-                    // Compute the contribution of the neighbor to the gradient of the density field
-                    // TODO: Replace this by a discrete gradient norm evaluation
-                    let kernel_grad = dx.unscale(r) * kernel.evaluate_gradient_norm(r);
-                    density_grad += kernel_grad * vol_j;
-                }
+                        // Compute the contribution of the neighbor to the gradient of the density field
+                        // TODO: Replace this by a discrete gradient norm evaluation
+                        let kernel_grad = dx.unscale(r) * kernel.evaluate_gradient_norm(r);
+                        density_grad += kernel_grad * vol_j;
+                    });
 
                 // Normalize the gradient to get the surface normal
                 Unit::new_normalize(density_grad)
@@ -210,7 +222,7 @@ impl<R: Real> SphInterpolator<R> {
         first_order_correction: bool,
     ) {
         profile!("interpolate_quantity_inplace");
-        assert_eq!(particle_quantity.len(), self.tree.size());
+        assert_eq!(particle_quantity.len(), self.size());
 
         let squared_support = self.compact_support_radius * self.compact_support_radius;
         let kernel = kernel::CubicSplineKernel::new(self.compact_support_radius);
@@ -228,27 +240,18 @@ impl<R: Real> SphInterpolator<R> {
                 let mut correction = R::zero();
 
                 // SPH: Iterate over all other particles within the squared support radius
-                let query_point = bytemuck::cast::<_, [R; 3]>(*x_i);
-                for p_j in self
-                    .tree
-                    .locate_within_distance(query_point, squared_support)
-                {
-                    // Volume of the neighbor particle
-                    let vol_j = p_j.data.volume;
-                    // Position of the neighbor particle
-                    let x_j = bytemuck::cast_ref::<_, Vector3<R>>(p_j.geom());
+                self.grid
+                    .for_each_particle_within(x_i, squared_support, |x_j, vol_j, index_j| {
+                        // Relative position `dx` and distance `r` of the neighbor particle
+                        let dx = x_j - x_i;
+                        let r = dx.norm();
 
-                    // Relative position `dx` and distance `r` of the neighbor particle
-                    let dx = x_j - x_i;
-                    let r = dx.norm();
+                        let A_j = particle_quantity[index_j].clone();
+                        let W_ij = kernel.evaluate(r);
 
-                    // Unchecked access is fine as we asserted before that the slice has the correct length
-                    let A_j = unsafe { particle_quantity.get_unchecked(p_j.data.index).clone() };
-                    let W_ij = kernel.evaluate(r);
-
-                    interpolated_value += A_j.scale(vol_j * W_ij);
-                    correction += vol_j * W_ij;
-                }
+                        interpolated_value += A_j.scale(vol_j * W_ij);
+                        correction += vol_j * W_ij;
+                    });
 
                 let correction_factor =
                     enable_correction * correction.recip() + (R::one() - enable_correction);
@@ -258,33 +261,141 @@ impl<R: Real> SphInterpolator<R> {
     }
 }
 
-/// Constructs an R-Tree for the given particles, storing each particle's index and volume in the tree
-fn build_rtree<R: Real>(
-    particle_positions: &[Vector3<R>],
-    particle_densities: &[R],
-    particle_rest_mass: R,
-) -> RTree<Particle<R>> {
-    assert_eq!(particle_positions.len(), particle_densities.len());
+impl<R: Real> SortedCellGrid<R> {
+    /// Sorts the given particles into a grid with the given cell size, stores each particle's index and volume
+    fn new(
+        particle_positions: &[Vector3<R>],
+        particle_densities: &[R],
+        particle_rest_mass: R,
+        cell_size: R,
+    ) -> Self {
+        profile!("build sorted cell grid");
+        assert_eq!(particle_positions.len(), particle_densities.len());
 
-    // Prepare data for R-tree insertion:
-    // Collect all particles with their position and compute their volume
-    let particles = particle_positions
-        .iter()
-        .zip(particle_densities.iter().copied())
-        .enumerate()
-        .map(|(i, (p, rho_i))| {
-            let data = ParticleData {
-                index: i,
-                volume: particle_rest_mass / rho_i,
+        let cell_size_inv = cell_size.recip();
+        let (min, n_cells) = if particle_positions.is_empty() {
+            (Vector3::zeros(), [1, 1, 1])
+        } else {
+            let aabb = Aabb3d::par_from_points(particle_positions);
+            let extents = (aabb.max() - aabb.min()) * cell_size_inv;
+            let n_cells = [0, 1, 2].map(|d| {
+                extents[d]
+                    .floor()
+                    .to_i64()
+                    .expect("number of cells of the interpolation grid does not fit into i64")
+                    + 1
+            });
+            (*aabb.min(), n_cells)
+        };
+        assert!(
+            n_cells
+                .iter()
+                .try_fold(1i64, |acc, n| acc.checked_mul(*n))
+                .is_some(),
+            "too many cells for the interpolation grid"
+        );
+
+        let cell_of = |p: &Vector3<R>| -> [i64; 3] {
+            let rel = (p - min) * cell_size_inv;
+            // Clamp to the grid to be robust against rounding at the upper bound of the AABB
+            [0, 1, 2].map(|d| {
+                rel[d]
+                    .floor()
+                    .to_i64()
+                    .unwrap_or(0)
+                    .clamp(0, n_cells[d] - 1)
+            })
+        };
+        let flat_key = |c: [i64; 3]| ((c[0] * n_cells[1] + c[1]) * n_cells[2] + c[2]) as u64;
+
+        // Sort the particles by cell (and by index within a cell for a deterministic order)
+        let mut keyed_particles = particle_positions
+            .par_iter()
+            .enumerate()
+            .map(|(i, p)| (flat_key(cell_of(p)), i))
+            .collect::<Vec<_>>();
+        keyed_particles.par_sort_unstable();
+
+        let (positions, (volumes, indices)): (Vec<_>, (Vec<_>, Vec<_>)) = keyed_particles
+            .par_iter()
+            .map(|&(_, i)| {
+                (
+                    particle_positions[i],
+                    (particle_rest_mass / particle_densities[i], i),
+                )
+            })
+            .unzip();
+
+        // Extract the non-empty cells and the offsets of their particles
+        let mut cell_keys = Vec::new();
+        let mut cell_starts = Vec::new();
+        for (offset, &(key, _)) in keyed_particles.iter().enumerate() {
+            if cell_keys.last() != Some(&key) {
+                cell_keys.push(key);
+                cell_starts.push(offset);
+            }
+        }
+        cell_starts.push(keyed_particles.len());
+
+        Self {
+            min,
+            cell_size_inv,
+            n_cells,
+            cell_keys,
+            cell_starts,
+            positions,
+            volumes,
+            indices,
+        }
+    }
+
+    /// Calls `f(position, volume, index)` for all particles with a squared distance of at most `squared_radius`
+    /// to the given point (the radius must not be larger than the cell size)
+    #[inline]
+    fn for_each_particle_within(
+        &self,
+        point: &Vector3<R>,
+        squared_radius: R,
+        mut f: impl FnMut(&Vector3<R>, R, usize),
+    ) {
+        let n = self.n_cells;
+        let rel = (point - self.min) * self.cell_size_inv;
+        let mut cell = [0i64; 3];
+        for d in 0..3 {
+            // Points that cannot be represented (e.g. NaN) have no neighbors, points far outside
+            // of the grid are clamped (their neighborhood ranges are empty in that case)
+            let Some(c) = rel[d].floor().to_i64() else {
+                return;
             };
-            Particle::new(bytemuck::cast(*p), data)
-        })
-        .collect();
+            cell[d] = c.clamp(-2, n[d] + 1);
+        }
 
-    // Build the R-tree to accelerate SPH neighbor queries near the interpolation points
+        let k_lo = (cell[2] - 1).max(0);
+        let k_hi = (cell[2] + 1).min(n[2] - 1);
+        if k_lo > k_hi {
+            return;
+        }
 
-    {
-        profile!("build R-tree");
-        RTree::bulk_load(particles)
+        for i in (cell[0] - 1).max(0)..=(cell[0] + 1).min(n[0] - 1) {
+            for j in (cell[1] - 1).max(0)..=(cell[1] + 1).min(n[1] - 1) {
+                // Cells k-1, k, k+1 of this column are contiguous in the sorted storage
+                let column_base = (i * n[1] + j) * n[2];
+                let key_lo = (column_base + k_lo) as u64;
+                let key_hi = (column_base + k_hi) as u64;
+
+                let first_cell = self.cell_keys.partition_point(|&key| key < key_lo);
+                let mut end_cell = first_cell;
+                while end_cell < self.cell_keys.len() && self.cell_keys[end_cell] <= key_hi {
+                    end_cell += 1;
+                }
+
+                for p in self.cell_starts[first_cell]..self.cell_starts[end_cell] {
+                    let x_j = &self.positions[p];
+                    if (x_j - point).norm_squared() <= squared_radius {
+                        f(x_j, self.volumes[p], self.indices[p]);
+                    }
+                }
+            }
+        }
     }
 }
