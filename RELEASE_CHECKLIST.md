@@ -2,6 +2,7 @@
  - [ ] Update `README.md` with any relevant changes
    - [ ] Update the CLI arguments in the `All command line options` section
    - [ ] Update the benchmark output in the `Benchmark example` section
+   - [ ] Run the command from `BENCHMARKS.md` (recommended post-processing settings at `-c=0.75`, 10 runs after a few minutes of warm-up runs, ideally interleaved with runs of the binary of the previous entry) and add a new entry with the run closest to the median at the top of `BENCHMARKS.md`, preferably on the same machine as the previous entry
    - [ ] Update the `splashsurf` create `README.md` with these changes (copy and paste content to `splashsurf/README.md`)
  - [ ] Update version numbers of crates/packages:
    - [ ] Update version number of crate `splashsurf_lib` in `splashsurf_lib/Cargo.toml`
