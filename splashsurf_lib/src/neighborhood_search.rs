@@ -369,9 +369,6 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
     // Create a new grid for neighborhood search
     let grid = UniformGrid::from_aabb(domain, search_radius)
         .expect("Failed to construct grid for neighborhood search!");
-    // Map for spatially hashed storage of all particles (map from cell -> enclosed particles)
-    let particles_per_cell =
-        sequential_generate_cell_to_particle_map_with_positions::<I, R>(&grid, particle_positions);
 
     {
         neighborhood_list.neighbor_ptr.clear();
@@ -380,6 +377,30 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
             .resize(particle_positions.len() + 1, 0);
         neighborhood_list.neighbors.clear();
     }
+
+    // Use a dense cell grid (counting sort of the particles by cell) if the number of cells is not
+    // excessive compared to the number of particles, otherwise fall back to spatial hashing
+    let n_cells = grid
+        .cells_per_dim()
+        .iter()
+        .try_fold(1usize, |acc, n: &I| acc.checked_mul(n.to_usize()?));
+    if let Some(n_cells) = n_cells
+        && n_cells <= 8 * particle_positions.len() + (1 << 16)
+    {
+        collect_neighbors_dense_grid_flat_filtered(
+            &grid,
+            n_cells,
+            particle_positions,
+            search_radius_squared,
+            neighborhood_list,
+            filter,
+        );
+        return;
+    }
+
+    // Map for spatially hashed storage of all particles (map from cell -> enclosed particles)
+    let particles_per_cell =
+        sequential_generate_cell_to_particle_map_with_positions::<I, R>(&grid, particle_positions);
 
     {
         profile!("collect particle neighbors");
@@ -434,6 +455,132 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
         }
         // Store end of the last neighbor list
         *neighborhood_list.neighbor_ptr.last_mut().unwrap() = neighborhood_list.neighbors.len();
+    }
+}
+
+/// Collects neighbors using a dense cell grid, the particles are sorted by cell using a (stable) counting sort
+///
+/// The resulting neighbor lists are identical (including the order of the neighbors) to the
+/// spatial hashing based implementation: cells are visited in the same order as
+/// [`UniformGrid::cells_adjacent_to_cell`] followed by the particle's own cell, and particles in each
+/// cell are visited in ascending index order.
+fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
+    grid: &UniformGrid<I, R>,
+    n_cells: usize,
+    particle_positions: &[Vector3<R>],
+    search_radius_squared: R,
+    neighborhood_list: &mut FlatNeighborhoodList,
+    filter: impl Fn(usize) -> bool,
+) {
+    let [nx, ny, nz] = grid.cells_per_dim().map(|n| n.to_usize().unwrap());
+    let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
+
+    // Counting sort of the particles by their enclosing cell
+    let (particle_cells, cell_start, sorted_indices, sorted_positions) = {
+        profile!("sort particles into dense cell grid");
+
+        let mut particle_cells = Vec::with_capacity(particle_positions.len());
+        // Number of particles per cell, shifted by one for the exclusive prefix sum
+        let mut cell_start = vec![0usize; n_cells + 1];
+        for particle in particle_positions {
+            let cell = grid
+                .get_cell(grid.enclosing_cell(particle))
+                .expect("particle has to be inside of the neighborhood search domain");
+            let ijk = cell.index().map(|i| i.to_usize().unwrap());
+            cell_start[flat_cell(ijk) + 1] += 1;
+            particle_cells.push(ijk);
+        }
+        for c in 0..n_cells {
+            cell_start[c + 1] += cell_start[c];
+        }
+
+        let mut cell_cursor = cell_start[..n_cells].to_vec();
+        let mut sorted_indices = vec![0usize; particle_positions.len()];
+        let mut sorted_positions = vec![Vector3::zeros(); particle_positions.len()];
+        for (particle_i, (particle, ijk)) in particle_positions
+            .iter()
+            .zip(particle_cells.iter())
+            .enumerate()
+        {
+            let cursor = &mut cell_cursor[flat_cell(*ijk)];
+            sorted_indices[*cursor] = particle_i;
+            sorted_positions[*cursor] = *particle;
+            *cursor += 1;
+        }
+
+        (particle_cells, cell_start, sorted_indices, sorted_positions)
+    };
+
+    {
+        profile!("collect particle neighbors");
+
+        let FlatNeighborhoodList {
+            neighbor_ptr,
+            neighbors,
+        } = neighborhood_list;
+
+        // Appends all particles of the sorted range of cells `[cell_begin, cell_end)` within the search radius
+        let collect_range = |neighbors: &mut Vec<usize>,
+                             cell_begin: usize,
+                             cell_end: usize,
+                             particle_i: usize,
+                             pos_i: &Vector3<R>| {
+            let range = cell_start[cell_begin]..cell_start[cell_end];
+            for (&particle_j, pos_j) in sorted_indices[range.clone()]
+                .iter()
+                .zip(sorted_positions[range].iter())
+            {
+                let dist_sq = (pos_j - pos_i).norm_squared();
+                if particle_j != particle_i && dist_sq < search_radius_squared {
+                    neighbors.push(particle_j);
+                }
+            }
+        };
+
+        for (particle_i, pos_i) in particle_positions.iter().enumerate() {
+            // Store start index of the current particle neighbor list
+            neighbor_ptr[particle_i] = neighbors.len();
+
+            if !filter(particle_i) {
+                continue;
+            }
+
+            let [ci, cj, ck] = particle_cells[particle_i];
+            let k_lo = ck.saturating_sub(1);
+            let k_hi = (ck + 1).min(nz - 1);
+
+            // Adjacent cells in the order of `cells_adjacent_to_cell` (z is the fastest varying
+            // index, so the cells k-1, k, k+1 of a column are contiguous in the sorted storage)
+            for i in ci.saturating_sub(1)..=(ci + 1).min(nx - 1) {
+                for j in cj.saturating_sub(1)..=(cj + 1).min(ny - 1) {
+                    if i == ci && j == cj {
+                        // Own column: cells k-1 and k+1, the particle's own cell is visited last
+                        if ck > 0 {
+                            let c = flat_cell([i, j, ck - 1]);
+                            collect_range(neighbors, c, c + 1, particle_i, pos_i);
+                        }
+                        if ck + 1 < nz {
+                            let c = flat_cell([i, j, ck + 1]);
+                            collect_range(neighbors, c, c + 1, particle_i, pos_i);
+                        }
+                    } else {
+                        collect_range(
+                            neighbors,
+                            flat_cell([i, j, k_lo]),
+                            flat_cell([i, j, k_hi]) + 1,
+                            particle_i,
+                            pos_i,
+                        );
+                    }
+                }
+            }
+
+            // The particle's own cell
+            let c = flat_cell([ci, cj, ck]);
+            collect_range(neighbors, c, c + 1, particle_i, pos_i);
+        }
+        // Store end of the last neighbor list
+        *neighbor_ptr.last_mut().unwrap() = neighbors.len();
     }
 }
 
