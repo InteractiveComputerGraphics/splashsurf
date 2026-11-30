@@ -3,7 +3,7 @@
 //! See [`HalfEdgeTriMesh`] for more information.
 
 use crate::mesh::{Mesh3d, TriMesh3d, TriMesh3dExt};
-use crate::{Real, SetType, profile};
+use crate::{Real, profile};
 use nalgebra::{Scalar, Vector3};
 use rayon::prelude::*;
 use thiserror::Error as ThisError;
@@ -64,11 +64,47 @@ pub struct HalfEdgeTriMesh<R: Scalar> {
     /// Connectivity map of all vertices to their connected neighbors
     vertex_half_edge_map: Vec<Vec<usize>>,
     /// Set of all vertices marked for removal
-    removed_vertices: SetType<usize>,
+    removed_vertices: IndexFlags,
     /// Set of all triangles marked for removal
-    removed_triangles: SetType<usize>,
+    removed_triangles: IndexFlags,
     /// Set of all half edges marked for removal
-    removed_half_edges: SetType<usize>,
+    removed_half_edges: IndexFlags,
+}
+
+/// Set of indices stored as dense flags (much faster than a hash set for the dense index ranges of a mesh)
+#[derive(Clone, Debug, Default)]
+struct IndexFlags {
+    flags: Vec<bool>,
+    count: usize,
+}
+
+impl IndexFlags {
+    /// Inserts the given index into the set
+    fn insert(&mut self, index: usize) {
+        if index >= self.flags.len() {
+            self.flags.resize(index + 1, false);
+        }
+        if !self.flags[index] {
+            self.flags[index] = true;
+            self.count += 1;
+        }
+    }
+
+    /// Returns whether the given index is contained in the set
+    fn contains(&self, index: &usize) -> bool {
+        self.flags.get(*index).copied().unwrap_or(false)
+    }
+
+    /// Returns the number of indices in the set
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Removes all indices from the set
+    fn clear(&mut self) {
+        self.flags.clear();
+        self.count = 0;
+    }
 }
 
 /// Error indicating why a specific half-edge collapse is illegal
@@ -288,8 +324,9 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         let v_pos = he_n.to;
         let v_neg = he_on.to;
 
-        let conn_from = self.vertex_half_edge_map[v_from].clone();
-        let mut conn_to = self.vertex_half_edge_map[v_to].clone();
+        // Move the connectivity out of the map (both are either cleared or replaced below)
+        let conn_from = std::mem::take(&mut self.vertex_half_edge_map[v_from]);
+        let mut conn_to = std::mem::take(&mut self.vertex_half_edge_map[v_to]);
 
         // Mark faces and vertex for removal
         {
@@ -502,7 +539,24 @@ impl<R: Real> From<TriMesh3d<R>> for HalfEdgeTriMesh<R> {
         profile!("construct_half_edge_mesh");
 
         let mut he_mesh = HalfEdgeTriMesh::default();
-        he_mesh.vertex_half_edge_map = vec![Vec::with_capacity(5); mesh.vertices().len()];
+
+        // Pre-allocate the connectivity of each vertex: a vertex has one outgoing half-edge per
+        // incident triangle (plus one more on boundaries/non-manifold configurations in rare cases)
+        {
+            let mut incident_triangles = vec![0_usize; mesh.vertices().len()];
+            for tri in mesh.triangles.iter() {
+                for &v in tri {
+                    incident_triangles[v] += 1;
+                }
+            }
+            he_mesh.vertex_half_edge_map = incident_triangles
+                .into_par_iter()
+                .map(|n| Vec::with_capacity(n + 1))
+                .collect();
+        }
+        // Each triangle creates at most three new pairs of half-edges, for closed meshes it is
+        // exactly 1.5 pairs on average
+        he_mesh.half_edges.reserve(3 * mesh.triangles.len() + 6);
         he_mesh.vertices = mesh.vertices;
 
         for (tri_idx, tri) in mesh.triangles.iter().copied().enumerate() {

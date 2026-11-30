@@ -7,6 +7,7 @@ The following changes are present in the `main` branch of the repository and are
  - Lib: Faster NEON level-set evaluation by skipping grid points outside of the kernel support and precomputing grid coordinates (identical results)
  - Lib: Faster stitching of the subdomain meshes in the subdomain-grid reconstruction by copying interior data in parallel and deduplicating boundary vertices by sorting instead of hashing (identical results)
  - Lib: Much faster construction and queries of the `SphInterpolator` (used for SPH normals, attribute interpolation and weighted smoothing) by replacing the single-threaded R-tree with a parallel, sorted cell grid. Results may differ at floating point rounding level due to a different summation order. Removes the `rstar` dependency
+ - Lib: Faster mesh cleanup (`marching_cubes_cleanup`) by skipping vertices that cannot be collapsed and cheaper half-edge mesh operations (flag arrays instead of hash sets for removed elements, fewer allocations), which also benefits the barnacle decimation (identical results)
 
 ## Version 0.14.2
 

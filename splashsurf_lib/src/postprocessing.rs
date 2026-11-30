@@ -163,8 +163,25 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
         for _ in 0..max_iter {
             profile!("mesh displacement iteration");
 
+            // Only vertices with a neighbor that has the same nearest grid point can trigger a collapse.
+            // This property cannot be gained during an iteration: a collapse of `w` into `u` only replaces
+            // a neighbor `w` by `u` which has the same nearest grid point as `w`. Therefore, visiting only
+            // these candidates (in the same order) gives exactly the same result as visiting all vertices.
+            let candidates = {
+                profile!("find collapse candidates");
+                (0..mesh.vertices.len())
+                    .into_par_iter()
+                    .filter(|&v0| {
+                        mesh.is_valid_vertex(v0)
+                            && mesh
+                                .vertex_one_ring(v0)
+                                .any(|v1| nearest_grid_point[v0] == nearest_grid_point[v1])
+                    })
+                    .collect::<Vec<_>>()
+            };
+
             let mut collapse_count = 0;
-            for v0 in 0..mesh.vertices.len() {
+            for v0 in candidates {
                 if !mesh.is_valid_vertex(v0) {
                     continue;
                 }
