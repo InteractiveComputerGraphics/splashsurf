@@ -187,7 +187,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
     steps:
       - uses: actions/checkout@v6
@@ -424,8 +424,8 @@ jobs:
         init-shell: >-
           bash
     - run: |
-        conda info
-        conda list
+        micromamba info
+        micromamba list
     - name: Download wheel
       uses: actions/download-artifact@v8
       with:
