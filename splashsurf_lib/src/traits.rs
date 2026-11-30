@@ -116,7 +116,7 @@ pub trait Index:
 /// Trait that has to be implemented for types to be used as floating points values in the context of the library (e.g. for coordinates, density values)
 pub trait Real:
     RealField
-    // Required by RStar and not part of RealFied anymore
+    // Not part of RealField anymore (was required by RStar, kept to not break the public trait bounds)
     + Bounded
     // Not part of RealField anymore
     + Copy
