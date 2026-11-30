@@ -52,6 +52,25 @@ jobs:
     - name: Run tests
       run: cargo test
 
+  check_msrv:
+    name: Check minimum supported Rust version (MSRV)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - name: Install MSRV toolchain (rust-version of splashsurf_lib)
+      run: |
+        MSRV=$(grep -m1 '^rust-version' splashsurf_lib/Cargo.toml | cut -d '"' -f 2)
+        echo "MSRV: $MSRV"
+        rustup toolchain install "$MSRV" --profile minimal
+        rustup default "$MSRV"
+        rustc --version
+    - name: Check workspace incl. pySplashsurf (all targets)
+      run: cargo check --locked --workspace --all-targets
+    - name: Check library with all features
+      run: cargo check --locked --package splashsurf_lib --all-features --all-targets
+    - name: Check library without default features
+      run: cargo check --locked --package splashsurf_lib --no-default-features
+
   build_release:
     name: Build & test release mode (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
@@ -143,7 +162,7 @@ jobs:
     name: Publish to crates.io
     runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-    needs: [check_format, build_workspace, build_lib_all_features, build_lib_no_default_features, build_release]
+    needs: [check_format, build_workspace, check_msrv, build_lib_all_features, build_lib_no_default_features, build_release]
     steps:
       - uses: actions/checkout@v6
       - name: Update rust toolchain
