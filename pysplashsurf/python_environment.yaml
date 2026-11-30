@@ -5,7 +5,7 @@ name: pysplashsurf
 channels:
   - conda-forge
 dependencies:
-  - maturin=1.13.3
+  - maturin=1.16.0
   - patchelf
   - meshio=5.3.5
   - numpy=2.4.6

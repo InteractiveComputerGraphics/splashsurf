@@ -8,15 +8,15 @@ license.workspace = true
 [dependencies]
 splashsurf = { path = "../splashsurf" }
 splashsurf_lib = { path = "../splashsurf_lib" }
-pyo3 = { version = "0.28", features = ["anyhow"] }
-numpy = "0.28"
+pyo3 = { version = "0.30", features = ["anyhow"] }
+numpy = "0.30"
 ndarray = "0.17"
 bytemuck = { version = "1.23", features = ["extern_crate_alloc"] }
 anyhow = "1.0"
-pyo3-stub-gen = "0.22"
+pyo3-stub-gen = "0.23"
 
 [build-dependencies]
-pyo3-build-config = { version = "0.28" , features = ["resolve-config"] }
+pyo3-build-config = "0.30"
 
 [features]
 extension-module = ["pyo3/extension-module", "pyo3/abi3-py310"]
