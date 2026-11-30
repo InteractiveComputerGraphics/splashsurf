@@ -889,8 +889,34 @@ pub fn density_grid_loop_neon<K: SymmetricKernel3d<f32>>(
     let global_min = global_mc_grid.aabb().min();
     let min_z_v = vdupq_n_f32(global_min[2]);
     let cube_size = global_mc_grid.cell_size();
+    let cube_size_inv = 1.0 / cube_size;
     let support = kernel.compact_support_radius();
-    let support_sq_v = vdupq_n_f32(support * support);
+    let support_sq = support * support;
+    let support_sq_v = vdupq_n_f32(support_sq);
+    // Slightly enlarged squared support radius used to conservatively skip grid points that are
+    // certainly outside the kernel support. The relative slack is orders of magnitude larger than
+    // the rounding error of the distance computations, so no grid point with `dist_sq < support_sq`
+    // (as computed in `evaluate_contribution`) is ever skipped. Skipped points would only receive
+    // exactly zero contributions, so the result is identical to visiting all points of the AABB.
+    let support_sq_conservative = support_sq * (1.0 + 1e-4);
+
+    let subdomain_ijk = subdomain_ijk.map(|i| i as u32);
+    let mc_cells = mc_grid.cells_per_dim().map(|i| i as u32);
+    // Global index of the first grid point of this subdomain in z-direction
+    let global_k_offset = (subdomain_ijk[2] * mc_cells[2]) as i64;
+
+    // Table of the z-coordinates of all grid points of this subdomain along the z-axis (padded so
+    // that full vectors can be loaded for every valid start index). This avoids recomputing the
+    // coordinates for every particle and the values are bit-identical to computing them on the fly.
+    let mut grid_zs_table = vec![0.0f32; dim_z + LANES];
+    for k in (0..dim_z).step_by(LANES) {
+        let global_k = vaddq_u32(
+            vdupq_n_u32(subdomain_ijk[2] * mc_cells[2] + k as u32),
+            k_offsets,
+        );
+        let grid_zs = vmlaq_n_f32(min_z_v, vcvtq_f32_u32(global_k), cube_size);
+        unsafe { vst1q_f32(grid_zs_table.as_mut_ptr().add(k), grid_zs) };
+    }
 
     for (p_i, rho_i) in subdomain_particles
         .iter()
@@ -903,60 +929,73 @@ pub fn density_grid_loop_neon<K: SymmetricKernel3d<f32>>(
         let lower = lower.map(|i| i as usize);
         let upper = upper.map(|i| i as usize);
 
-        let remainder = (upper[2] - lower[2]) % LANES;
-        let upper_k_aligned = upper[2] - remainder;
-
-        let subdomain_ijk = subdomain_ijk.map(|i| i as u32);
-        let mc_cells = mc_grid.cells_per_dim().map(|i| i as u32);
-
-        // Broadcast particle coordinates once per particle
-        let particle_xs = vdupq_n_f32(p_i[0]);
-        let particle_ys = vdupq_n_f32(p_i[1]);
+        // Broadcast particle coordinate once per particle
         let particle_zs = vdupq_n_f32(p_i[2]);
 
-        // Function to evaluate kernel contribution of current particle to 4 grid points at once
-        let evaluate_contribution =
-            |k: usize, grid_xs: float32x4_t, grid_ys: float32x4_t| -> float32x4_t {
-                // Compute global k for 4 consecutive points
-                let global_k_base = vdupq_n_u32(subdomain_ijk[2] * mc_cells[2] + k as u32);
-                let global_k = vaddq_u32(global_k_base, k_offsets);
-                let global_k_f32 = vcvtq_f32_u32(global_k);
-                let grid_zs = vmlaq_n_f32(min_z_v, global_k_f32, cube_size);
-                // Deltas
-                let dxs = vsubq_f32(particle_xs, grid_xs);
-                let dys = vsubq_f32(particle_ys, grid_ys);
-                let dzs = vsubq_f32(particle_zs, grid_zs);
-                // Distance squared
-                let dist_sq = vmlaq_f32(vmulq_f32(dxs, dxs), dys, dys);
-                let dist_sq = vmlaq_f32(dist_sq, dzs, dzs);
-                // Cheap mask to skip work if all lanes are outside support
-                let inside_mask = vcltq_f32(dist_sq, support_sq_v);
-                let any_inside = vmaxvq_u32(inside_mask);
-                if any_inside == 0 {
-                    return vdupq_n_f32(0.0);
-                }
-                // Compute weights, then mask out lanes outside support
-                let dist = vsqrtq_f32(dist_sq);
-                let w = kernel_neon.evaluate(dist);
-                vbslq_f32(inside_mask, w, vdupq_n_f32(0.0))
-            };
+        // Function to evaluate kernel contribution of current particle to 4 grid points at once,
+        // given the squared distance in the xy-plane (constant for a row of grid points along z)
+        let evaluate_contribution = |k: usize, dxy_sq: float32x4_t| -> float32x4_t {
+            let grid_zs = unsafe { vld1q_f32(grid_zs_table.as_ptr().add(k)) };
+            let dzs = vsubq_f32(particle_zs, grid_zs);
+            // Distance squared
+            let dist_sq = vmlaq_f32(dxy_sq, dzs, dzs);
+            // Compute weights, then mask out lanes outside support
+            let inside_mask = vcltq_f32(dist_sq, support_sq_v);
+            let dist = vsqrtq_f32(dist_sq);
+            let w = kernel_neon.evaluate(dist);
+            vbslq_f32(inside_mask, w, vdupq_n_f32(0.0))
+        };
 
         // Loop over grid points in support region of the particle
         for i in lower[0]..upper[0] {
+            let global_i = subdomain_ijk[0] * mc_cells[0] + i as u32;
+            let grid_x = global_i as f32 * cube_size + global_min[0];
+            let dx = p_i[0] - grid_x;
+            let dx_sq = dx * dx;
+            // Skip planes of grid points that are completely outside the kernel support
+            if dx_sq >= support_sq_conservative {
+                continue;
+            }
+
             for j in lower[1]..upper[1] {
-                let flat_index_base = (i * dim_y + j) * dim_z;
-
-                let global_i = subdomain_ijk[0] * mc_cells[0] + i as u32;
                 let global_j = subdomain_ijk[1] * mc_cells[1] + j as u32;
-
-                let grid_x = global_i as f32 * cube_size + global_min[0];
                 let grid_y = global_j as f32 * cube_size + global_min[1];
-                let grid_xs = vdupq_n_f32(grid_x);
-                let grid_ys = vdupq_n_f32(grid_y);
+                let dy = p_i[1] - grid_y;
+                // Same operations (and rounding) as a per-lane `dx * dx + dy * dy`
+                let dxy_sq = dx_sq + dy * dy;
+                // Skip rows of grid points that are completely outside the kernel support
+                if dxy_sq >= support_sq_conservative {
+                    continue;
+                }
+                let dxy_sq_v = vdupq_n_f32(dxy_sq);
 
-                for k in (lower[2]..upper_k_aligned).step_by(LANES) {
+                // Restrict the row to the grid points that may be inside the kernel support.
+                // The range is computed only from global quantities, so neighboring subdomains
+                // always agree on it. A small slack (in units of cells) covers rounding errors.
+                let (k_begin, k_end) = {
+                    const SLACK_CELLS: f32 = 0.05;
+                    let dz_max = (support_sq_conservative - dxy_sq).sqrt();
+                    let z_rel = p_i[2] - global_min[2];
+                    let k_lo_f = (z_rel - dz_max) * cube_size_inv - SLACK_CELLS;
+                    let k_hi_f = (z_rel + dz_max) * cube_size_inv + SLACK_CELLS;
+                    let global_k_lo = k_lo_f.ceil() as i64;
+                    let global_k_hi = k_hi_f.floor() as i64 + 1;
+                    let k_lo = (global_k_lo - global_k_offset).max(lower[2] as i64);
+                    let k_hi = (global_k_hi - global_k_offset).min(upper[2] as i64);
+                    (k_lo, k_hi)
+                };
+                if k_begin >= k_end {
+                    continue;
+                }
+                let (k_begin, k_end) = (k_begin as usize, k_end as usize);
+
+                let flat_index_base = (i * dim_y + j) * dim_z;
+                let remainder = (k_end - k_begin) % LANES;
+                let k_end_aligned = k_end - remainder;
+
+                for k in (k_begin..k_end_aligned).step_by(LANES) {
                     let flat_point_idx = flat_index_base + k;
-                    let w_ij = evaluate_contribution(k, grid_xs, grid_ys);
+                    let w_ij = evaluate_contribution(k, dxy_sq_v);
 
                     let prev_val = unsafe {
                         vld1q_f32(levelset_grid.as_ptr().offset(flat_point_idx as isize))
@@ -972,8 +1011,8 @@ pub fn density_grid_loop_neon<K: SymmetricKernel3d<f32>>(
 
                 // Handle remainder
                 if remainder > 0 {
-                    let flat_point_idx = flat_index_base + upper_k_aligned;
-                    let w_ij = evaluate_contribution(upper_k_aligned, grid_xs, grid_ys);
+                    let flat_point_idx = flat_index_base + k_end_aligned;
+                    let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v);
                     let w_ij_v = vmulq_n_f32(w_ij, v_i);
                     let w_ij_v =
                         unsafe { std::mem::transmute::<float32x4_t, [f32; LANES]>(w_ij_v) };
