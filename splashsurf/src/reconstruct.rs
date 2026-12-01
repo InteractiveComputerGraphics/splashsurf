@@ -1065,6 +1065,11 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             info!("Post-processing: Performing mesh cleanup");
             let tris_before = mesh_with_data.mesh.triangles.len();
             let verts_before = mesh_with_data.mesh.vertices.len();
+            {
+                // The raw mesh of the reconstruction is kept, so the cleanup works on a copy
+                profile!("copy mesh for cleanup");
+                mesh_with_data.mesh.to_mut();
+            }
             vertex_connectivity = Some(splashsurf_lib::postprocessing::marching_cubes_cleanup(
                 mesh_with_data.mesh.to_mut(),
                 &reconstruction.grid,
@@ -1347,6 +1352,13 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
                     _ => unimplemented!("Interpolation of this attribute type not implemented"),
                 }
             }
+        }
+
+        // Free the vertex connectivity (one list per vertex) in parallel, this is considerably faster
+        // than the sequential drop at the end of the scope
+        if let Some(vertex_connectivity) = vertex_connectivity {
+            profile!("free vertex connectivity");
+            vertex_connectivity.into_par_iter().for_each(drop);
         }
     }
 
