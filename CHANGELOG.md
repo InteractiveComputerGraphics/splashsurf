@@ -8,6 +8,9 @@ The following changes are present in the `main` branch of the repository and are
  - Lib: Faster stitching of the subdomain meshes in the subdomain-grid reconstruction by copying interior data in parallel and deduplicating boundary vertices by sorting instead of hashing (identical results)
  - Lib: Much faster construction and queries of the `SphInterpolator` (used for SPH normals, attribute interpolation and weighted smoothing) by replacing the single-threaded R-tree with a parallel, sorted cell grid. Results may differ at floating point rounding level due to a different summation order. Removes the `rstar` dependency
  - Lib: Faster mesh cleanup (`marching_cubes_cleanup`) by skipping vertices that cannot be collapsed and cheaper half-edge mesh operations (flag arrays instead of hash sets for removed elements, fewer allocations), which also benefits the barnacle decimation (identical results)
+ - Lib: Add the option `Parameters::compute_weighted_neighbor_counts` to compute per particle weighted neighbor counts (returned in `SurfaceReconstruction::particle_weighted_neighbor_counts`) as part of the density computation. In the subdomain-grid reconstruction they are computed from the per-subdomain neighborhood lists, so no global neighborhood lists are required. **Breaking:** `Parameters` has a new field
+ - CLI: Much faster computation of the smoothing weights (`--mesh-smoothing-weights=on`) with lower peak memory usage by using the weighted neighbor counts from the reconstruction instead of global neighborhood lists (identical results). The `reconstruction_pipeline` no longer implicitly returns the global neighborhood lists when smoothing weights are enabled
+ - Py: Add the `weighted_neighbor_counts` argument to `reconstruct_surface` and the `particle_weighted_neighbor_counts` property to `SurfaceReconstruction` (regenerated type stubs)
 
 ## Version 0.14.2
 

@@ -38,6 +38,7 @@ fn params_with_aabb<R: Real>(
         enable_simd: false,
         spatial_decomposition: SpatialDecomposition::None,
         global_neighborhood_list: false,
+        compute_weighted_neighbor_counts: false,
     };
 
     match strategy {
