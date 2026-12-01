@@ -17,6 +17,7 @@ The following changes are present in the `main` branch of the repository and are
  - Lib: About 2x faster reading of XYZ files (read at once and converted in parallel, read errors are now reported instead of silently ending the input) and writing of VTK files (encoded into memory and written in chunks of 4 MiB, parallel conversion of meshes to `vtkio` types, `mesh_to_unstructured_grid` now requires the cell type to be `Sync`). Identical results
  - Lib: Faster SPH interpolation (e.g. for the smoothing weights, SPH normals and attribute interpolation): per-column index of the non-empty cells of the interpolation grid instead of a search over all cells, branch-free collection of the neighboring particles and faster construction of the grid (identical results)
  - CLI: Free the vertex connectivity after post-processing in parallel and add profiling scopes for the copy of the mesh before the cleanup and for freeing the connectivity (the profiling output of the post-processing is now complete)
+ - Lib: Faster level-set evaluation and marching cubes triangulation of dense subdomains in the subdomain-grid reconstruction: the NEON level-set evaluation updates the remaining grid points of a row with a masked vector operation instead of a scalar loop, and the triangulation skips cells without grid points on both sides of the surface before computing their indices (identical results)
 
 ## Version 0.14.2
 

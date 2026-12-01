@@ -1051,11 +1051,29 @@ pub fn density_grid_loop_neon<K: SymmetricKernel3d<f32>>(
                 if remainder > 0 {
                     let flat_point_idx = flat_index_base + k_end_aligned;
                     let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v);
-                    let w_ij_v = vmulq_n_f32(w_ij, v_i);
-                    let w_ij_v =
-                        unsafe { std::mem::transmute::<float32x4_t, [f32; LANES]>(w_ij_v) };
-                    for rr in 0..remainder {
-                        levelset_grid[flat_point_idx + rr] += w_ij_v[rr];
+                    if flat_point_idx + LANES <= levelset_grid.len() {
+                        // Full vector update with zero weights for the lanes beyond the row: adding
+                        // exactly zero to these grid points does not change their values
+                        let lane_mask = vcltq_u32(k_offsets, vdupq_n_u32(remainder as u32));
+                        let w_ij = vbslq_f32(lane_mask, w_ij, vdupq_n_f32(0.0));
+                        let prev_val = unsafe {
+                            vld1q_f32(levelset_grid.as_ptr().offset(flat_point_idx as isize))
+                        };
+                        let val = vmlaq_n_f32(prev_val, w_ij, v_i);
+                        unsafe {
+                            vst1q_f32(
+                                levelset_grid.as_mut_ptr().offset(flat_point_idx as isize),
+                                val,
+                            )
+                        };
+                    } else {
+                        // At the end of the grid, update the remaining grid points individually
+                        let w_ij_v = vmulq_n_f32(w_ij, v_i);
+                        let w_ij_v =
+                            unsafe { std::mem::transmute::<float32x4_t, [f32; LANES]>(w_ij_v) };
+                        for rr in 0..remainder {
+                            levelset_grid[flat_point_idx + rr] += w_ij_v[rr];
+                        }
                     }
                 }
             }
@@ -1308,7 +1326,6 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
     let kernel = CubicSplineKernel::new(parameters.compact_support_radius);
     //let kernel = DiscreteSquaredDistanceCubicKernel::new::<f64>(1000, parameters.compact_support_radius);
 
-    let mc_total_cells = parameters.subdomain_cubes.cubed();
     let mc_total_points = (parameters.subdomain_cubes + I::one()).cubed();
 
     assert!(
@@ -1658,8 +1675,37 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
                     triangulate_cell(flat_cell_idx);
                 }
             } else {
-                for flat_cell_idx in I::range(I::zero(), mc_total_cells).iter() {
-                    triangulate_cell(flat_cell_idx);
+                // Only cells with grid points inside and outside of the surface produce triangles, all
+                // other cells are skipped without computing their indices (the order of the remaining
+                // cells is unchanged)
+                let [cx, cy, cz] = mc_grid.cells_per_dim().map(|n| n.to_usize().unwrap());
+                let [_, py, pz] = mc_grid.points_per_dim().map(|n| n.to_usize().unwrap());
+                let threshold = parameters.surface_threshold;
+                let point_inside = levelset_grid[..mc_total_points.to_usize().unwrap()]
+                    .iter()
+                    .map(|&v| (v > threshold) as u8)
+                    .collect::<Vec<_>>();
+                for i in 0..cx {
+                    for j in 0..cy {
+                        let p00 = (i * py + j) * pz;
+                        let p01 = p00 + pz;
+                        let p10 = p00 + py * pz;
+                        let p11 = p10 + pz;
+                        let cell_base = (i * cy + j) * cz;
+                        for k in 0..cz {
+                            let num_inside = point_inside[p00 + k]
+                                + point_inside[p00 + k + 1]
+                                + point_inside[p01 + k]
+                                + point_inside[p01 + k + 1]
+                                + point_inside[p10 + k]
+                                + point_inside[p10 + k + 1]
+                                + point_inside[p11 + k]
+                                + point_inside[p11 + k + 1];
+                            if num_inside != 0 && num_inside != 8 {
+                                triangulate_cell(I::from_usize(cell_base + k).unwrap());
+                            }
+                        }
+                    }
                 }
             }
         }
