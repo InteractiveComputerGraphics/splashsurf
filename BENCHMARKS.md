@@ -15,6 +15,113 @@ Notes:
  - Each entry shows the run closest to the median total time out of 10 runs. The entries were measured in sessions that ran the binaries of all commits interleaved (alternating order per round). The Mac is about 10% faster during the first minutes of sustained load, so new measurements should start after a few minutes of warm-up runs. Timings of different machines are not comparable, so new entries should be measured on the same machine as the previous ones whenever possible (and old versions can be re-measured for a new machine).
  - To add a new entry, follow the corresponding step in the [release checklist](RELEASE_CHECKLIST.md).
 
+## Unreleased (compact half-edges)
+
+Measured on 2026-12-04 on an Apple M5 Pro (18 cores, macOS 27.2) at commit "Store half-edges compactly with 32-bit indices" (the binary still reports version 0.14.2).
+Total: **3.96 s** (median of 10 runs, range 3.90 s to 4.12 s).
+
+Changes since the previous entry: compact storage of the half-edges of `HalfEdgeTriMesh` with 32-bit indices, which speeds up the mesh cleanup (see [CHANGELOG](CHANGELOG.md)).
+
+<details>
+<summary>Full log</summary>
+
+```
+[21:09:37.949][INFO] target/release/splashsurf v0.14.2 (splashsurf)
+[21:09:37.949][INFO] Called with command line: target/release/splashsurf reconstruct canyon_13353401_particles.xyz -r=0.011 -c=0.75 -l=2.0 -t=0.6 --mesh-smoothing-weights=on --mesh-smoothing-iters=15 --normals=on --normals-smoothing-iters=10 --output-dir=out
+[21:09:37.949][INFO] Using single precision (f32) for surface reconstruction.
+[21:09:37.949][INFO] Reading particle dataset from "canyon_13353401_particles.xyz"...
+[21:09:37.997][INFO] Successfully read dataset with 13353401 particle positions.
+[21:09:37.997][INFO] Vectorization enabled with support detected for NEON instructions.
+[21:09:37.999][INFO] Bounding box of particles with margin for levelset evaluation: [-25.006098, -5.014629, -40.06346] to [24.499493, 18.30621, 39.775795]
+[21:09:37.999][INFO] The ghost margin volume per subdomain is 81.03% of the subdomain volume
+[21:09:37.999][INFO] The ghost margin per subdomain is 6.06 MC cells or 0.09 subdomains wide
+[21:09:37.999][INFO] Number of subdomains: 642960 (94x45x152)
+[21:09:37.999][INFO] Number of MC cells per subdomain: 262144 (64x64x64)
+[21:09:37.999][INFO] Number of MC cells globally: 168548106240 (6016x2880x9728)
+[21:09:37.999][INFO] Starting classification of particles into subdomains.
+[21:09:38.053][INFO] Starting computation of global density vector.
+[21:09:38.376][INFO] Largest subdomain has 29220 particles.
+[21:09:38.376][INFO] Subdomains with 1461 or less particles will be considered sparse.
+[21:09:38.376][INFO] Starting reconstruction (level-set evaluation and local triangulation).
+[21:09:39.879][INFO] Starting stitching of subdomain meshes to global mesh.
+[21:09:39.929][INFO] Global mesh has 12281070 vertices and 24555344 triangles.
+[21:09:39.933][INFO] Post-processing: Performing mesh cleanup
+[21:09:40.887][INFO] Post-processing: Cleanup reduced number of vertices to 62.97% and number of triangles to 62.97% of original mesh.
+[21:09:40.887][INFO] Post-processing: Initializing interpolator...
+[21:09:40.887][INFO] Constructing global acceleration structure for SPH interpolation to 7733996 vertices...
+[21:09:40.947][INFO] Post-processing: Computing smoothing weights...
+[21:09:41.196][INFO] Post-processing: Smoothing mesh...
+[21:09:41.320][INFO] Post-processing: Computing surface normals...
+[21:09:41.320][INFO] Using area weighted triangle normals for surface normals
+[21:09:41.356][INFO] Post-processing: Smoothing normals...
+[21:09:41.565][INFO] Writing mesh with 7733996 vertices and 15462076 cells to "out/canyon_13353401_particles_surface.vtk"...
+[21:09:41.904][INFO] Successfully wrote mesh to file.
+[21:09:41.904][INFO] Successfully finished processing all inputs.
+[21:09:41.904][INFO] Timings:
+[21:09:41.904][INFO] reconstruct subcommand: 100.00%, 3954.84ms avg, 1 call (total: 3.955s)
+[21:09:41.904][INFO]   surface reconstruction: 100.00%, 3954.81ms avg, 1 call (total: 3.955s)
+[21:09:41.904][INFO]     loading particle positions: 1.21%, 47.74ms avg, 1 call (total: 0.048s)
+[21:09:41.904][INFO]     compute minimum enclosing aabb: 0.05%, 2.10ms avg, 1 call (total: 0.002s)
+[21:09:41.904][INFO]     surface reconstruction subdomain-grid: 48.90%, 1934.07ms avg, 1 call (total: 1.934s)
+[21:09:41.904][INFO]       decomposition: 2.80%, 54.15ms avg, 1 call (total: 0.054s)
+[21:09:41.904][INFO]         classifying particles: 34.36%, 18.61ms avg, 1 call (total: 0.019s)
+[21:09:41.904][INFO]         merging TL per cell particle counters: 0.73%, 0.40ms avg, 1 call (total: 0.000s)
+[21:09:41.904][INFO]         initializing flat subdomain data and index mapping: 0.19%, 0.10ms avg, 1 call (total: 0.000s)
+[21:09:41.904][INFO]         copying particles to subdomains: 54.15%, 29.32ms avg, 1 call (total: 0.029s)
+[21:09:41.904][INFO]         sort subdomain particles: 10.50%, 5.69ms avg, 1 call (total: 0.006s)
+[21:09:41.904][INFO]       compute_global_density_vector: 16.69%, 322.72ms avg, 1 call (total: 0.323s)
+[21:09:41.904][INFO]         subdomain density computation: ≈100.00%, 1.39ms avg, 3886 calls (total: 5.383s)
+[21:09:41.904][INFO]           collect subdomain data: 0.59%, 0.01ms avg, 3886 calls (total: 0.032s)
+[21:09:41.904][INFO]           initialize particle filter: 0.49%, 0.01ms avg, 3886 calls (total: 0.027s)
+[21:09:41.904][INFO]           neighborhood_search_spatial_hashing_flat_filtered: 65.33%, 0.90ms avg, 3886 calls (total: 3.517s)
+[21:09:41.904][INFO]             sort particles into dense cell grid: 3.86%, 0.03ms avg, 3886 calls (total: 0.136s)
+[21:09:41.904][INFO]             collect particle neighbors: 95.94%, 0.87ms avg, 3886 calls (total: 3.374s)
+[21:09:41.904][INFO]           sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered: 31.68%, 0.44ms avg, 3886 calls (total: 1.705s)
+[21:09:41.904][INFO]           update global density values: 1.84%, 0.03ms avg, 3886 calls (total: 0.099s)
+[21:09:41.904][INFO]       reconstruction: 77.74%, 1503.56ms avg, 1 call (total: 1.504s)
+[21:09:41.904][INFO]         subdomain reconstruction (sparse): ≈6.90%, 0.87ms avg, 2126 calls (total: 1.846s)
+[21:09:41.904][INFO]           density grid loop (sparse): 50.27%, 0.44ms avg, 2126 calls (total: 0.928s)
+[21:09:41.904][INFO]           mc triangulation loop: 48.13%, 0.42ms avg, 2126 calls (total: 0.889s)
+[21:09:41.904][INFO]         subdomain reconstruction (dense): ≈93.10%, 14.15ms avg, 1760 calls (total: 24.908s)
+[21:09:41.904][INFO]           density grid loop (neon): 81.73%, 11.57ms avg, 1760 calls (total: 20.357s)
+[21:09:41.904][INFO]           mc triangulation loop: 17.99%, 2.55ms avg, 1760 calls (total: 4.481s)
+[21:09:41.904][INFO]       stitching: 2.50%, 48.44ms avg, 1 call (total: 0.048s)
+[21:09:41.904][INFO]         surface patch offset scan: 0.09%, 0.04ms avg, 1 call (total: 0.000s)
+[21:09:41.904][INFO]         copy interior verts/tris: 42.62%, 20.64ms avg, 1 call (total: 0.021s)
+[21:09:41.904][INFO]         deduplicate exterior verts: 33.16%, 16.06ms avg, 1 call (total: 0.016s)
+[21:09:41.904][INFO]         copy exterior tris: 12.97%, 6.28ms avg, 1 call (total: 0.006s)
+[21:09:41.904][INFO]     postprocessing: 41.25%, 1631.25ms avg, 1 call (total: 1.631s)
+[21:09:41.904][INFO]       marching_cubes_cleanup: 55.81%, 910.43ms avg, 1 call (total: 0.910s)
+[21:09:41.904][INFO]         determine nearest grid points: 0.86%, 7.84ms avg, 1 call (total: 0.008s)
+[21:09:41.904][INFO]         mesh displacement: 99.14%, 902.59ms avg, 1 call (total: 0.903s)
+[21:09:41.904][INFO]           construct_half_edge_mesh: 21.21%, 191.48ms avg, 1 call (total: 0.191s)
+[21:09:41.904][INFO]             sort edges by vertex: 24.53%, 46.96ms avg, 1 call (total: 0.047s)
+[21:09:41.904][INFO]             find opposite edges: 25.68%, 49.17ms avg, 1 call (total: 0.049s)
+[21:09:41.904][INFO]             number half-edges: 16.97%, 32.49ms avg, 1 call (total: 0.032s)
+[21:09:41.904][INFO]             create half-edges: 15.59%, 29.85ms avg, 1 call (total: 0.030s)
+[21:09:41.904][INFO]             collect vertex connectivity: 17.23%, 33.00ms avg, 1 call (total: 0.033s)
+[21:09:41.904][INFO]           mesh displacement iteration: 70.78%, 159.70ms avg, 4 calls (total: 0.639s)
+[21:09:41.904][INFO]             find collapse candidates: 8.69%, 13.88ms avg, 4 calls (total: 0.056s)
+[21:09:41.904][INFO]           into_parts: 7.91%, 71.40ms avg, 1 call (total: 0.071s)
+[21:09:41.904][INFO]       initialize interpolator: 3.67%, 59.80ms avg, 1 call (total: 0.060s)
+[21:09:41.904][INFO]         build sorted cell grid: 99.97%, 59.78ms avg, 1 call (total: 0.060s)
+[21:09:41.904][INFO]       compute smoothing weights: 15.30%, 249.56ms avg, 1 call (total: 0.250s)
+[21:09:41.904][INFO]         interpolate weighted neighbor counts: 98.98%, 247.02ms avg, 1 call (total: 0.247s)
+[21:09:41.904][INFO]           interpolate_quantity_inplace: 100.00%, 247.02ms avg, 1 call (total: 0.247s)
+[21:09:41.904][INFO]       mesh smoothing: 7.59%, 123.80ms avg, 1 call (total: 0.124s)
+[21:09:41.904][INFO]         laplacian_smoothing: 99.97%, 123.76ms avg, 1 call (total: 0.124s)
+[21:09:41.904][INFO]           laplacian_smoothing iter: 97.78%, 8.07ms avg, 15 calls (total: 0.121s)
+[21:09:41.904][INFO]       compute normals: 7.15%, 116.71ms avg, 1 call (total: 0.117s)
+[21:09:41.904][INFO]         mesh.par_vertex_normals: 30.73%, 35.86ms avg, 1 call (total: 0.036s)
+[21:09:41.904][INFO]         par_laplacian_smoothing_normals_inplace: 66.75%, 77.90ms avg, 1 call (total: 0.078s)
+[21:09:41.904][INFO]           smoothing iteration: 99.46%, 7.75ms avg, 10 calls (total: 0.077s)
+[21:09:41.904][INFO]     write surface mesh to file: 8.59%, 339.59ms avg, 1 call (total: 0.340s)
+[21:09:41.904][INFO]       write_vtk: 99.86%, 339.13ms avg, 1 call (total: 0.339s)
+[21:09:41.904][INFO] Finished at 2026-12-04T21:09:41.904646+01:00.
+```
+
+</details>
+
 ## Unreleased (parallel half-edge mesh construction)
 
 Measured on 2026-12-04 on an Apple M5 Pro (18 cores, macOS 27.2) at commit "Speed up mesh cleanup by constructing the half-edge mesh in parallel" (the binary still reports version 0.14.2).

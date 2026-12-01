@@ -37,6 +37,55 @@ impl HalfEdge {
     }
 }
 
+/// Marker for a missing index in a [`PackedHalfEdge`]
+const NO_INDEX: u32 = u32::MAX;
+
+/// Converts an index of a vertex, triangle or half-edge to the compact representation, panics if the index is too large (see [`HalfEdgeTriMesh`])
+#[inline(always)]
+fn packed_index(i: usize) -> u32 {
+    u32::try_from(i)
+        .ok()
+        .filter(|&i| i != NO_INDEX)
+        .expect("half-edge mesh is too large: all vertex, triangle and half-edge indices have to be smaller than u32::MAX")
+}
+
+/// Compact storage of a [`HalfEdge`] in a [`HalfEdgeTriMesh`] (16 instead of 56 bytes, its index is implied by its position in the mesh)
+#[derive(Copy, Clone, Debug)]
+struct PackedHalfEdge {
+    /// Vertex this half-edge points to
+    to: u32,
+    /// Enclosed face of this half-edge loop ([`NO_INDEX`] if boundary)
+    face: u32,
+    /// The next half-edge along the half-edge loop ([`NO_INDEX`] if boundary)
+    next: u32,
+    /// Index of the half-edge going into the opposite direction
+    opposite: u32,
+}
+
+impl PackedHalfEdge {
+    #[inline(always)]
+    fn new(to: usize, face: Option<usize>, next: Option<usize>, opposite: usize) -> Self {
+        Self {
+            to: packed_index(to),
+            face: face.map_or(NO_INDEX, packed_index),
+            next: next.map_or(NO_INDEX, packed_index),
+            opposite: packed_index(opposite),
+        }
+    }
+
+    #[inline(always)]
+    fn unpack(self, idx: usize) -> HalfEdge {
+        let optional = |i: u32| (i != NO_INDEX).then_some(i as usize);
+        HalfEdge {
+            idx,
+            to: self.to as usize,
+            face: optional(self.face),
+            next: optional(self.next),
+            opposite: self.opposite as usize,
+        }
+    }
+}
+
 /// A half-edge based triangle mesh data structure
 ///
 /// The main purpose of this data structure is to provide methods to perform consistent collapses of
@@ -54,14 +103,19 @@ impl HalfEdge {
 /// Therefore, it should be checked if an index was marked as removed after a collapse using the
 /// [`is_valid_vertex`](HalfEdgeTriMesh::is_valid_vertex)/[`is_valid_triangle`](HalfEdgeTriMesh::is_valid_triangle)/[`is_valid_half_edge`](HalfEdgeTriMesh::is_valid_half_edge)
 /// methods.
+///
+/// Internally, the half-edges are stored in a compact representation with 32-bit indices. Therefore,
+/// the number of vertices, triangles and half-edges of a mesh is limited to `u32::MAX - 1` (about 4.29
+/// billion) each, i.e. a closed mesh can have at most about 1.43 billion triangles (three half-edges per
+/// triangle). Constructing a half-edge mesh from a larger triangle mesh panics.
 #[derive(Clone, Debug, Default)]
 pub struct HalfEdgeTriMesh<R: Scalar> {
     /// All vertices in the mesh
     pub vertices: Vec<Vector3<R>>,
     /// All triangles in the mesh
     pub triangles: Vec<[usize; 3]>,
-    /// All half-edges in the mesh
-    pub half_edges: Vec<HalfEdge>,
+    /// All half-edges in the mesh (use [`HalfEdgeTriMesh::half_edge_at`] to access them)
+    half_edges: Vec<PackedHalfEdge>,
     /// Connectivity map of all vertices to their connected neighbors
     vertex_half_edge_map: Vec<Vec<usize>>,
     /// Set of all vertices marked for removal
@@ -134,7 +188,7 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
     /// Returns the index of the `i`-th vertex from the one-ring of the given vertex
     pub fn vertex_one_ring_ith(&self, vertex: usize, i: usize) -> usize {
-        self.half_edges[self.vertex_half_edge_map[vertex][i]].to
+        self.half_edges[self.vertex_half_edge_map[vertex][i]].to as usize
     }
 
     /// Iterator over the one-ring vertex neighbors of the given vertex
@@ -142,7 +196,7 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         self.vertex_half_edge_map[vertex]
             .iter()
             .copied()
-            .map(|he_i| self.half_edges[he_i].to)
+            .map(|he_i| self.half_edges[he_i].to as usize)
     }
 
     /// Iterator over the outgoing half-edges of the given vertex
@@ -150,7 +204,7 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         self.vertex_half_edge_map[vertex]
             .iter()
             .copied()
-            .map(|he_i| self.half_edges[he_i])
+            .map(|he_i| self.half_edges[he_i].unpack(he_i))
     }
 
     /// Iterator over all incident faces of the given vertex
@@ -165,9 +219,9 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             .get(from)
             .expect("vertex must be part of the mesh");
         for &he_idx in from_edges {
-            let he = &self.half_edges[he_idx];
-            if he.to == to {
-                return Some(*he);
+            let he = self.half_edges[he_idx];
+            if he.to as usize == to {
+                return Some(he.unpack(he_idx));
             }
         }
 
@@ -187,7 +241,7 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             .expect("vertex must be part of the mesh");
         hes.iter()
             .copied()
-            .any(|he_idx| self.half_edges[he_idx].is_boundary())
+            .any(|he_idx| self.half_edges[he_idx].face == NO_INDEX)
     }
 
     /// Returns whether the given triangle is valid (i.e. not marked as removed)
@@ -207,25 +261,31 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
     /// Returns the next half-edge in the loop of the given half-edge, panics if there is none
     pub fn next(&self, half_edge: HalfEdge) -> HalfEdge {
-        self.half_edges[half_edge
+        let next = half_edge
             .next
-            .expect("half edge must have a next reference")]
+            .expect("half edge must have a next reference");
+        self.half_edge_at(next)
     }
 
     /// Returns the next half-edge in the loop of the given half-edge if it exists
     pub fn try_next(&self, half_edge: HalfEdge) -> Option<HalfEdge> {
-        half_edge.next.map(|n| self.half_edges[n])
+        half_edge.next.map(|n| self.half_edge_at(n))
     }
 
     /// Returns the opposite half-edge of the given half-edge
     pub fn opposite(&self, half_edge: HalfEdge) -> HalfEdge {
-        self.half_edges[half_edge.opposite]
+        self.half_edge_at(half_edge.opposite)
     }
 
-    /// Returns a mutable reference to the opposite half-edge of the given half-edge
-    pub fn opposite_mut(&mut self, half_edge: usize) -> &mut HalfEdge {
-        let opp_idx = self.half_edges[half_edge].opposite;
-        &mut self.half_edges[opp_idx]
+    /// Returns the half-edge with the given index
+    #[inline(always)]
+    pub fn half_edge_at(&self, idx: usize) -> HalfEdge {
+        self.half_edges[idx].unpack(idx)
+    }
+
+    /// Returns the number of half-edges in the mesh (including removed half-edges)
+    pub fn num_half_edges(&self) -> usize {
+        self.half_edges.len()
     }
 
     /// Checks if the collapse of the given half-edge is topologically legal
@@ -271,13 +331,13 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         // connected to v1 if it is part of the one-ring of v1 (each half-edge has an opposite half-edge)
         let one_ring_v1 = &self.vertex_half_edge_map[v1];
         for &he in &self.vertex_half_edge_map[v0] {
-            let vv = self.half_edges[he].to;
+            let vv = self.half_edges[he].to as usize;
             if vv != v1
                 && Some(vv) != v_pos
                 && Some(vv) != v_neg
                 && one_ring_v1
                     .iter()
-                    .any(|&he_v1| self.half_edges[he_v1].to == vv)
+                    .any(|&he_v1| self.half_edges[he_v1].to as usize == vv)
             {
                 return Err(IllegalHalfEdgeCollapse::IntersectionOfOneRing);
             }
@@ -356,7 +416,7 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
         // Update the faces referencing the removed vertex
         for &he_idx in &conn_from {
-            if let Some(f) = self.half_edges[he_idx].face {
+            if let Some(f) = self.half_edge_at(he_idx).face {
                 self.triangles[f].iter_mut().for_each(|i| {
                     if *i == v_from {
                         *i = v_to;
@@ -366,18 +426,19 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         }
 
         // Update the half-edges around the collapsed triangles (they become opposites)
+        // Note: the casts below are lossless as all indices originate from the compact representation
         {
             let he_no = self.opposite(he_n);
             let he_nno = self.opposite(he_nn);
 
-            self.half_edges[he_no.idx].opposite = he_nno.idx;
-            self.half_edges[he_nno.idx].opposite = he_no.idx;
+            self.half_edges[he_no.idx].opposite = he_nno.idx as u32;
+            self.half_edges[he_nno.idx].opposite = he_no.idx as u32;
 
             let he_ono = self.opposite(he_on);
             let he_onno = self.opposite(he_onn);
 
-            self.half_edges[he_ono.idx].opposite = he_onno.idx;
-            self.half_edges[he_onno.idx].opposite = he_ono.idx;
+            self.half_edges[he_ono.idx].opposite = he_onno.idx as u32;
+            self.half_edges[he_onno.idx].opposite = he_ono.idx as u32;
         }
 
         // Remove collapsed half-edges from connectivity of target vertex
@@ -390,9 +451,10 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         }
         // Update the targets of half-edges pointing to collapsed vertex
         for &he_i in &conn_to {
-            let opp = self.opposite_mut(he_i);
-            if opp.to == v_from {
-                opp.to = v_to;
+            let opp_idx = self.half_edges[he_i].opposite as usize;
+            let opp = &mut self.half_edges[opp_idx];
+            if opp.to as usize == v_from {
+                opp.to = v_to as u32;
             }
         }
         self.vertex_half_edge_map[v_to] = conn_to;
@@ -467,11 +529,11 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
     fn compute_vertex_vertex_connectivity(
         vertex_half_edge_map: &mut [Vec<usize>],
-        half_edges: &[HalfEdge],
+        half_edges: &[PackedHalfEdge],
     ) {
         vertex_half_edge_map.par_iter_mut().for_each(|hes| {
             for he in hes {
-                *he = half_edges[*he].to;
+                *he = half_edges[*he].to as usize;
             }
         });
     }
@@ -585,7 +647,7 @@ fn half_edge_mesh_sequential<R: Real>(mesh: TriMesh3d<R>) -> HalfEdgeTriMesh<R> 
                 // Store the current half-edge for later use
                 tri_hes[i] = he.idx;
                 // Update the face of the half-edge
-                he_mesh.half_edges[he.idx].face = Some(tri_idx);
+                he_mesh.half_edges[he.idx].face = packed_index(tri_idx);
             } else {
                 let he_idx = he_mesh.half_edges.len();
                 // Inner (counter-clockwise) edge
@@ -607,8 +669,15 @@ fn half_edge_mesh_sequential<R: Real>(mesh: TriMesh3d<R>) -> HalfEdgeTriMesh<R> 
                 tri_hes[i] = he_idx;
 
                 // Store half-edges
-                he_mesh.half_edges.push(he_ccw);
-                he_mesh.half_edges.push(he_cw);
+                he_mesh.half_edges.push(PackedHalfEdge::new(
+                    to,
+                    he_ccw.face,
+                    None,
+                    he_ccw.opposite,
+                ));
+                he_mesh
+                    .half_edges
+                    .push(PackedHalfEdge::new(from, None, None, he_cw.opposite));
                 // Update vertex connectivity
                 he_mesh.vertex_half_edge_map[from].push(he_idx);
                 he_mesh.vertex_half_edge_map[to].push(he_idx + 1);
@@ -618,7 +687,7 @@ fn half_edge_mesh_sequential<R: Real>(mesh: TriMesh3d<R>) -> HalfEdgeTriMesh<R> 
         // Update inner half-edge next pointers
         for i in 0..3 {
             let j = (i + 1) % 3;
-            he_mesh.half_edges[tri_hes[i]].next = Some(tri_hes[j]);
+            he_mesh.half_edges[tri_hes[i]].next = packed_index(tri_hes[j]);
         }
     }
 
@@ -639,12 +708,14 @@ fn half_edge_mesh_sequential<R: Real>(mesh: TriMesh3d<R>) -> HalfEdgeTriMesh<R> 
 fn closed_mesh_half_edges_parallel(
     num_vertices: usize,
     triangles: &[[usize; 3]],
-) -> Option<(Vec<HalfEdge>, Vec<Vec<usize>>)> {
+) -> Option<(Vec<PackedHalfEdge>, Vec<Vec<usize>>)> {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     // Directed edges are identified by `k = 3 * triangle + i` for the edge from local vertex `i` to `i + 1`
     let num_edges = 3 * triangles.len();
-    if num_edges == 0 || num_edges >= u32::MAX as usize {
+    // All indices have to fit into the compact representation (the casts to `u32` below are lossless),
+    // larger meshes are handled (i.e. rejected) by the sequential construction
+    if num_edges == 0 || num_edges >= NO_INDEX as usize {
         return None;
     }
     let edge_from = |k: usize| triangles[k / 3][k % 3];
@@ -654,7 +725,7 @@ fn closed_mesh_half_edges_parallel(
     // Sort the directed edges into buckets by their start vertex
     let (bucket_start, bucket_edges) = {
         profile!("sort edges by vertex");
-        if num_vertices >= u32::MAX as usize {
+        if num_vertices >= NO_INDEX as usize {
             return None;
         }
         let counts = (0..num_vertices)
@@ -792,7 +863,7 @@ fn closed_mesh_half_edges_parallel(
     let half_edges = {
         profile!("create half-edges");
         let num_pairs = chunk_offsets.last().unwrap() + chunk_counts.last().unwrap();
-        let mut pairs: Vec<[HalfEdge; 2]> = Vec::with_capacity(num_pairs);
+        let mut pairs: Vec<[PackedHalfEdge; 2]> = Vec::with_capacity(num_pairs);
 
         // Split the (uninitialized) storage into the ranges of pairs created by each chunk of edges
         let mut chunk_pairs = Vec::with_capacity(chunk_counts.len());
@@ -813,19 +884,17 @@ fn closed_mesh_half_edges_parallel(
                     let o = opposite_edge[k] as usize;
                     let he = half_edge_of_edge[k];
                     pair.write([
-                        HalfEdge {
-                            idx: he,
-                            to: edge_to(k),
-                            face: Some(k / 3),
-                            next: Some(half_edge_of_edge[next_edge(k)]),
-                            opposite: he + 1,
+                        PackedHalfEdge {
+                            to: edge_to(k) as u32,
+                            face: (k / 3) as u32,
+                            next: half_edge_of_edge[next_edge(k)] as u32,
+                            opposite: (he + 1) as u32,
                         },
-                        HalfEdge {
-                            idx: he + 1,
-                            to: edge_from(k),
-                            face: Some(o / 3),
-                            next: Some(half_edge_of_edge[next_edge(o)]),
-                            opposite: he,
+                        PackedHalfEdge {
+                            to: edge_from(k) as u32,
+                            face: (o / 3) as u32,
+                            next: half_edge_of_edge[next_edge(o)] as u32,
+                            opposite: he as u32,
                         },
                     ]);
                 }
@@ -878,7 +947,12 @@ fn test_parallel_half_edge_construction_is_identical() {
     let sequential = half_edge_mesh_sequential(mesh);
 
     assert_eq!(half_edges.len(), sequential.half_edges.len());
-    for (a, b) in half_edges.iter().zip(sequential.half_edges.iter()) {
+    for (i, (a, b)) in half_edges
+        .iter()
+        .zip(sequential.half_edges.iter())
+        .enumerate()
+    {
+        let (a, b) = (a.unpack(i), b.unpack(i));
         assert_eq!(
             (a.idx, a.to, a.face, a.next, a.opposite),
             (b.idx, b.to, b.face, b.next, b.opposite)
@@ -898,6 +972,28 @@ fn test_parallel_half_edge_construction_rejects_open_meshes() {
     // Degenerate triangle
     let triangles = vec![[0, 0, 1]];
     assert!(closed_mesh_half_edges_parallel(2, &triangles).is_none());
+}
+
+#[test]
+fn test_packed_half_edge_roundtrip() {
+    let max = NO_INDEX as usize - 1;
+    for (to, face, next, opposite) in [
+        (0, Some(0), Some(0), 0),
+        (7, None, None, 3),
+        (max, Some(max), Some(max), max),
+    ] {
+        let he = PackedHalfEdge::new(to, face, next, opposite).unpack(42);
+        assert_eq!(
+            (he.idx, he.to, he.face, he.next, he.opposite),
+            (42, to, face, next, opposite)
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "half-edge mesh is too large")]
+fn test_packed_index_limit() {
+    packed_index(NO_INDEX as usize);
 }
 
 #[test]
