@@ -76,7 +76,7 @@ fn par_count_kept_per_chunk(n: usize, keep: &(impl Fn(usize) -> bool + Sync)) ->
 /// Returns `get(i)` for all indices `i` in `0..n` for which `keep(i)` returns `true`, in ascending order of `i` (parallel implementation)
 ///
 /// The function `keep` has to be deterministic, it is evaluated twice per index.
-fn par_filter_map_indices<T: Send>(
+pub(crate) fn par_filter_map_indices<T: Send>(
     n: usize,
     keep: impl Fn(usize) -> bool + Sync,
     get: impl Fn(usize) -> T + Sync,

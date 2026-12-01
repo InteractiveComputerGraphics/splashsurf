@@ -2,6 +2,7 @@
 
 use crate::kernel::SymmetricKernel3d;
 use crate::profile;
+use crate::utils::par_filter_map_indices;
 use crate::{Aabb3d, Real};
 use crate::{ThreadSafe, kernel};
 use nalgebra::{SVector, Unit, Vector3};
@@ -30,6 +31,9 @@ struct SortedCellGrid<R: Real> {
     cell_keys: Vec<u64>,
     /// Offsets of the particles of each non-empty cell into the particle arrays (one additional entry at the end)
     cell_starts: Vec<usize>,
+    /// For each column of cells (i.e. cells with the same x and y index) the range of its non-empty cells in
+    /// `cell_keys` (one additional entry at the end), empty if there are too many columns compared to particles
+    column_starts: Vec<u32>,
     /// Positions of the particles, sorted by cell
     positions: Vec<Vector3<R>>,
     /// Volumes of the particles (needed to evaluate SPH sums), sorted by cell
@@ -309,12 +313,37 @@ impl<R: Real> SortedCellGrid<R> {
         let flat_key = |c: [i64; 3]| ((c[0] * n_cells[1] + c[1]) * n_cells[2] + c[2]) as u64;
 
         // Sort the particles by cell (and by index within a cell for a deterministic order)
-        let mut keyed_particles = particle_positions
-            .par_iter()
-            .enumerate()
-            .map(|(i, p)| (flat_key(cell_of(p)), i))
-            .collect::<Vec<_>>();
-        keyed_particles.par_sort_unstable();
+        let keyed_particles: Vec<(u64, usize)> = {
+            let num_index_bits = usize::BITS - particle_positions.len().leading_zeros();
+            let num_key_bits = u64::BITS
+                - n_cells
+                    .iter()
+                    .map(|&n| n as u64)
+                    .product::<u64>()
+                    .leading_zeros();
+            if num_index_bits + num_key_bits <= u64::BITS {
+                // Pack the key and the index into a single integer for faster sorting (same order)
+                let mut packed = particle_positions
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, p)| (flat_key(cell_of(p)) << num_index_bits) | i as u64)
+                    .collect::<Vec<_>>();
+                packed.par_sort_unstable();
+                let index_mask = (1_u64 << num_index_bits) - 1;
+                packed
+                    .into_par_iter()
+                    .map(|k| (k >> num_index_bits, (k & index_mask) as usize))
+                    .collect()
+            } else {
+                let mut keyed_particles = particle_positions
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, p)| (flat_key(cell_of(p)), i))
+                    .collect::<Vec<_>>();
+                keyed_particles.par_sort_unstable();
+                keyed_particles
+            }
+        };
 
         let (positions, (volumes, indices)): (Vec<_>, (Vec<_>, Vec<_>)) = keyed_particles
             .par_iter()
@@ -326,16 +355,37 @@ impl<R: Real> SortedCellGrid<R> {
             })
             .unzip();
 
-        // Extract the non-empty cells and the offsets of their particles
-        let mut cell_keys = Vec::new();
-        let mut cell_starts = Vec::new();
-        for (offset, &(key, _)) in keyed_particles.iter().enumerate() {
-            if cell_keys.last() != Some(&key) {
-                cell_keys.push(key);
-                cell_starts.push(offset);
-            }
-        }
+        // Extract the non-empty cells (where the key changes) and the offsets of their particles
+        let is_cell_start = |offset: usize| {
+            offset == 0 || keyed_particles[offset].0 != keyed_particles[offset - 1].0
+        };
+        let mut cell_starts =
+            par_filter_map_indices(keyed_particles.len(), is_cell_start, |offset| offset);
+        let cell_keys = cell_starts
+            .par_iter()
+            .map(|&offset| keyed_particles[offset].0)
+            .collect::<Vec<_>>();
         cell_starts.push(keyed_particles.len());
+
+        // Index of the non-empty cells per column to avoid searching all cells, only built if the
+        // number of columns is not excessive compared to the number of particles
+        let n_columns = (n_cells[0] * n_cells[1]) as usize;
+        let column_starts = if n_columns <= 8 * particle_positions.len() + (1 << 16)
+            && cell_keys.len() < u32::MAX as usize
+        {
+            let column_size = n_cells[2] as u64;
+            let mut column_starts = vec![0_u32; n_columns + 1];
+            // Count the non-empty cells per column (shifted by one for the exclusive prefix sum)
+            for &key in cell_keys.iter() {
+                column_starts[(key / column_size) as usize + 1] += 1;
+            }
+            for c in 0..n_columns {
+                column_starts[c + 1] += column_starts[c];
+            }
+            column_starts
+        } else {
+            Vec::new()
+        };
 
         Self {
             min,
@@ -343,6 +393,7 @@ impl<R: Real> SortedCellGrid<R> {
             n_cells,
             cell_keys,
             cell_starts,
+            column_starts,
             positions,
             volumes,
             indices,
@@ -383,19 +434,136 @@ impl<R: Real> SortedCellGrid<R> {
                 let key_lo = (column_base + k_lo) as u64;
                 let key_hi = (column_base + k_hi) as u64;
 
-                let first_cell = self.cell_keys.partition_point(|&key| key < key_lo);
+                // Search the non-empty cells only in the range of this column (if the column index exists)
+                let (search_start, search_end) = if self.column_starts.is_empty() {
+                    (0, self.cell_keys.len())
+                } else {
+                    let column = (i * n[1] + j) as usize;
+                    (
+                        self.column_starts[column] as usize,
+                        self.column_starts[column + 1] as usize,
+                    )
+                };
+                let first_cell = search_start
+                    + self.cell_keys[search_start..search_end].partition_point(|&key| key < key_lo);
                 let mut end_cell = first_cell;
                 while end_cell < self.cell_keys.len() && self.cell_keys[end_cell] <= key_hi {
                     end_cell += 1;
                 }
 
-                for p in self.cell_starts[first_cell]..self.cell_starts[end_cell] {
-                    let x_j = &self.positions[p];
-                    if (x_j - point).norm_squared() <= squared_radius {
-                        f(x_j, self.volumes[p], self.indices[p]);
+                // Collect the particles within the radius without branching (most candidates are
+                // outside), then call `f` for them in the same order
+                let mut within = [0_usize; 32];
+                let mut start = self.cell_starts[first_cell];
+                let end = self.cell_starts[end_cell];
+                while start < end {
+                    let chunk_end = (start + within.len()).min(end);
+                    let mut num_within = 0;
+                    for p in start..chunk_end {
+                        within[num_within] = p;
+                        num_within +=
+                            ((self.positions[p] - point).norm_squared() <= squared_radius) as usize;
                     }
+                    for &p in &within[..num_within] {
+                        f(&self.positions[p], self.volumes[p], self.indices[p]);
+                    }
+                    start = chunk_end;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::CubicSplineKernel;
+
+    /// Compares the interpolation with a brute-force evaluation of the SPH sums
+    fn check_against_brute_force(particles: &[Vector3<f64>], points: &[Vector3<f64>], h: f64) {
+        // Simple deterministic pseudo-random values per particle
+        let densities: Vec<f64> = (0..particles.len())
+            .map(|i| 900.0 + ((i * 37) % 200) as f64)
+            .collect();
+        let values: Vec<f64> = (0..particles.len())
+            .map(|i| ((i * 53) % 97) as f64 - 40.0)
+            .collect();
+        let mass = 0.5;
+
+        let interpolator = SphInterpolator::new(particles, &densities, mass, h);
+        let interpolated = interpolator.interpolate_scalar_quantity(&values, points, true);
+
+        let kernel = CubicSplineKernel::new(h);
+        for (point, value) in points.iter().zip(interpolated) {
+            let (mut sum, mut correction) = (0.0, 0.0);
+            for ((x_j, rho_j), a_j) in particles.iter().zip(&densities).zip(&values) {
+                let r = (x_j - point).norm();
+                if r <= h {
+                    let w = mass / rho_j * kernel.evaluate(r);
+                    sum += a_j * w;
+                    correction += w;
+                }
+            }
+            let expected = sum / correction;
+            assert!(
+                (value - expected).abs() <= 1e-10 * expected.abs().max(1.0),
+                "interpolated value {value} differs from brute-force value {expected}"
+            );
+        }
+    }
+
+    fn particle_block(n: usize, offset: Vector3<f64>, spacing: f64) -> Vec<Vector3<f64>> {
+        let mut particles = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                for k in 0..n {
+                    let jitter = ((i * 7 + j * 13 + k * 29) % 11) as f64 * 0.03 * spacing;
+                    particles.push(
+                        offset
+                            + Vector3::new(i as f64, j as f64, k as f64) * spacing
+                            + Vector3::repeat(jitter),
+                    );
+                }
+            }
+        }
+        particles
+    }
+
+    #[test]
+    fn test_interpolation_matches_brute_force() {
+        let h = 0.1;
+        let particles = particle_block(12, Vector3::zeros(), 0.025);
+        let points: Vec<_> = particles
+            .iter()
+            .step_by(7)
+            .map(|p| p + Vector3::new(0.011, -0.007, 0.013))
+            .collect();
+
+        let interpolator = SphInterpolator::new(&particles, &vec![1000.0; particles.len()], 1.0, h);
+        assert!(
+            !interpolator.grid.column_starts.is_empty(),
+            "test should cover the column index of the grid"
+        );
+        check_against_brute_force(&particles, &points, h);
+    }
+
+    #[test]
+    fn test_interpolation_matches_brute_force_sparse_grid() {
+        // Two blocks of particles far apart: too many columns for the column index of the grid
+        let h = 0.1;
+        let mut particles = particle_block(8, Vector3::zeros(), 0.025);
+        particles.extend(particle_block(8, Vector3::new(60.0, 60.0, 0.0), 0.025));
+        let points: Vec<_> = particles
+            .iter()
+            .step_by(5)
+            .map(|p| p + Vector3::new(-0.009, 0.012, 0.004))
+            .collect();
+
+        let interpolator = SphInterpolator::new(&particles, &vec![1000.0; particles.len()], 1.0, h);
+        assert!(
+            interpolator.grid.column_starts.is_empty(),
+            "test should cover the fallback without column index"
+        );
+        check_against_brute_force(&particles, &points, h);
     }
 }
