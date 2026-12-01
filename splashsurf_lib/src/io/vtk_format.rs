@@ -9,12 +9,14 @@ use anyhow::{Context, anyhow};
 use nalgebra::Vector3;
 use std::borrow::Cow;
 use std::fs::create_dir_all;
+use std::io::Write;
 use std::path::Path;
 use vtkio::IOBuffer;
 use vtkio::model::{
     Attribute, Attributes, CellType, Cells, PolyDataPiece, UnstructuredGridPiece, VertexNumbers,
 };
 use vtkio::model::{ByteOrder, DataSet, Version, Vtk};
+use vtkio::writer::WriteVtk;
 
 pub struct VtkFile {
     pieces: Vec<DataPiece>,
@@ -191,21 +193,47 @@ pub fn write_vtk<P: AsRef<Path>>(
     title: &str,
 ) -> Result<(), anyhow::Error> {
     profile!("write_vtk");
-    let vtk_file = Vtk {
-        version: Version::new_legacy(4, 2),
-        title: title.to_string(),
-        file_path: None,
-        byte_order: ByteOrder::BigEndian,
-        data: data.into_dataset(),
+    let vtk_file = {
+        profile!("convert to vtk data set");
+        Vtk {
+            version: Version::new_legacy(4, 2),
+            title: title.to_string(),
+            file_path: None,
+            byte_order: ByteOrder::BigEndian,
+            data: data.into_dataset(),
+        }
     };
 
     let filename = filename.as_ref();
     if let Some(dir) = filename.parent() {
         create_dir_all(dir).context("Failed to create parent directory of output file")?;
     }
-    vtk_file
-        .export_be(filename)
-        .context("Error while writing VTK output to file")
+
+    // Encoding into memory and writing the file at once is considerably faster than writing
+    // the (element-wise encoded) data through a buffered writer
+    let buffer = {
+        profile!("encode vtk file");
+        let mut buffer = Vec::new();
+        buffer
+            .write_vtk_be(vtk_file)
+            .context("Error while encoding VTK output")?;
+        buffer
+    };
+    {
+        profile!("write file");
+        // Write calls of a few MiB each: on Windows a single write call larger than ~16-24 MiB
+        // apparently bypasses the write-back caching and takes as long as the disk needs to store
+        // the data (about 10x slower for a 640 MB file on a SATA SSD), while chunks of 1-16 MiB
+        // only copy into the cache. On macOS the chunk size makes no difference.
+        const CHUNK_SIZE: usize = 4 << 20;
+        let mut file =
+            std::fs::File::create(filename).context("Error while creating VTK output file")?;
+        for chunk in buffer.chunks(CHUNK_SIZE) {
+            file.write_all(chunk)
+                .context("Error while writing VTK output to file")?;
+        }
+        Ok(())
+    }
 }
 
 /// Tries to read the given VTK file
