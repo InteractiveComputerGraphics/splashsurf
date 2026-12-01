@@ -13,6 +13,7 @@ The following changes are present in the `main` branch of the repository and are
  - Py: Add the `weighted_neighbor_counts` argument to `reconstruct_surface` and the `particle_weighted_neighbor_counts` property to `SurfaceReconstruction` (regenerated type stubs)
  - Lib: Faster neighborhood search and density computation in the subdomain-grid reconstruction by avoiding unpredictable branches: neighbors are collected without branching on the distance test, and the cubic spline kernel evaluates both pieces of the spline and selects the result (identical results)
  - Lib: Faster mesh cleanup (`marching_cubes_cleanup`) and other users of `HalfEdgeTriMesh` (e.g. barnacle decimation): parallel construction of the half-edge mesh for closed, manifold meshes (falls back to the sequential construction otherwise), parallel removal of deleted elements when converting back to a triangle mesh and cheaper checks of edge collapses (identical results)
+ - Lib: Store the half-edges of `HalfEdgeTriMesh` compactly with 32-bit indices (16 instead of 56 bytes per half-edge), which speeds up the mesh cleanup by about 18% and reduces the memory of the half-edges by about 70% (identical results). Meshes are limited to `u32::MAX - 1` vertices, triangles and half-edges (about 1.43 billion triangles for closed meshes), larger meshes cause a panic. **Breaking:** the field `HalfEdgeTriMesh::half_edges` is no longer public (use the new methods `half_edge_at` and `num_half_edges`) and `HalfEdgeTriMesh::opposite_mut` was removed
 
 ## Version 0.14.2
 
