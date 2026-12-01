@@ -12,6 +12,7 @@ The following changes are present in the `main` branch of the repository and are
  - CLI: Much faster computation of the smoothing weights (`--mesh-smoothing-weights=on`) with lower peak memory usage by using the weighted neighbor counts from the reconstruction instead of global neighborhood lists (identical results). The `reconstruction_pipeline` no longer implicitly returns the global neighborhood lists when smoothing weights are enabled
  - Py: Add the `weighted_neighbor_counts` argument to `reconstruct_surface` and the `particle_weighted_neighbor_counts` property to `SurfaceReconstruction` (regenerated type stubs)
  - Lib: Faster neighborhood search and density computation in the subdomain-grid reconstruction by avoiding unpredictable branches: neighbors are collected without branching on the distance test, and the cubic spline kernel evaluates both pieces of the spline and selects the result (identical results)
+ - Lib: Faster mesh cleanup (`marching_cubes_cleanup`) and other users of `HalfEdgeTriMesh` (e.g. barnacle decimation): parallel construction of the half-edge mesh for closed, manifold meshes (falls back to the sequential construction otherwise), parallel removal of deleted elements when converting back to a triangle mesh and cheaper checks of edge collapses (identical results)
 
 ## Version 0.14.2
 
