@@ -4,6 +4,7 @@ use crate::halfedge_mesh::{HalfEdgeTriMesh, IllegalHalfEdgeCollapse};
 use crate::mesh::{Mesh3d, MixedTriQuadMesh3d, TriMesh3d, TriMesh3dExt, TriangleOrQuadCell};
 use crate::topology::{Axis, DirectedAxis, Direction};
 use crate::uniform_grid::UniformCartesianCubeGrid3d;
+use crate::utils::par_true_indices;
 use crate::{Index, MapType, Real, SetType, profile};
 use log::{info, warn};
 use nalgebra::Vector3;
@@ -169,15 +170,16 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
             // these candidates (in the same order) gives exactly the same result as visiting all vertices.
             let candidates = {
                 profile!("find collapse candidates");
-                (0..mesh.vertices.len())
+                let is_candidate = (0..mesh.vertices.len())
                     .into_par_iter()
-                    .filter(|&v0| {
+                    .map(|v0| {
                         mesh.is_valid_vertex(v0)
                             && mesh
                                 .vertex_one_ring(v0)
                                 .any(|v1| nearest_grid_point[v0] == nearest_grid_point[v1])
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                par_true_indices(&is_candidate)
             };
 
             let mut collapse_count = 0;
@@ -186,11 +188,10 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
                     continue;
                 }
 
-                let grid_point = grid
-                    .try_unflatten_point_index(nearest_grid_point[v0])
-                    .map(|p| grid.point_coordinates(&p));
-
                 if let Some(max_snap_distance_sq) = max_snap_distance_sq {
+                    let grid_point = grid
+                        .try_unflatten_point_index(nearest_grid_point[v0])
+                        .map(|p| grid.point_coordinates(&p));
                     if let Some(grid_point) = grid_point {
                         // Check if this vertex is close enough to the grid vertex
                         if (mesh.vertices[v0] - grid_point).norm_squared() <= max_snap_distance_sq {

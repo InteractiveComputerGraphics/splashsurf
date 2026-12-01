@@ -57,6 +57,116 @@ impl<'a, T> UnsafeSlice<'a, T> {
     }
 }
 
+/// Chunk size used by the parallel compaction helpers
+const COMPACTION_CHUNK_SIZE: usize = 1 << 16;
+
+/// Counts per chunk of [`COMPACTION_CHUNK_SIZE`] indices how many of the indices `0..n` are selected by `keep`
+fn par_count_kept_per_chunk(n: usize, keep: &(impl Fn(usize) -> bool + Sync)) -> Vec<usize> {
+    (0..n)
+        .into_par_iter()
+        .step_by(COMPACTION_CHUNK_SIZE)
+        .map(|start| {
+            (start..(start + COMPACTION_CHUNK_SIZE).min(n))
+                .filter(|&i| keep(i))
+                .count()
+        })
+        .collect()
+}
+
+/// Returns `get(i)` for all indices `i` in `0..n` for which `keep(i)` returns `true`, in ascending order of `i` (parallel implementation)
+///
+/// The function `keep` has to be deterministic, it is evaluated twice per index.
+fn par_filter_map_indices<T: Send>(
+    n: usize,
+    keep: impl Fn(usize) -> bool + Sync,
+    get: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let chunk_counts = par_count_kept_per_chunk(n, &keep);
+    let total = chunk_counts.iter().sum();
+
+    // Split the (uninitialized) output storage into the ranges filled by each chunk
+    let mut filtered = Vec::with_capacity(total);
+    let mut chunk_outputs = Vec::with_capacity(chunk_counts.len());
+    let mut rest = &mut filtered.spare_capacity_mut()[..total];
+    for &count in chunk_counts.iter() {
+        let (current, remaining) = rest.split_at_mut(count);
+        chunk_outputs.push(current);
+        rest = remaining;
+    }
+
+    chunk_outputs
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(chunk, output)| {
+            let start = chunk * COMPACTION_CHUNK_SIZE;
+            let kept = (start..(start + COMPACTION_CHUNK_SIZE).min(n)).filter(|&i| keep(i));
+            let mut written = 0;
+            for (out, i) in output.iter_mut().zip(kept) {
+                out.write(get(i));
+                written += 1;
+            }
+            assert_eq!(
+                written,
+                output.len(),
+                "filter predicate is not deterministic"
+            );
+        });
+
+    // SAFETY: All `total` elements were initialized above (checked by the assertion in each chunk)
+    unsafe { filtered.set_len(total) };
+    filtered
+}
+
+/// Returns all elements `items[i]` for which `keep(i)` returns `true` in their original order (parallel implementation)
+///
+/// The function `keep` has to be deterministic, it is evaluated twice per index.
+pub(crate) fn par_filter_indexed<T: Copy + Send + Sync>(
+    items: &[T],
+    keep: impl Fn(usize) -> bool + Sync,
+) -> Vec<T> {
+    par_filter_map_indices(items.len(), keep, |i| items[i])
+}
+
+/// Returns all indices `i` with `flags[i] == true` in ascending order (parallel implementation)
+pub(crate) fn par_true_indices(flags: &[bool]) -> Vec<usize> {
+    par_filter_map_indices(flags.len(), |i| flags[i], |i| i)
+}
+
+/// Returns for each index `i` in `0..n` the number of indices `j < i` with `keep(j) == true` (parallel implementation)
+///
+/// For indices with `keep(i) == true` this is the new index after removing all other indices. Also
+/// returns the total number of kept indices. The function `keep` has to be deterministic.
+pub(crate) fn par_compacted_indices(
+    n: usize,
+    keep: impl Fn(usize) -> bool + Sync,
+) -> (Vec<usize>, usize) {
+    let chunk_counts = par_count_kept_per_chunk(n, &keep);
+    let chunk_offsets = chunk_counts
+        .iter()
+        .scan(0, |acc, &c| {
+            let offset = *acc;
+            *acc += c;
+            Some(offset)
+        })
+        .collect::<Vec<_>>();
+
+    let mut new_indices = vec![0; n];
+    new_indices
+        .par_chunks_mut(COMPACTION_CHUNK_SIZE)
+        .zip(chunk_offsets.par_iter())
+        .enumerate()
+        .for_each(|(chunk, (new_indices, &offset))| {
+            let mut counter = offset;
+            for (j, new_index) in new_indices.iter_mut().enumerate() {
+                *new_index = counter;
+                if keep(chunk * COMPACTION_CHUNK_SIZE + j) {
+                    counter += 1;
+                }
+            }
+        });
+    (new_indices, chunk_counts.iter().sum())
+}
+
 /// Ensures that at least the specified total capacity is reserved for the given vector
 pub(crate) fn reserve_total<T>(vec: &mut Vec<T>, total_capacity: usize) {
     if total_capacity > vec.capacity() {
