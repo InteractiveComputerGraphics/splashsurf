@@ -15,6 +15,107 @@ Notes:
  - Each entry shows the run closest to the median total time out of 10 runs. The entries were measured in sessions that ran the binaries of all commits interleaved (alternating order per round). The Mac is about 10% faster during the first minutes of sustained load, so new measurements should start after a few minutes of warm-up runs. Timings of different machines are not comparable, so new entries should be measured on the same machine as the previous ones whenever possible (and old versions can be re-measured for a new machine).
  - To add a new entry, follow the corresponding step in the [release checklist](RELEASE_CHECKLIST.md).
 
+## Unreleased (branch-free neighbor collection and kernel evaluation)
+
+Measured on 2026-12-04 on an Apple M5 Pro (18 cores, macOS 27.2) at commit "Speed up neighbor search and density computation by avoiding branches" (the binary still reports version 0.14.2).
+Total: **4.72 s** (median of 10 runs, range 4.69 s to 4.90 s).
+
+Changes since the previous entry: branch-free collection of the particle neighbors and branch-free evaluation of the cubic spline kernel in the density computation (see [CHANGELOG](CHANGELOG.md)).
+
+<details>
+<summary>Full log</summary>
+
+```
+[21:24:51.213][INFO] target/release/splashsurf v0.14.2 (splashsurf)
+[21:24:51.213][INFO] Called with command line: target/release/splashsurf reconstruct canyon_13353401_particles.xyz -r=0.011 -c=0.75 -l=2.0 -t=0.6 --mesh-smoothing-weights=on --mesh-smoothing-iters=15 --normals=on --normals-smoothing-iters=10 --output-dir=out
+[21:24:51.213][INFO] Using single precision (f32) for surface reconstruction.
+[21:24:51.213][INFO] Reading particle dataset from "canyon_13353401_particles.xyz"...
+[21:24:51.261][INFO] Successfully read dataset with 13353401 particle positions.
+[21:24:51.261][INFO] Vectorization enabled with support detected for NEON instructions.
+[21:24:51.263][INFO] Bounding box of particles with margin for levelset evaluation: [-25.006098, -5.014629, -40.06346] to [24.499493, 18.30621, 39.775795]
+[21:24:51.263][INFO] The ghost margin volume per subdomain is 81.03% of the subdomain volume
+[21:24:51.263][INFO] The ghost margin per subdomain is 6.06 MC cells or 0.09 subdomains wide
+[21:24:51.263][INFO] Number of subdomains: 642960 (94x45x152)
+[21:24:51.263][INFO] Number of MC cells per subdomain: 262144 (64x64x64)
+[21:24:51.263][INFO] Number of MC cells globally: 168548106240 (6016x2880x9728)
+[21:24:51.263][INFO] Starting classification of particles into subdomains.
+[21:24:51.322][INFO] Starting computation of global density vector.
+[21:24:51.644][INFO] Largest subdomain has 29220 particles.
+[21:24:51.644][INFO] Subdomains with 1461 or less particles will be considered sparse.
+[21:24:51.644][INFO] Starting reconstruction (level-set evaluation and local triangulation).
+[21:24:53.139][INFO] Starting stitching of subdomain meshes to global mesh.
+[21:24:53.187][INFO] Global mesh has 12281070 vertices and 24555344 triangles.
+[21:24:53.192][INFO] Post-processing: Performing mesh cleanup
+[21:24:54.893][INFO] Post-processing: Cleanup reduced number of vertices to 62.97% and number of triangles to 62.97% of original mesh.
+[21:24:54.894][INFO] Post-processing: Initializing interpolator...
+[21:24:54.894][INFO] Constructing global acceleration structure for SPH interpolation to 7733996 vertices...
+[21:24:54.951][INFO] Post-processing: Computing smoothing weights...
+[21:24:55.199][INFO] Post-processing: Smoothing mesh...
+[21:24:55.322][INFO] Post-processing: Computing surface normals...
+[21:24:55.322][INFO] Using area weighted triangle normals for surface normals
+[21:24:55.363][INFO] Post-processing: Smoothing normals...
+[21:24:55.583][INFO] Writing mesh with 7733996 vertices and 15462076 cells to "out/canyon_13353401_particles_surface.vtk"...
+[21:24:55.936][INFO] Successfully wrote mesh to file.
+[21:24:55.936][INFO] Successfully finished processing all inputs.
+[21:24:55.936][INFO] Timings:
+[21:24:55.936][INFO] reconstruct subcommand: 100.00%, 4722.85ms avg, 1 call (total: 4.723s)
+[21:24:55.936][INFO]   surface reconstruction: 100.00%, 4722.82ms avg, 1 call (total: 4.723s)
+[21:24:55.936][INFO]     loading particle positions: 1.02%, 47.97ms avg, 1 call (total: 0.048s)
+[21:24:55.936][INFO]     compute minimum enclosing aabb: 0.05%, 2.33ms avg, 1 call (total: 0.002s)
+[21:24:55.936][INFO]     surface reconstruction subdomain-grid: 40.83%, 1928.17ms avg, 1 call (total: 1.928s)
+[21:24:55.936][INFO]       decomposition: 3.05%, 58.81ms avg, 1 call (total: 0.059s)
+[21:24:55.936][INFO]         classifying particles: 30.82%, 18.12ms avg, 1 call (total: 0.018s)
+[21:24:55.936][INFO]         merging TL per cell particle counters: 0.69%, 0.40ms avg, 1 call (total: 0.000s)
+[21:24:55.936][INFO]         initializing flat subdomain data and index mapping: 0.15%, 0.09ms avg, 1 call (total: 0.000s)
+[21:24:55.936][INFO]         copying particles to subdomains: 57.47%, 33.80ms avg, 1 call (total: 0.034s)
+[21:24:55.936][INFO]         sort subdomain particles: 10.81%, 6.36ms avg, 1 call (total: 0.006s)
+[21:24:55.936][INFO]       compute_global_density_vector: 16.70%, 321.99ms avg, 1 call (total: 0.322s)
+[21:24:55.936][INFO]         subdomain density computation: ≈100.00%, 1.39ms avg, 3886 calls (total: 5.392s)
+[21:24:55.936][INFO]           collect subdomain data: 0.58%, 0.01ms avg, 3886 calls (total: 0.031s)
+[21:24:55.936][INFO]           initialize particle filter: 0.50%, 0.01ms avg, 3886 calls (total: 0.027s)
+[21:24:55.936][INFO]           neighborhood_search_spatial_hashing_flat_filtered: 64.83%, 0.90ms avg, 3886 calls (total: 3.496s)
+[21:24:55.936][INFO]             sort particles into dense cell grid: 3.54%, 0.03ms avg, 3886 calls (total: 0.124s)
+[21:24:55.936][INFO]             collect particle neighbors: 96.28%, 0.87ms avg, 3886 calls (total: 3.366s)
+[21:24:55.936][INFO]           sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered: 32.28%, 0.45ms avg, 3886 calls (total: 1.741s)
+[21:24:55.936][INFO]           update global density values: 1.74%, 0.02ms avg, 3886 calls (total: 0.094s)
+[21:24:55.936][INFO]       reconstruction: 77.53%, 1494.83ms avg, 1 call (total: 1.495s)
+[21:24:55.936][INFO]         subdomain reconstruction (dense): ≈93.04%, 14.08ms avg, 1760 calls (total: 24.788s)
+[21:24:55.936][INFO]           density grid loop (neon): 81.75%, 11.51ms avg, 1760 calls (total: 20.264s)
+[21:24:55.936][INFO]           mc triangulation loop: 18.00%, 2.53ms avg, 1760 calls (total: 4.461s)
+[21:24:55.936][INFO]         subdomain reconstruction (sparse): ≈6.96%, 0.87ms avg, 2126 calls (total: 1.854s)
+[21:24:55.936][INFO]           density grid loop (sparse): 50.11%, 0.44ms avg, 2126 calls (total: 0.929s)
+[21:24:55.936][INFO]           mc triangulation loop: 47.81%, 0.42ms avg, 2126 calls (total: 0.886s)
+[21:24:55.936][INFO]       stitching: 2.46%, 47.36ms avg, 1 call (total: 0.047s)
+[21:24:55.936][INFO]         surface patch offset scan: 0.08%, 0.04ms avg, 1 call (total: 0.000s)
+[21:24:55.936][INFO]         copy interior verts/tris: 42.35%, 20.06ms avg, 1 call (total: 0.020s)
+[21:24:55.936][INFO]         deduplicate exterior verts: 32.91%, 15.59ms avg, 1 call (total: 0.016s)
+[21:24:55.936][INFO]         copy exterior tris: 13.03%, 6.17ms avg, 1 call (total: 0.006s)
+[21:24:55.936][INFO]     postprocessing: 50.64%, 2391.71ms avg, 1 call (total: 2.392s)
+[21:24:55.936][INFO]       marching_cubes_cleanup: 69.36%, 1658.90ms avg, 1 call (total: 1.659s)
+[21:24:55.936][INFO]         determine nearest grid points: 0.49%, 8.08ms avg, 1 call (total: 0.008s)
+[21:24:55.936][INFO]         mesh displacement: 99.51%, 1650.81ms avg, 1 call (total: 1.651s)
+[21:24:55.936][INFO]           construct_half_edge_mesh: 35.96%, 593.56ms avg, 1 call (total: 0.594s)
+[21:24:55.936][INFO]           mesh displacement iteration: 54.27%, 223.96ms avg, 4 calls (total: 0.896s)
+[21:24:55.936][INFO]             find collapse candidates: 13.36%, 29.92ms avg, 4 calls (total: 0.120s)
+[21:24:55.936][INFO]       initialize interpolator: 2.38%, 57.04ms avg, 1 call (total: 0.057s)
+[21:24:55.936][INFO]         build sorted cell grid: 99.98%, 57.03ms avg, 1 call (total: 0.057s)
+[21:24:55.936][INFO]       compute smoothing weights: 10.37%, 248.10ms avg, 1 call (total: 0.248s)
+[21:24:55.936][INFO]         interpolate weighted neighbor counts: 98.79%, 245.10ms avg, 1 call (total: 0.245s)
+[21:24:55.936][INFO]           interpolate_quantity_inplace: 100.00%, 245.10ms avg, 1 call (total: 0.245s)
+[21:24:55.936][INFO]       mesh smoothing: 5.15%, 123.20ms avg, 1 call (total: 0.123s)
+[21:24:55.936][INFO]         laplacian_smoothing: 99.97%, 123.16ms avg, 1 call (total: 0.123s)
+[21:24:55.936][INFO]           laplacian_smoothing iter: 96.56%, 7.93ms avg, 15 calls (total: 0.119s)
+[21:24:55.936][INFO]       compute normals: 5.13%, 122.76ms avg, 1 call (total: 0.123s)
+[21:24:55.936][INFO]         mesh.par_vertex_normals: 33.20%, 40.76ms avg, 1 call (total: 0.041s)
+[21:24:55.936][INFO]         par_laplacian_smoothing_normals_inplace: 63.36%, 77.78ms avg, 1 call (total: 0.078s)
+[21:24:55.936][INFO]           smoothing iteration: 99.47%, 7.74ms avg, 10 calls (total: 0.077s)
+[21:24:55.936][INFO]     write surface mesh to file: 7.47%, 352.60ms avg, 1 call (total: 0.353s)
+[21:24:55.936][INFO]       write_vtk: 99.98%, 352.52ms avg, 1 call (total: 0.353s)
+[21:24:55.937][INFO] Finished at 2026-12-04T21:24:55.936686+01:00.
+```
+
+</details>
+
 ## Unreleased (weighted neighbor counts during the density computation)
 
 Measured on 2026-12-04 on an Apple M5 Pro (18 cores, macOS 27.2) at commit "Compute weighted neighbor counts during the density computation" (the binary still reports version 0.14.2).

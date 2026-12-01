@@ -519,53 +519,75 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
             neighbors,
         } = neighborhood_list;
 
+        // The neighbors are written without branching: every candidate is written to the next free
+        // slot of the buffer, but the number of neighbors `n` is only incremented if the candidate
+        // is actually a neighbor. The buffer is grown in advance to fit all candidates of a particle.
+        let mut n = 0;
+
         // Appends all particles of the sorted range of cells `[cell_begin, cell_end)` within the search radius
-        let collect_range = |neighbors: &mut Vec<usize>,
+        let collect_range = |neighbors: &mut [usize],
+                             n: &mut usize,
                              cell_begin: usize,
                              cell_end: usize,
                              particle_i: usize,
                              pos_i: &Vector3<R>| {
             let range = cell_start[cell_begin]..cell_start[cell_end];
+            let mut count = *n;
             for (&particle_j, pos_j) in sorted_indices[range.clone()]
                 .iter()
                 .zip(sorted_positions[range].iter())
             {
                 let dist_sq = (pos_j - pos_i).norm_squared();
-                if particle_j != particle_i && dist_sq < search_radius_squared {
-                    neighbors.push(particle_j);
-                }
+                neighbors[count] = particle_j;
+                count += (particle_j != particle_i && dist_sq < search_radius_squared) as usize;
             }
+            *n = count;
         };
 
         for (particle_i, pos_i) in particle_positions.iter().enumerate() {
             // Store start index of the current particle neighbor list
-            neighbor_ptr[particle_i] = neighbors.len();
+            neighbor_ptr[particle_i] = n;
 
             if !filter(particle_i) {
                 continue;
             }
 
             let [ci, cj, ck] = particle_cells[particle_i];
+            let i_range = ci.saturating_sub(1)..=(ci + 1).min(nx - 1);
+            let j_range = cj.saturating_sub(1)..=(cj + 1).min(ny - 1);
             let k_lo = ck.saturating_sub(1);
             let k_hi = (ck + 1).min(nz - 1);
 
+            // Make sure that the buffer can hold all candidates of the adjacent cells
+            let mut num_candidates = 0;
+            for i in i_range.clone() {
+                for j in j_range.clone() {
+                    num_candidates += cell_start[flat_cell([i, j, k_hi]) + 1]
+                        - cell_start[flat_cell([i, j, k_lo])];
+                }
+            }
+            if neighbors.len() < n + num_candidates {
+                neighbors.resize((n + num_candidates).max(2 * neighbors.len()), 0);
+            }
+
             // Adjacent cells in the order of `cells_adjacent_to_cell` (z is the fastest varying
             // index, so the cells k-1, k, k+1 of a column are contiguous in the sorted storage)
-            for i in ci.saturating_sub(1)..=(ci + 1).min(nx - 1) {
-                for j in cj.saturating_sub(1)..=(cj + 1).min(ny - 1) {
+            for i in i_range.clone() {
+                for j in j_range.clone() {
                     if i == ci && j == cj {
                         // Own column: cells k-1 and k+1, the particle's own cell is visited last
                         if ck > 0 {
                             let c = flat_cell([i, j, ck - 1]);
-                            collect_range(neighbors, c, c + 1, particle_i, pos_i);
+                            collect_range(neighbors, &mut n, c, c + 1, particle_i, pos_i);
                         }
                         if ck + 1 < nz {
                             let c = flat_cell([i, j, ck + 1]);
-                            collect_range(neighbors, c, c + 1, particle_i, pos_i);
+                            collect_range(neighbors, &mut n, c, c + 1, particle_i, pos_i);
                         }
                     } else {
                         collect_range(
                             neighbors,
+                            &mut n,
                             flat_cell([i, j, k_lo]),
                             flat_cell([i, j, k_hi]) + 1,
                             particle_i,
@@ -577,10 +599,11 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
 
             // The particle's own cell
             let c = flat_cell([ci, cj, ck]);
-            collect_range(neighbors, c, c + 1, particle_i, pos_i);
+            collect_range(neighbors, &mut n, c, c + 1, particle_i, pos_i);
         }
         // Store end of the last neighbor list
-        *neighbor_ptr.last_mut().unwrap() = neighbors.len();
+        neighbors.truncate(n);
+        *neighbor_ptr.last_mut().unwrap() = n;
     }
 }
 

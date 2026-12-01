@@ -69,29 +69,30 @@ impl<R: Real> CubicSplineKernel<R> {
     }
 
     /// The cubic spline function used by the cubic spline kernel
+    ///
+    /// Both pieces of the spline are evaluated and the result is selected afterwards, which avoids
+    /// unpredictable branches when evaluating the kernel for many neighbors at random distances.
+    #[inline(always)]
     #[replace_float_literals(R::from_float(literal))]
     fn cubic_function(q: R) -> R {
-        if q < R::one() {
-            (3.0 / (2.0 * R::pi())) * ((2.0 / 3.0) - q * q + 0.5 * q * q * q)
-        } else if q < 2.0 {
-            let x = 2.0 - q;
-            return (R::one() / (4.0 * R::pi())) * x * x * x;
-        } else {
-            return 0.0;
-        }
+        let inner = (3.0 / (2.0 * R::pi())) * ((2.0 / 3.0) - q * q + 0.5 * q * q * q);
+        let x = 2.0 - q;
+        let outer = (R::one() / (4.0 * R::pi())) * x * x * x;
+        let outer = if q < 2.0 { outer } else { 0.0 };
+        if q < R::one() { inner } else { outer }
     }
 
     /// The derivative of the cubic spline function used by the cubic spline kernel w.r.t to the parameter `q`
+    ///
+    /// Branch-free evaluation, see [`Self::cubic_function`].
+    #[inline(always)]
     #[replace_float_literals(R::from_float(literal))]
     fn cubic_function_dq(q: R) -> R {
-        if q < 1.0 {
-            (3.0 / (4.0 * R::pi())) * (-4.0 * q + 3.0 * q * q)
-        } else if q < 2.0 {
-            let x = 2.0 - q;
-            return -(3.0 / (4.0 * R::pi())) * x * x;
-        } else {
-            return 0.0;
-        }
+        let inner = (3.0 / (4.0 * R::pi())) * (-4.0 * q + 3.0 * q * q);
+        let x = 2.0 - q;
+        let outer = -(3.0 / (4.0 * R::pi())) * x * x;
+        let outer = if q < 2.0 { outer } else { 0.0 };
+        if q < 1.0 { inner } else { outer }
     }
 }
 
@@ -101,12 +102,14 @@ impl<R: Real> SymmetricKernel3d<R> for CubicSplineKernel<R> {
     }
 
     /// Evaluates the cubic spline kernel at the radial distance `r`
+    #[inline(always)]
     fn evaluate(&self, r: R) -> R {
         let q = (r + r) / self.compact_support_radius;
         self.normalization * Self::cubic_function(q)
     }
 
     /// Evaluates the gradient of the cubic spline kernel at the position `x`
+    #[inline(always)]
     fn evaluate_gradient(&self, x: Vector3<R>) -> Vector3<R> {
         // Kernel gradient is given by
         //   df/dq * dq/dr * dr/dx
@@ -130,6 +133,7 @@ impl<R: Real> SymmetricKernel3d<R> for CubicSplineKernel<R> {
     }
 
     /// Evaluates the norm of the gradient of the cubic spline kernel at the radial distance `r`
+    #[inline(always)]
     fn evaluate_gradient_norm(&self, r: R) -> R {
         let q = (r + r) / self.compact_support_radius;
 
