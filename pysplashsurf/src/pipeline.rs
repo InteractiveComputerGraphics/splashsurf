@@ -198,6 +198,8 @@ pub fn reconstruction_pipeline<'py>(
         enable_simd: simd,
         spatial_decomposition,
         global_neighborhood_list: false,
+        // Set automatically by the pipeline if required for post-processing
+        compute_weighted_neighbor_counts: false,
     };
 
     let postprocessing_args = splashsurf::reconstruct::ReconstructionPostprocessingParameters {

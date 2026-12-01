@@ -31,6 +31,7 @@ macro_rules! generate_single_particle_test {
                 ),
                 rest_density: 1000.0,
                 global_neighborhood_list: false,
+                compute_weighted_neighbor_counts: false,
             };
 
             let reconstruction =

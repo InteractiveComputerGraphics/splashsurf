@@ -24,6 +24,7 @@ pub struct PySurfaceReconstruction {
     particle_densities: Option<PyFloatVecWrapper>,
     particle_inside_aabb: Option<Vec<bool>>,
     particle_neighbors: Option<Py<PyNeighborhoodLists>>,
+    particle_weighted_neighbor_counts: Option<PyFloatVecWrapper>,
     mesh: Py<PyTriMesh3d>,
 }
 
@@ -42,6 +43,10 @@ impl PySurfaceReconstruction {
             particle_neighbors: reconstruction
                 .particle_neighbors
                 .map(|n| Py::new(py, PyNeighborhoodLists::from(n)))
+                .transpose()?,
+            particle_weighted_neighbor_counts: reconstruction
+                .particle_weighted_neighbor_counts
+                .map(PyFloatVecWrapper::try_from_generic)
                 .transpose()?,
             mesh: Py::new(py, PyTriMesh3d::try_from_generic(reconstruction.mesh)?)?,
         })
@@ -90,6 +95,18 @@ impl PySurfaceReconstruction {
             .map(|p| p.clone_ref(this.py()))
     }
 
+    /// The global array of per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (`None` if they were not requested)
+    #[getter]
+    fn particle_weighted_neighbor_counts<'py>(
+        this: Bound<'py, Self>,
+    ) -> PyResult<Option<Bound<'py, PyUntypedArray>>> {
+        this.borrow()
+            .particle_weighted_neighbor_counts
+            .as_ref()
+            .map(|p| p.view(this.into_any()))
+            .transpose()
+    }
+
     /// The reconstructed triangle mesh
     #[getter]
     fn mesh<'py>(this: Bound<'py, Self>) -> Py<PyTriMesh3d> {
@@ -123,6 +140,10 @@ impl PySurfaceReconstruction {
 ///     Flag to enable multi-threading for the reconstruction and post-processing steps.
 /// simd
 ///    Flag to enable SIMD vectorization for the reconstruction if supported by the CPU architecture.
+/// global_neighborhood_list
+///     Flag to return the global neighborhood lists of all particles.
+/// weighted_neighbor_counts
+///     Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (computed during the density computation).
 /// subdomain_grid
 ///     Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
 /// subdomain_grid_auto_disable
@@ -135,7 +156,7 @@ impl PySurfaceReconstruction {
 #[pyo3(signature = (particles, *,
     particle_radius, rest_density = 1000.0, smoothing_length, cube_size, iso_surface_threshold = 0.6,
     aabb_min = None, aabb_max = None,
-    multi_threading = true, simd = true, global_neighborhood_list = false,
+    multi_threading = true, simd = true, global_neighborhood_list = false, weighted_neighbor_counts = false,
     subdomain_grid = true, subdomain_grid_auto_disable = true, subdomain_num_cubes_per_dim = 64
 ))]
 pub fn reconstruct_surface<'py>(
@@ -150,6 +171,7 @@ pub fn reconstruct_surface<'py>(
     multi_threading: bool,
     simd: bool,
     global_neighborhood_list: bool,
+    weighted_neighbor_counts: bool,
     subdomain_grid: bool,
     subdomain_grid_auto_disable: bool,
     subdomain_num_cubes_per_dim: u32,
@@ -180,6 +202,7 @@ pub fn reconstruct_surface<'py>(
         enable_simd: simd,
         spatial_decomposition,
         global_neighborhood_list,
+        compute_weighted_neighbor_counts: weighted_neighbor_counts,
     };
 
     let element_type = particles.dtype();

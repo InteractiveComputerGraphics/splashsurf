@@ -185,6 +185,103 @@ pub fn sequential_compute_particle_densities_filtered<
     }
 }
 
+/// Returns the contribution of a neighbor at the given squared distance to the weighted neighbor count of a particle
+///
+/// The weighted neighbor count of a particle `i` is defined as `sum_j (1 - |x_i - x_j|^2 / h^2)` over all
+/// neighbors `j` within the compact support radius `h`. It is used e.g. for the weights of the feature
+/// preserving weighted Laplacian smoothing of the reconstructed surface (see the `splashsurf` CLI).
+#[inline(always)]
+pub(crate) fn weighted_neighbor_count_contribution<R: Real>(
+    squared_distance: R,
+    squared_compact_support_radius: R,
+) -> R {
+    R::one() - (squared_distance / squared_compact_support_radius).clamp(R::zero(), R::one())
+}
+
+/// Computes the weighted neighbor counts (see [`weighted_neighbor_count_contribution`]) of all particles from (global) neighborhood lists
+pub(crate) fn compute_weighted_neighbor_counts<R: Real>(
+    particle_positions: &[Vector3<R>],
+    particle_neighbor_lists: &[Vec<usize>],
+    compact_support_radius: R,
+    enable_multi_threading: bool,
+    weighted_neighbor_counts: &mut Vec<R>,
+) {
+    profile!("compute_weighted_neighbor_counts");
+    assert_eq!(particle_positions.len(), particle_neighbor_lists.len());
+
+    let squared_support = compact_support_radius * compact_support_radius;
+    let weighted_neighbor_count = |(x_i, neighbors): (&Vector3<R>, &Vec<usize>)| {
+        neighbors
+            .iter()
+            .map(|&j| {
+                let squared_distance = (x_i - particle_positions[j]).norm_squared();
+                weighted_neighbor_count_contribution(squared_distance, squared_support)
+            })
+            .fold(R::zero(), R::add)
+    };
+
+    weighted_neighbor_counts.clear();
+    if enable_multi_threading {
+        particle_positions
+            .par_iter()
+            .zip(particle_neighbor_lists.par_iter())
+            .map(weighted_neighbor_count)
+            .collect_into_vec(weighted_neighbor_counts);
+    } else {
+        weighted_neighbor_counts.extend(
+            particle_positions
+                .iter()
+                .zip(particle_neighbor_lists.iter())
+                .map(weighted_neighbor_count),
+        );
+    }
+}
+
+/// Computes the densities and the weighted neighbor counts (see [`weighted_neighbor_count_contribution`]) of all particles selected by the filter from neighborhood lists in a single pass
+///
+/// The densities are identical to the result of [`sequential_compute_particle_densities_filtered`].
+pub(crate) fn sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered<
+    R: Real,
+    Nl: NeighborhoodList + ?Sized,
+>(
+    particle_positions: &[Vector3<R>],
+    particle_neighbor_lists: &Nl,
+    compact_support_radius: R,
+    particle_rest_mass: R,
+    particle_densities: &mut Vec<R>,
+    weighted_neighbor_counts: &mut Vec<R>,
+    filter: impl Fn(usize) -> bool,
+) {
+    profile!("sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered");
+
+    init_density_storage(particle_densities, particle_positions.len());
+    init_density_storage(weighted_neighbor_counts, particle_positions.len());
+
+    let kernel = CubicSplineKernel::new(compact_support_radius);
+    let squared_support = compact_support_radius * compact_support_radius;
+
+    for (i, x_i) in particle_positions
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| filter(*i))
+    {
+        let mut density = kernel.evaluate(R::zero());
+        let mut weighted_neighbor_count = R::zero();
+        for x_j in particle_neighbor_lists
+            .neighbors(i)
+            .iter()
+            .map(|&j| &particle_positions[j])
+        {
+            let squared_distance = (x_j - x_i).norm_squared();
+            density += kernel.evaluate(squared_distance.sqrt());
+            weighted_neighbor_count +=
+                weighted_neighbor_count_contribution(squared_distance, squared_support);
+        }
+        particle_densities[i] = density * particle_rest_mass;
+        weighted_neighbor_counts[i] = weighted_neighbor_count;
+    }
+}
+
 /// Computes the individual densities of particles using a standard SPH sum, multi-threaded implementation
 #[inline(never)]
 pub fn parallel_compute_particle_densities<I: Index, R: Real>(

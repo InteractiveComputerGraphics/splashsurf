@@ -650,7 +650,8 @@ pub(crate) mod arguments {
                 enable_multi_threading: args.parallelize_over_particles.into_bool(),
                 enable_simd: args.simd.into_bool(),
                 spatial_decomposition,
-                global_neighborhood_list: args.mesh_smoothing_weights.into_bool(),
+                global_neighborhood_list: false,
+                compute_weighted_neighbor_counts: args.mesh_smoothing_weights.into_bool(),
             };
 
             // Optionally initialize thread pool
@@ -1025,10 +1026,10 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
     params: &splashsurf_lib::Parameters<R>,
     postprocessing: &ReconstructionPostprocessingParameters,
 ) -> Result<ReconstructionResult<I, R>, anyhow::Error> {
-    // Ensure that we get global neighborhood lists if required for post-processing
+    // Ensure that we get the weighted neighbor counts if required for post-processing
     let mut params = params.clone();
-    params.global_neighborhood_list =
-        params.global_neighborhood_list || postprocessing.mesh_smoothing_weights;
+    params.compute_weighted_neighbor_counts =
+        params.compute_weighted_neighbor_counts || postprocessing.mesh_smoothing_weights;
 
     // Perform the surface reconstruction
     let reconstruction = splashsurf_lib::reconstruct_surface::<I, R>(particle_positions, &params)?;
@@ -1160,61 +1161,19 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             profile!("compute smoothing weights");
             info!("Post-processing: Computing smoothing weights...");
 
-            // TODO: Switch between parallel/single threaded
-            // TODO: Re-use data from reconstruction?
-
-            // Global neighborhood search
-            let nl = reconstruction
-                .particle_neighbors.as_ref()
-                .map(Cow::Borrowed)
-                .unwrap_or_else(||
-                    {
-                        let search_radius = params.compact_support_radius;
-
-                        let mut domain = Aabb3d::from_points(filtered_particle_positions);
-                        domain.grow_uniformly(search_radius);
-
-                        let mut nl = Vec::new();
-                        splashsurf_lib::neighborhood_search::neighborhood_search_spatial_hashing_parallel::<I, R>(
-                            &domain,
-                            filtered_particle_positions,
-                            search_radius,
-                            &mut nl,
-                        );
-                        assert_eq!(nl.len(), filtered_particle_positions.len());
-                        Cow::Owned(nl)
-                    }
-                );
-
-            // Compute weighted neighbor count
-            let squared_r = params.compact_support_radius * params.compact_support_radius;
-            let weighted_ncounts = nl
-                .par_iter()
-                .enumerate()
-                .map(|(i, nl)| {
-                    nl.iter()
-                        .copied()
-                        .map(|j| {
-                            let dist = (filtered_particle_positions[i]
-                                - filtered_particle_positions[j])
-                                .norm_squared();
-
-                            R::one() - (dist / squared_r).clamp(R::zero(), R::one())
-                        })
-                        .fold(R::zero(), R::add)
-                })
-                .collect::<Vec<_>>();
+            // Weighted neighbor counts of the particles (computed during the density computation of the reconstruction)
+            let weighted_ncounts = reconstruction
+                .particle_weighted_neighbor_counts
+                .as_deref()
+                .expect("weighted neighbor counts are required for the smoothing weights");
+            assert_eq!(weighted_ncounts.len(), filtered_particle_positions.len());
 
             let vertex_weighted_num_neighbors = {
                 profile!("interpolate weighted neighbor counts");
                 interpolator
                     .as_ref()
                     .expect("interpolator is required")
-                    .interpolate_scalar_quantity(
-                        weighted_ncounts.as_slice(),
-                        mesh_with_data.vertices(),
-                        true,
-                    )
+                    .interpolate_scalar_quantity(weighted_ncounts, mesh_with_data.vertices(), true)
             };
 
             let smoothing_weights = {

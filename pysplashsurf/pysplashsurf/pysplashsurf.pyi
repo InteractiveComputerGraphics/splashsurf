@@ -266,6 +266,11 @@ class SurfaceReconstruction:
         The global neighborhood lists per particle (`None` if they were only computed locally)
         """
     @property
+    def particle_weighted_neighbor_counts(self) -> typing.Optional[numpy.typing.NDArray[typing.Any]]:
+        r"""
+        The global array of per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (`None` if they were not requested)
+        """
+    @property
     def mesh(self) -> TriMesh3d:
         r"""
         The reconstructed triangle mesh
@@ -531,7 +536,7 @@ def neighborhood_search_spatial_hashing_parallel(particle_positions: numpy.typin
         The radius per particle where other particles are considered neighbors.
     """
 
-def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle_radius: builtins.float, rest_density: builtins.float = 1000.0, smoothing_length: builtins.float, cube_size: builtins.float, iso_surface_threshold: builtins.float = 0.6, aabb_min: typing.Optional[typing.Sequence[builtins.float]] = None, aabb_max: typing.Optional[typing.Sequence[builtins.float]] = None, multi_threading: builtins.bool = True, simd: builtins.bool = True, global_neighborhood_list: builtins.bool = False, subdomain_grid: builtins.bool = True, subdomain_grid_auto_disable: builtins.bool = True, subdomain_num_cubes_per_dim: builtins.int = 64) -> SurfaceReconstruction:
+def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle_radius: builtins.float, rest_density: builtins.float = 1000.0, smoothing_length: builtins.float, cube_size: builtins.float, iso_surface_threshold: builtins.float = 0.6, aabb_min: typing.Optional[typing.Sequence[builtins.float]] = None, aabb_max: typing.Optional[typing.Sequence[builtins.float]] = None, multi_threading: builtins.bool = True, simd: builtins.bool = True, global_neighborhood_list: builtins.bool = False, weighted_neighbor_counts: builtins.bool = False, subdomain_grid: builtins.bool = True, subdomain_grid_auto_disable: builtins.bool = True, subdomain_num_cubes_per_dim: builtins.int = 64) -> SurfaceReconstruction:
     r"""
     Performs a surface reconstruction from the given particles without additional post-processing
     
@@ -559,6 +564,10 @@ def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle
         Flag to enable multi-threading for the reconstruction and post-processing steps.
     simd
        Flag to enable SIMD vectorization for the reconstruction if supported by the CPU architecture.
+    global_neighborhood_list
+        Flag to return the global neighborhood lists of all particles.
+    weighted_neighbor_counts
+        Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (computed during the density computation).
     subdomain_grid
         Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
     subdomain_grid_auto_disable

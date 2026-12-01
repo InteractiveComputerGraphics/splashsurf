@@ -186,6 +186,10 @@ pub struct Parameters<R: Scalar> {
     /// Depending on the settings of the reconstruction, neighborhood lists are only computed locally
     /// in subdomains. Enabling this flag joins this data over all particles which can add a small overhead.
     pub global_neighborhood_list: bool,
+    /// Whether to compute and return per particle weighted neighbor counts from the reconstruction
+    /// (see [`SurfaceReconstruction::particle_weighted_neighbor_counts`]).
+    /// They are computed during the density computation which adds a small overhead.
+    pub compute_weighted_neighbor_counts: bool,
 }
 
 impl<R: Real> Parameters<R> {
@@ -206,6 +210,7 @@ impl<R: Real> Parameters<R> {
             enable_simd: true,
             spatial_decomposition: Default::default(),
             global_neighborhood_list: false,
+            compute_weighted_neighbor_counts: false,
         }
     }
 
@@ -238,6 +243,7 @@ impl<R: Real> Parameters<R> {
             enable_simd: self.enable_simd,
             spatial_decomposition: self.spatial_decomposition.clone(),
             global_neighborhood_list: self.global_neighborhood_list,
+            compute_weighted_neighbor_counts: self.compute_weighted_neighbor_counts,
         })
     }
 }
@@ -255,6 +261,13 @@ pub struct SurfaceReconstruction<I: Scalar, R: Scalar + Send + Default> {
     pub particle_inside_aabb: Option<Vec<bool>>,
     /// Per particles neighbor lists
     pub particle_neighbors: Option<Vec<Vec<usize>>>,
+    /// Per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all neighbors `j` within the compact support radius `h` (contains only data of particles inside the domain)
+    ///
+    /// Only computed if requested with [`Parameters::compute_weighted_neighbor_counts`].
+    ///
+    /// Useful as a cheap measure of how "deep" a particle is inside the fluid, e.g. used for the feature
+    /// preserving weighted smoothing of the reconstructed surface.
+    pub particle_weighted_neighbor_counts: Option<Vec<R>>,
     /// Surface mesh that is the result of the surface reconstruction
     pub mesh: TriMesh3d<R>,
     /// Workspace with allocated memory for subsequent surface reconstructions
@@ -269,6 +282,7 @@ impl<I: Index, R: Real> Default for SurfaceReconstruction<I, R> {
             subdomain_grid: None,
             particle_densities: None,
             particle_neighbors: None,
+            particle_weighted_neighbor_counts: None,
             particle_inside_aabb: None,
             mesh: TriMesh3d::default(),
             workspace: ReconstructionWorkspace::default(),

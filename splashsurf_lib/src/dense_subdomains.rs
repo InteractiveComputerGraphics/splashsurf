@@ -15,7 +15,10 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use thread_local::ThreadLocal;
 
-use crate::density_map::sequential_compute_particle_densities_filtered;
+use crate::density_map::{
+    sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered,
+    sequential_compute_particle_densities_filtered,
+};
 use crate::kernel::{CubicSplineKernel, SymmetricKernel3d};
 use crate::marching_cubes::marching_cubes_lut::marching_cubes_triangulation_iter;
 use crate::mesh::{HexMesh3d, TriMesh3d};
@@ -59,6 +62,8 @@ pub(crate) struct ParametersSubdomainGrid<I: Index, R: Real> {
     pub chunk_size: usize,
     /// Whether to return the global particle neighborhood list instead of only using per-domain lists internally
     pub global_neighborhood_list: bool,
+    /// Whether to compute per particle weighted neighbor counts during the density computation
+    pub compute_weighted_neighbor_counts: bool,
 }
 
 impl<I: Index, R: Real> ParametersSubdomainGrid<I, R> {
@@ -240,6 +245,7 @@ pub(crate) fn initialize_parameters<I: Index, R: Real>(
         subdomain_grid,
         chunk_size,
         global_neighborhood_list: parameters.global_neighborhood_list,
+        compute_weighted_neighbor_counts: parameters.compute_weighted_neighbor_counts,
     })
 }
 
@@ -497,11 +503,17 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     parameters: &ParametersSubdomainGrid<I, R>,
     global_particles: &[Vector3<R>],
     subdomains: &Subdomains<I>,
-) -> (Vec<R>, Vec<Vec<usize>>) {
+) -> (Vec<R>, Option<Vec<R>>, Vec<Vec<usize>>) {
     profile!(parent, "compute_global_density_vector");
     info!("Starting computation of global density vector.");
 
+    let compute_weighted_neighbor_counts = parameters.compute_weighted_neighbor_counts;
     let global_particle_densities = Mutex::new(vec![R::zero(); global_particles.len()]);
+    let global_weighted_neighbor_counts = Mutex::new(if compute_weighted_neighbor_counts {
+        vec![R::zero(); global_particles.len()]
+    } else {
+        Vec::new()
+    });
     let global_neighbors = Mutex::new(vec![Vec::new(); global_particles.len()]);
 
     #[derive(Default)]
@@ -512,6 +524,8 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
         neighborhood_lists: FlatNeighborhoodList,
         // Per particle density values of this subdomain
         particle_densities: Vec<R>,
+        // Per particle weighted neighbor counts of this subdomain
+        weighted_neighbor_counts: Vec<R>,
         // Per particle flag whether the particle is in the interior of this subdomain (non-ghost particle)
         is_inside: Vec<bool>,
     }
@@ -533,6 +547,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
                 subdomain_particles,
                 neighborhood_lists,
                 particle_densities,
+                weighted_neighbor_counts,
                 is_inside,
             } = &mut *workspace;
 
@@ -575,6 +590,8 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
                 );
             }
 
+            // The neighborhood lists of a subdomain fit into the cache, so computing densities and weighted
+            // neighbor counts from them is faster than evaluating them directly during the search
             neighborhood_search_spatial_hashing_flat_filtered::<I, R>(
                 &margin_aabb,
                 subdomain_particles,
@@ -583,34 +600,49 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
                 |i| is_inside[i],
             );
 
-            sequential_compute_particle_densities_filtered::<I, R, _>(
-                subdomain_particles,
-                neighborhood_lists,
-                parameters.compact_support_radius,
-                parameters.particle_rest_mass,
-                particle_densities,
-                |i| is_inside[i],
-            );
+            if compute_weighted_neighbor_counts {
+                sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered(
+                    subdomain_particles,
+                    neighborhood_lists,
+                    parameters.compact_support_radius,
+                    parameters.particle_rest_mass,
+                    particle_densities,
+                    weighted_neighbor_counts,
+                    |i| is_inside[i],
+                );
+            } else {
+                sequential_compute_particle_densities_filtered::<I, R, _>(
+                    subdomain_particles,
+                    neighborhood_lists,
+                    parameters.compact_support_radius,
+                    parameters.particle_rest_mass,
+                    particle_densities,
+                    |i| is_inside[i],
+                );
+            }
 
             // Write particle densities into global storage
             {
                 profile!("update global density values");
-                // Lock global vector while this subdomain writes into it
-                let mut global_particle_densities = global_particle_densities.lock();
-                is_inside
-                    .iter()
-                    .copied()
-                    .zip(
-                        subdomain_particle_indices
-                            .iter()
-                            .copied()
-                            .zip(particle_densities.iter().copied()),
-                    )
-                    // Update density values only for particles inside the subdomain (ghost particles have wrong values)
-                    .filter(|(is_inside, _)| *is_inside)
-                    .for_each(|(_, (particle_idx, density))| {
-                        global_particle_densities[particle_idx] = density;
-                    });
+                // Lock global vectors while this subdomain writes into them
+                // Writes the values of particles inside the subdomain into the global storage (ghost particles have wrong values)
+                let write_inside_values = |global_values: &Mutex<Vec<R>>, values: &[R]| {
+                    // Lock global vector while this subdomain writes into it
+                    let mut global_values = global_values.lock();
+                    is_inside
+                        .iter()
+                        .copied()
+                        .zip(subdomain_particle_indices.iter().copied().zip(values))
+                        .filter(|(is_inside, _)| *is_inside)
+                        .for_each(|(_, (particle_idx, &value))| {
+                            global_values[particle_idx] = value
+                        });
+                };
+
+                write_inside_values(&global_particle_densities, particle_densities);
+                if compute_weighted_neighbor_counts {
+                    write_inside_values(&global_weighted_neighbor_counts, weighted_neighbor_counts);
+                }
             }
 
             // Write particle neighbor lists into global storage
@@ -640,9 +672,15 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
         });
 
     let global_particle_densities = global_particle_densities.into_inner();
+    let global_weighted_neighbor_counts =
+        compute_weighted_neighbor_counts.then(|| global_weighted_neighbor_counts.into_inner());
     let global_neighbors = global_neighbors.into_inner();
 
-    (global_particle_densities, global_neighbors)
+    (
+        global_particle_densities,
+        global_weighted_neighbor_counts,
+        global_neighbors,
+    )
 }
 
 pub(crate) struct SurfacePatch<I: Index, R: Real> {
