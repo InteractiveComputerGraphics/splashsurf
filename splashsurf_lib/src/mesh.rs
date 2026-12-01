@@ -1531,6 +1531,7 @@ impl_into_vtk!(PointCloud3d);
 #[cfg(feature = "vtk_extras")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vtk_extras")))]
 pub mod vtk_helper {
+    use rayon::prelude::*;
     use vtkio::IOBuffer;
     use vtkio::model::{
         Attributes, CellType, Cells, DataSet, UnstructuredGridPiece, VertexNumbers,
@@ -1614,17 +1615,36 @@ pub mod vtk_helper {
     where
         R: Real,
         MeshT: Mesh3d<R> + 'a,
-        <MeshT as Mesh3d<R>>::Cell: HasVtkCellType,
+        <MeshT as Mesh3d<R>>::Cell: HasVtkCellType + Sync,
     {
-        let points = {
-            let mut points: Vec<R> = Vec::with_capacity(mesh.vertices().len() * 3);
-            points.extend(mesh.vertices().iter().flat_map(|p| p.as_slice()));
-            points
-        };
+        let points = mesh
+            .vertices()
+            .par_iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect::<Vec<_>>()
+            .into_flattened();
 
-        let vertices = {
-            let mut vertices =
-                Vec::with_capacity(mesh.cells().len() * (MeshT::Cell::expected_num_vertices() + 1));
+        // Legacy cell connectivity: number of vertices of the cell followed by its vertex indices
+        let expected_num_vertices = MeshT::Cell::expected_num_vertices();
+        let vertices = if mesh
+            .cells()
+            .par_iter()
+            .all(|c| c.num_vertices() == expected_num_vertices)
+        {
+            // All cells have the same number of vertices: fill the connectivity in parallel
+            let mut vertices = vec![0_u32; mesh.cells().len() * (expected_num_vertices + 1)];
+            vertices
+                .par_chunks_mut(expected_num_vertices + 1)
+                .zip(mesh.cells().par_iter())
+                .for_each(|(out, cell)| {
+                    out[0] = expected_num_vertices as u32;
+                    for (o, &v) in out[1..].iter_mut().zip(cell.vertices()) {
+                        *o = v as u32;
+                    }
+                });
+            vertices
+        } else {
+            let mut vertices = Vec::with_capacity(mesh.cells().len() * (expected_num_vertices + 1));
             for cell in mesh.cells().iter() {
                 vertices.push(cell.num_vertices() as u32);
                 cell.vertices()
@@ -1635,8 +1655,11 @@ pub mod vtk_helper {
             vertices
         };
 
-        let mut cell_types = Vec::with_capacity(mesh.cells().len());
-        cell_types.extend(mesh.cells().iter().map(|c| c.vtk_cell_type()));
+        let cell_types = mesh
+            .cells()
+            .par_iter()
+            .map(|c| c.vtk_cell_type())
+            .collect::<Vec<_>>();
 
         new_unstructured_grid_piece(points, vertices, cell_types)
     }
