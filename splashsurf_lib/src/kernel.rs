@@ -204,6 +204,13 @@ impl CubicSplineKernelNeonF32 {
         }
     }
 
+    /// Evaluates the cubic spline kernel at a single radial distance with exactly the same operations (and rounding) as [`Self::evaluate`]
+    #[target_feature(enable = "neon")]
+    pub fn evaluate_single(&self, r: f32) -> f32 {
+        use core::arch::aarch64::*;
+        vgetq_lane_f32::<0>(self.evaluate(vdupq_n_f32(r)))
+    }
+
     /// Evaluates the cubic spline kernel at the specified radial distances
     #[target_feature(enable = "neon")]
     pub fn evaluate(&self, r: float32x4_t) -> float32x4_t {
@@ -340,6 +347,16 @@ impl CubicSplineKernelAvxF32 {
             compact_support_inv,
             sigma,
         }
+    }
+
+    /// Evaluates the cubic spline kernel at a single radial distance with exactly the same operations (and rounding) as [`Self::evaluate`]
+    #[target_feature(enable = "avx2,fma")]
+    pub fn evaluate_single(&self, r: f32) -> f32 {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        _mm256_cvtss_f32(self.evaluate(_mm256_set1_ps(r)))
     }
 
     /// Evaluates the cubic spline kernel at the specified radial distances
