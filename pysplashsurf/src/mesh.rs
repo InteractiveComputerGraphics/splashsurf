@@ -11,7 +11,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict};
 use pyo3_stub_gen::derive::*;
-use splashsurf_lib::mesh::TriangleCell;
+use splashsurf_lib::mesh::{TriangleCell, VertexVertexConnectivity};
 use splashsurf_lib::{
     Real,
     mesh::{
@@ -63,11 +63,11 @@ pub fn get_triangle_mesh_generic<'py>(mesh: &Bound<'py, PyAny>) -> Option<Py<PyT
 #[pyclass]
 #[pyo3(name = "VertexVertexConnectivity")]
 pub struct PyVertexVertexConnectivity {
-    pub(crate) connectivity: Vec<Vec<usize>>,
+    pub(crate) connectivity: VertexVertexConnectivity,
 }
 
 impl PyVertexVertexConnectivity {
-    pub fn new(connectivity: Vec<Vec<usize>>) -> Self {
+    pub fn new(connectivity: VertexVertexConnectivity) -> Self {
         Self { connectivity }
     }
 }
@@ -77,13 +77,12 @@ impl PyVertexVertexConnectivity {
 impl PyVertexVertexConnectivity {
     /// Returns a copy of the wrapped connectivity data
     pub fn copy_connectivity(&self) -> Vec<Vec<usize>> {
-        self.connectivity.clone()
+        self.connectivity.to_vec_vec()
     }
 
-    /// Returns the wrapped connectivity data by moving it out of this object (zero copy)
+    /// Returns the wrapped connectivity data by moving it out of this object
     pub fn take_connectivity(&mut self) -> Vec<Vec<usize>> {
-        // TODO: Check if this is actually zero-copy with the conversion to Python lists
-        std::mem::take(&mut self.connectivity)
+        std::mem::take(&mut self.connectivity).to_vec_vec()
     }
 }
 

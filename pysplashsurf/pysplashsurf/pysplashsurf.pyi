@@ -350,7 +350,7 @@ class VertexVertexConnectivity:
         """
     def take_connectivity(self) -> builtins.list[builtins.list[builtins.int]]:
         r"""
-        Returns the wrapped connectivity data by moving it out of this object (zero copy)
+        Returns the wrapped connectivity data by moving it out of this object
         """
 
 @typing.final

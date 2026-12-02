@@ -2,8 +2,10 @@
 //!
 //! See [`HalfEdgeTriMesh`] for more information.
 
-use crate::mesh::{Mesh3d, TriMesh3d, TriMesh3dExt};
-use crate::utils::{par_compacted_indices, par_filter_indexed};
+use crate::mesh::{Mesh3d, TriMesh3d, TriMesh3dExt, VertexVertexConnectivity};
+use crate::utils::{
+    UnsafeSlice, par_compacted_indices, par_filter_indexed, par_filter_map_indices,
+};
 use crate::{Real, profile};
 use nalgebra::{Scalar, Vector3};
 use rayon::prelude::*;
@@ -116,14 +118,139 @@ pub struct HalfEdgeTriMesh<R: Scalar> {
     pub triangles: Vec<[usize; 3]>,
     /// All half-edges in the mesh (use [`HalfEdgeTriMesh::half_edge_at`] to access them)
     half_edges: Vec<PackedHalfEdge>,
-    /// Connectivity map of all vertices to their connected neighbors
-    vertex_half_edge_map: Vec<Vec<usize>>,
+    /// Connectivity map of all vertices to their outgoing half-edges
+    vertex_half_edge_map: VertexHalfEdgeMap,
+    /// Reusable buffer for the half-edge collapse
+    collapse_buffer: Vec<u32>,
     /// Set of all vertices marked for removal
     removed_vertices: IndexFlags,
     /// Set of all triangles marked for removal
     removed_triangles: IndexFlags,
     /// Set of all half edges marked for removal
     removed_half_edges: IndexFlags,
+}
+
+/// Lists of the outgoing half-edges of all vertices, stored in a single flat array
+///
+/// Each vertex has a slot (a range of the flat array) that holds its list. A list that outgrows its
+/// slot is moved to a new slot at the end of the array (the old slot is not reused). This avoids a
+/// separate allocation per vertex, which would be costly to create and to free for large meshes.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct VertexHalfEdgeMap {
+    /// Slot of each vertex
+    slots: Vec<Slot>,
+    /// Storage of all slots
+    data: Vec<u32>,
+}
+
+/// Range of a list in the flat storage of a [`VertexHalfEdgeMap`]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct Slot {
+    /// Start of the slot
+    start: usize,
+    /// Number of entries
+    len: u32,
+    /// Capacity of the slot
+    cap: u32,
+}
+
+impl VertexHalfEdgeMap {
+    /// Creates empty lists with slots of the given capacities
+    fn with_capacities(capacities: &[usize]) -> Self {
+        let mut slots = Vec::with_capacity(capacities.len());
+        let mut start = 0;
+        for &cap in capacities {
+            slots.push(Slot {
+                start,
+                len: 0,
+                cap: packed_index(cap),
+            });
+            start += cap;
+        }
+        Self {
+            slots,
+            data: vec![0; start],
+        }
+    }
+
+    /// Returns the number of vertices
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the list of the given vertex
+    #[inline(always)]
+    fn get(&self, v: usize) -> &[u32] {
+        let slot = self.slots[v];
+        &self.data[slot.start..slot.start + slot.len as usize]
+    }
+
+    /// Appends a half-edge to the list of the given vertex
+    fn push(&mut self, v: usize, he: u32) {
+        let slot = self.slots[v];
+        if slot.len == slot.cap {
+            self.relocate(v, (2 * slot.cap as usize).max(4));
+        }
+        let slot = &mut self.slots[v];
+        self.data[slot.start + slot.len as usize] = he;
+        slot.len += 1;
+    }
+
+    /// Moves the list of the given vertex to a new slot with the given capacity at the end of the storage
+    fn relocate(&mut self, v: usize, cap: usize) {
+        let slot = self.slots[v];
+        let start = self.data.len();
+        self.data
+            .extend_from_within(slot.start..slot.start + slot.len as usize);
+        self.data.resize(start + cap, 0);
+        self.slots[v] = Slot {
+            start,
+            len: slot.len,
+            cap: packed_index(cap),
+        };
+    }
+
+    /// Replaces the list of the given vertex
+    fn set(&mut self, v: usize, list: &[u32]) {
+        if list.len() > self.slots[v].cap as usize {
+            self.relocate(v, list.len());
+        }
+        let slot = &mut self.slots[v];
+        self.data[slot.start..slot.start + list.len()].copy_from_slice(list);
+        slot.len = list.len() as u32;
+    }
+
+    /// Removes all half-edges from the list of the given vertex that do not satisfy the predicate (keeps the order)
+    fn retain(&mut self, v: usize, mut keep: impl FnMut(u32) -> bool) {
+        let slot = &mut self.slots[v];
+        let list = &mut self.data[slot.start..slot.start + slot.len as usize];
+        let mut n = 0;
+        for i in 0..list.len() {
+            if keep(list[i]) {
+                list[n] = list[i];
+                n += 1;
+            }
+        }
+        slot.len = n as u32;
+    }
+
+    /// Clears the list of the given vertex (keeps its slot)
+    fn clear(&mut self, v: usize) {
+        self.slots[v].len = 0;
+    }
+
+    /// Exchanges the slots (and the lists) of two vertices
+    fn swap_slots(&mut self, a: usize, b: usize) {
+        self.slots.swap(a, b);
+    }
+
+    /// Returns the lists of all vertices (for tests)
+    #[cfg(test)]
+    fn to_vec_vec(&self) -> Vec<Vec<usize>> {
+        (0..self.len())
+            .map(|v| self.get(v).iter().map(|&he| he as usize).collect())
+            .collect()
+    }
 }
 
 /// Set of indices stored as dense flags (much faster than a hash set for the dense index ranges of a mesh)
@@ -170,41 +297,40 @@ pub enum IllegalHalfEdgeCollapse {
 
 impl<R: Real> HalfEdgeTriMesh<R> {
     /// Converts this mesh into a simple triangle mesh and a vertex-vertex connectivity map
-    pub fn into_parts(mut self, keep_vertices: bool) -> (TriMesh3d<R>, Vec<Vec<usize>>) {
+    pub fn into_parts(mut self, keep_vertices: bool) -> (TriMesh3d<R>, VertexVertexConnectivity) {
         profile!("into_parts");
-        Self::compute_vertex_vertex_connectivity(&mut self.vertex_half_edge_map, &self.half_edges);
-        self.garbage_collection_for_trimesh(keep_vertices);
+        let vertex_connectivity = self.garbage_collection_for_trimesh(keep_vertices);
         let mesh = TriMesh3d {
             vertices: self.vertices,
             triangles: self.triangles,
         };
-        (mesh, self.vertex_half_edge_map)
+        (mesh, vertex_connectivity)
     }
 
     /// Returns the valence of a vertex (size of its one-ring)
     pub fn vertex_one_ring_len(&self, vertex: usize) -> usize {
-        self.vertex_half_edge_map[vertex].len()
+        self.vertex_half_edge_map.get(vertex).len()
     }
 
     /// Returns the index of the `i`-th vertex from the one-ring of the given vertex
     pub fn vertex_one_ring_ith(&self, vertex: usize, i: usize) -> usize {
-        self.half_edges[self.vertex_half_edge_map[vertex][i]].to as usize
+        self.half_edges[self.vertex_half_edge_map.get(vertex)[i] as usize].to as usize
     }
 
     /// Iterator over the one-ring vertex neighbors of the given vertex
     pub fn vertex_one_ring(&self, vertex: usize) -> impl Iterator<Item = usize> + '_ {
-        self.vertex_half_edge_map[vertex]
+        self.vertex_half_edge_map
+            .get(vertex)
             .iter()
-            .copied()
-            .map(|he_i| self.half_edges[he_i].to as usize)
+            .map(|&he_i| self.half_edges[he_i as usize].to as usize)
     }
 
     /// Iterator over the outgoing half-edges of the given vertex
     pub fn outgoing_half_edges(&self, vertex: usize) -> impl Iterator<Item = HalfEdge> + '_ {
-        self.vertex_half_edge_map[vertex]
+        self.vertex_half_edge_map
+            .get(vertex)
             .iter()
-            .copied()
-            .map(|he_i| self.half_edges[he_i].unpack(he_i))
+            .map(|&he_i| self.half_edges[he_i as usize].unpack(he_i as usize))
     }
 
     /// Iterator over all incident faces of the given vertex
@@ -214,14 +340,14 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
     /// Returns the half-edge between the "from" and "to" vertex if it exists in the mesh
     pub fn half_edge(&self, from: usize, to: usize) -> Option<HalfEdge> {
-        let from_edges = self
-            .vertex_half_edge_map
-            .get(from)
-            .expect("vertex must be part of the mesh");
-        for &he_idx in from_edges {
-            let he = self.half_edges[he_idx];
+        assert!(
+            from < self.vertex_half_edge_map.len(),
+            "vertex must be part of the mesh"
+        );
+        for &he_idx in self.vertex_half_edge_map.get(from) {
+            let he = self.half_edges[he_idx as usize];
             if he.to as usize == to {
-                return Some(he.unpack(he_idx));
+                return Some(he.unpack(he_idx as usize));
             }
         }
 
@@ -235,13 +361,14 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
     /// Returns whether the given vertex is a boundary vertex
     pub fn is_boundary_vertex(&self, vert_idx: usize) -> bool {
-        let hes = self
-            .vertex_half_edge_map
+        assert!(
+            vert_idx < self.vertex_half_edge_map.len(),
+            "vertex must be part of the mesh"
+        );
+        self.vertex_half_edge_map
             .get(vert_idx)
-            .expect("vertex must be part of the mesh");
-        hes.iter()
-            .copied()
-            .any(|he_idx| self.half_edges[he_idx].face == NO_INDEX)
+            .iter()
+            .any(|&he_idx| self.half_edges[he_idx as usize].face == NO_INDEX)
     }
 
     /// Returns whether the given triangle is valid (i.e. not marked as removed)
@@ -329,15 +456,15 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
         // Test intersection of the one-rings of v0 and v1: a vertex `vv` of the one-ring of v0 is
         // connected to v1 if it is part of the one-ring of v1 (each half-edge has an opposite half-edge)
-        let one_ring_v1 = &self.vertex_half_edge_map[v1];
-        for &he in &self.vertex_half_edge_map[v0] {
-            let vv = self.half_edges[he].to as usize;
+        let one_ring_v1 = self.vertex_half_edge_map.get(v1);
+        for &he in self.vertex_half_edge_map.get(v0) {
+            let vv = self.half_edges[he as usize].to as usize;
             if vv != v1
                 && Some(vv) != v_pos
                 && Some(vv) != v_neg
                 && one_ring_v1
                     .iter()
-                    .any(|&he_v1| self.half_edges[he_v1].to as usize == vv)
+                    .any(|&he_v1| self.half_edges[he_v1 as usize].to as usize == vv)
             {
                 return Err(IllegalHalfEdgeCollapse::IntersectionOfOneRing);
             }
@@ -379,10 +506,6 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         let v_pos = he_n.to;
         let v_neg = he_on.to;
 
-        // Move the connectivity out of the map (both are either cleared or replaced below)
-        let conn_from = std::mem::take(&mut self.vertex_half_edge_map[v_from]);
-        let mut conn_to = std::mem::take(&mut self.vertex_half_edge_map[v_to]);
-
         // Mark faces and vertex for removal
         {
             he.face.map(|f| self.removed_triangles.insert(f));
@@ -407,16 +530,16 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             self.removed_vertices.insert(v_to);
             self.removed_vertices.insert(v_pos);
             // Clear all connectivity of removed vertices
-            self.vertex_half_edge_map[v_from].clear();
-            self.vertex_half_edge_map[v_to].clear();
-            self.vertex_half_edge_map[v_pos].clear();
+            self.vertex_half_edge_map.clear(v_from);
+            self.vertex_half_edge_map.clear(v_to);
+            self.vertex_half_edge_map.clear(v_pos);
 
             return;
         }
 
         // Update the faces referencing the removed vertex
-        for &he_idx in &conn_from {
-            if let Some(f) = self.half_edge_at(he_idx).face {
+        for &he_idx in self.vertex_half_edge_map.get(v_from) {
+            if let Some(f) = self.half_edge_at(he_idx as usize).face {
                 self.triangles[f].iter_mut().for_each(|i| {
                     if *i == v_from {
                         *i = v_to;
@@ -441,31 +564,55 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             self.half_edges[he_onno.idx].opposite = he_ono.idx as u32;
         }
 
-        // Remove collapsed half-edges from connectivity of target vertex
-        conn_to.retain(|he_i| *he_i != he_n.idx && *he_i != he_o.idx);
-        // Transfer half-edge connectivity from collapsed to target vertex
-        for &he_i in &conn_from {
-            if he_i != he.idx && he_i != he_on.idx {
-                conn_to.push(he_i);
-            }
-        }
+        // New connectivity of the target vertex: its half-edges without the collapsed half-edges,
+        // followed by the half-edges of the collapsed vertex (without the collapsed half-edges)
+        let mut conn_to = std::mem::take(&mut self.collapse_buffer);
+        conn_to.clear();
+        let (he_idx, he_n_idx, he_o_idx, he_on_idx) = (
+            he.idx as u32,
+            he_n.idx as u32,
+            he_o.idx as u32,
+            he_on.idx as u32,
+        );
+        conn_to.extend(
+            self.vertex_half_edge_map
+                .get(v_to)
+                .iter()
+                .copied()
+                .filter(|&he_i| he_i != he_n_idx && he_i != he_o_idx),
+        );
+        conn_to.extend(
+            self.vertex_half_edge_map
+                .get(v_from)
+                .iter()
+                .copied()
+                .filter(|&he_i| he_i != he_idx && he_i != he_on_idx),
+        );
         // Update the targets of half-edges pointing to collapsed vertex
         for &he_i in &conn_to {
-            let opp_idx = self.half_edges[he_i].opposite as usize;
+            let opp_idx = self.half_edges[he_i as usize].opposite as usize;
             let opp = &mut self.half_edges[opp_idx];
             if opp.to as usize == v_from {
                 opp.to = v_to as u32;
             }
         }
-        self.vertex_half_edge_map[v_to] = conn_to;
-        // Clear all connectivity of the collapsed vertex (keeps the allocation to avoid freeing it here)
-        let mut conn_from = conn_from;
-        conn_from.clear();
-        self.vertex_half_edge_map[v_from] = conn_from;
+        // Store the new connectivity of the target vertex, if it does not fit into its slot but into the
+        // slot of the collapsed vertex, the two vertices exchange their slots
+        let slots = &self.vertex_half_edge_map.slots;
+        if conn_to.len() > slots[v_to].cap as usize && conn_to.len() <= slots[v_from].cap as usize {
+            self.vertex_half_edge_map.swap_slots(v_to, v_from);
+        }
+        self.vertex_half_edge_map.set(v_to, &conn_to);
+        self.collapse_buffer = conn_to;
+        // Clear all connectivity of the collapsed vertex
+        self.vertex_half_edge_map.clear(v_from);
 
         // Remove collapsed half-edges from connectivity of vertices opposite to collapsed edge
-        self.vertex_half_edge_map[v_pos].retain(|he_i| *he_i != he_nn.idx);
-        self.vertex_half_edge_map[v_neg].retain(|he_i| *he_i != he_onn.idx);
+        let (he_nn_idx, he_onn_idx) = (he_nn.idx as u32, he_onn.idx as u32);
+        self.vertex_half_edge_map
+            .retain(v_pos, |he_i| he_i != he_nn_idx);
+        self.vertex_half_edge_map
+            .retain(v_neg, |he_i| he_i != he_onn_idx);
     }
 
     /// Computes the largest angle in radians by which a face normals rotates of triangles affect by the given half edge collapse, assumes that the given half edge is valid
@@ -527,24 +674,13 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         max_aspect_ratio_change
     }
 
-    fn compute_vertex_vertex_connectivity(
-        vertex_half_edge_map: &mut [Vec<usize>],
-        half_edges: &[PackedHalfEdge],
-    ) {
-        vertex_half_edge_map.par_iter_mut().for_each(|hes| {
-            for he in hes {
-                *he = half_edges[*he].to as usize;
-            }
-        });
-    }
-
-    /// Clean mesh of deleted elements (vertices, faces) for conversion into a triangle mesh (does not clean-up half-edges and their references)
-    fn garbage_collection_for_trimesh(&mut self, keep_vertices: bool) {
+    /// Clean mesh of deleted elements (vertices, faces) for conversion into a triangle mesh (does not clean-up half-edges and their references), returns the vertex-vertex connectivity of the remaining vertices
+    fn garbage_collection_for_trimesh(&mut self, keep_vertices: bool) -> VertexVertexConnectivity {
         // Filter and update triangles
         self.triangles =
             par_filter_indexed(&self.triangles, |i| !self.removed_triangles.contains(&i));
 
-        if !keep_vertices {
+        let vertex_connectivity = if !keep_vertices {
             let is_kept = |i: usize| !self.removed_vertices.contains(&i);
             let (new_vertex_indices, num_kept) =
                 par_compacted_indices(self.vertices.len(), is_kept);
@@ -553,27 +689,11 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             self.vertices = par_filter_indexed(&self.vertices, is_kept);
             assert_eq!(self.vertices.len(), num_kept);
 
-            // Filter the vertex connectivity: free the removed lists in parallel, then compact the
-            // (now empty) list storage and update the vertex indices of the remaining lists
-            let mut vertex_map = std::mem::take(&mut self.vertex_half_edge_map);
-            vertex_map
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, neighbors)| {
-                    if is_kept(i) {
-                        for v in neighbors.iter_mut() {
-                            *v = new_vertex_indices[*v];
-                        }
-                    } else {
-                        *neighbors = Vec::new();
-                    }
-                });
-            let mut i = 0;
-            vertex_map.retain(|_| {
-                i += 1;
-                is_kept(i - 1)
-            });
-            self.vertex_half_edge_map = vertex_map;
+            // Vertex-vertex connectivity of the remaining vertices with the new vertex indices
+            let kept_vertices =
+                par_filter_map_indices(self.vertex_half_edge_map.len(), is_kept, |v| v);
+            let vertex_connectivity =
+                self.flat_vertex_connectivity(&kept_vertices, |v| new_vertex_indices[v]);
 
             // Update triangles
             self.triangles.par_iter_mut().for_each(|tri| {
@@ -583,9 +703,55 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             });
 
             self.removed_vertices.clear();
-        }
+            vertex_connectivity
+        } else {
+            let all_vertices = (0..self.vertex_half_edge_map.len()).collect::<Vec<_>>();
+            self.flat_vertex_connectivity(&all_vertices, |v| v)
+        };
 
         self.removed_triangles.clear();
+        vertex_connectivity
+    }
+
+    /// Returns the vertex-vertex connectivity of the given vertices (with vertex indices mapped by the given function)
+    fn flat_vertex_connectivity(
+        &self,
+        vertices: &[usize],
+        new_vertex_index: impl Fn(usize) -> usize + Sync,
+    ) -> VertexVertexConnectivity {
+        let vertex_map = &self.vertex_half_edge_map;
+        let half_edges = &self.half_edges;
+
+        // Offsets of the lists (exclusive prefix sum of their lengths)
+        let mut neighbor_ptr = Vec::with_capacity(vertices.len() + 1);
+        neighbor_ptr.push(0);
+        neighbor_ptr.par_extend(
+            vertices
+                .par_iter()
+                .map(|&v| vertex_map.slots[v].len as usize),
+        );
+        let mut n = 0;
+        for ptr in neighbor_ptr.iter_mut() {
+            n += *ptr;
+            *ptr = n;
+        }
+
+        let mut neighbors = vec![0; n];
+        {
+            let neighbors = UnsafeSlice::new(&mut neighbors);
+            vertices.par_iter().enumerate().for_each(|(i, &v)| {
+                for (j, &he) in vertex_map.get(v).iter().enumerate() {
+                    // SAFETY: the ranges `neighbor_ptr[i]..neighbor_ptr[i + 1]` of the vertices are disjoint
+                    // and within bounds (prefix sum of the lengths of the lists)
+                    unsafe {
+                        *neighbors.get_mut_unchecked(neighbor_ptr[i] + j) =
+                            new_vertex_index(half_edges[he as usize].to as usize);
+                    }
+                }
+            });
+        }
+
+        VertexVertexConnectivity::from_offsets_and_neighbors(neighbor_ptr, neighbors)
     }
 }
 
@@ -623,10 +789,8 @@ fn half_edge_mesh_sequential<R: Real>(mesh: TriMesh3d<R>) -> HalfEdgeTriMesh<R> 
                 incident_triangles[v] += 1;
             }
         }
-        he_mesh.vertex_half_edge_map = incident_triangles
-            .into_par_iter()
-            .map(|n| Vec::with_capacity(n + 1))
-            .collect();
+        incident_triangles.iter_mut().for_each(|n| *n += 1);
+        he_mesh.vertex_half_edge_map = VertexHalfEdgeMap::with_capacities(&incident_triangles);
     }
     // Each triangle creates at most three new pairs of half-edges, for closed meshes it is
     // exactly 1.5 pairs on average
@@ -679,8 +843,12 @@ fn half_edge_mesh_sequential<R: Real>(mesh: TriMesh3d<R>) -> HalfEdgeTriMesh<R> 
                     .half_edges
                     .push(PackedHalfEdge::new(from, None, None, he_cw.opposite));
                 // Update vertex connectivity
-                he_mesh.vertex_half_edge_map[from].push(he_idx);
-                he_mesh.vertex_half_edge_map[to].push(he_idx + 1);
+                he_mesh
+                    .vertex_half_edge_map
+                    .push(from, packed_index(he_idx));
+                he_mesh
+                    .vertex_half_edge_map
+                    .push(to, packed_index(he_idx + 1));
             }
         }
 
@@ -708,7 +876,7 @@ fn half_edge_mesh_sequential<R: Real>(mesh: TriMesh3d<R>) -> HalfEdgeTriMesh<R> 
 fn closed_mesh_half_edges_parallel(
     num_vertices: usize,
     triangles: &[[usize; 3]],
-) -> Option<(Vec<PackedHalfEdge>, Vec<Vec<usize>>)> {
+) -> Option<(Vec<PackedHalfEdge>, VertexHalfEdgeMap)> {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     // Directed edges are identified by `k = 3 * triangle + i` for the edge from local vertex `i` to `i + 1`
@@ -907,17 +1075,44 @@ fn closed_mesh_half_edges_parallel(
     };
 
     // The outgoing half-edges of each vertex, sorted by index (i.e. in the order of their creation)
+    // (the buckets of the vertices are the slots of the flat connectivity storage)
     let vertex_half_edge_map = {
         profile!("collect vertex connectivity");
-        (0..num_vertices)
+        let mut data = bucket_edges
+            .par_iter()
+            .map(|[_, k]| half_edge_of_edge[k.load(Ordering::Relaxed) as usize] as u32)
+            .collect::<Vec<_>>();
+
+        // Sort the half-edges of each vertex, the vertices are processed in parallel blocks
+        const BLOCK_SIZE: usize = 1 << 12;
+        let mut blocks = Vec::with_capacity(num_vertices.div_ceil(BLOCK_SIZE));
+        let mut rest = data.as_mut_slice();
+        for block_start in (0..num_vertices).step_by(BLOCK_SIZE) {
+            let block_end = (block_start + BLOCK_SIZE).min(num_vertices);
+            let (block, remaining) =
+                rest.split_at_mut(bucket_start[block_end] - bucket_start[block_start]);
+            blocks.push((block_start..block_end, block));
+            rest = remaining;
+        }
+        blocks.into_par_iter().for_each(|(vertices, block)| {
+            let offset = bucket_start[vertices.start];
+            for v in vertices {
+                block[bucket_start[v] - offset..bucket_start[v + 1] - offset].sort_unstable();
+            }
+        });
+
+        let slots = (0..num_vertices)
             .into_par_iter()
             .map(|v| {
-                let mut hes = Vec::with_capacity(bucket_start[v + 1] - bucket_start[v] + 1);
-                hes.extend(bucket(v).map(|[_, k]| half_edge_of_edge[k as usize]));
-                hes.sort_unstable();
-                hes
+                let len = (bucket_start[v + 1] - bucket_start[v]) as u32;
+                Slot {
+                    start: bucket_start[v],
+                    len,
+                    cap: len,
+                }
             })
-            .collect::<Vec<_>>()
+            .collect();
+        VertexHalfEdgeMap { slots, data }
     };
 
     Some((half_edges, vertex_half_edge_map))
@@ -958,7 +1153,10 @@ fn test_parallel_half_edge_construction_is_identical() {
             (b.idx, b.to, b.face, b.next, b.opposite)
         );
     }
-    assert_eq!(vertex_half_edge_map, sequential.vertex_half_edge_map);
+    assert_eq!(
+        vertex_half_edge_map.to_vec_vec(),
+        sequential.vertex_half_edge_map.to_vec_vec()
+    );
 }
 
 #[test]
@@ -1013,13 +1211,12 @@ fn test_half_edge_mesh() {
     let vert_map = tri_mesh.vertex_vertex_connectivity();
     let (_new_tri_mesh, new_vert_map) = he_mesh.into_parts(true);
 
-    let mut a = vert_map;
-    let mut b = new_vert_map;
+    let mut a = vert_map.to_vec_vec();
+    let mut b = new_vert_map.to_vec_vec();
+    assert_eq!(a.len(), b.len());
 
     a.par_iter_mut().for_each(|l| l.sort_unstable());
     b.par_iter_mut().for_each(|l| l.sort_unstable());
 
-    for (la, lb) in a.iter().zip(b.iter()) {
-        assert_eq!(la, lb);
-    }
+    assert_eq!(a, b);
 }

@@ -244,7 +244,7 @@ With these parameters, a scene with 13353401 particles is reconstructed in less 
 [18:06:48.450][INFO]         write file: 29.40%, 12.40ms avg, 1 call (total: 0.012s)
 [18:06:48.450][INFO] Finished at 2026-12-02T18:06:48.450418+01:00.
 ```
-With the recommended post-processing settings from the [weighted surface smoothing](#weighted-surface-smoothing) section (`--mesh-smoothing-weights=on --mesh-smoothing-iters=15 --normals=on --normals-smoothing-iters=10`), the full pipeline for this scene takes less than 1.0 seconds on the same machine (see [BENCHMARKS.md](https://github.com/InteractiveComputerGraphics/splashsurf/blob/main/BENCHMARKS.md) for the full timing log and its history over different versions).
+With the recommended post-processing settings from the [weighted surface smoothing](#weighted-surface-smoothing) section (`--mesh-smoothing-weights=on --mesh-smoothing-iters=15 --normals=on --normals-smoothing-iters=10`), the full pipeline for this scene takes less than 0.95 seconds on the same machine (see [BENCHMARKS.md](https://github.com/InteractiveComputerGraphics/splashsurf/blob/main/BENCHMARKS.md) for the full timing log and its history over different versions).
 
 ### Sequences of files
 
