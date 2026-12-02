@@ -237,48 +237,53 @@ pub(crate) fn compute_weighted_neighbor_counts<R: Real>(
     }
 }
 
-/// Computes the densities and the weighted neighbor counts (see [`weighted_neighbor_count_contribution`]) of all particles selected by the filter from neighborhood lists in a single pass
+/// Computes the densities (and optionally the weighted neighbor counts) of all particles selected by the filter from the squared distances to their neighbors
 ///
-/// The densities are identical to the result of [`sequential_compute_particle_densities_filtered`].
-pub(crate) fn sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered<
-    R: Real,
-    Nl: NeighborhoodList + ?Sized,
->(
-    particle_positions: &[Vector3<R>],
-    particle_neighbor_lists: &Nl,
+/// The squared distances of the neighbors of particle `i` are `squared_distances[neighbor_ptr[i]..neighbor_ptr[i + 1]]`
+/// (as computed by the neighborhood search). If they are bitwise identical to `(x_j - x_i).norm_squared()` and in the
+/// order of the neighborhood lists, the densities are identical to [`sequential_compute_particle_densities_filtered`]
+/// and the weighted neighbor counts are identical to [`compute_weighted_neighbor_counts`] (see
+/// [`weighted_neighbor_count_contribution`]).
+pub(crate) fn sequential_compute_particle_densities_from_squared_distances_filtered<R: Real>(
+    neighbor_ptr: &[usize],
+    squared_distances: &[R],
     compact_support_radius: R,
     particle_rest_mass: R,
     particle_densities: &mut Vec<R>,
-    weighted_neighbor_counts: &mut Vec<R>,
+    weighted_neighbor_counts: Option<&mut Vec<R>>,
     filter: impl Fn(usize) -> bool,
 ) {
-    profile!("sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered");
-
-    init_density_storage(particle_densities, particle_positions.len());
-    init_density_storage(weighted_neighbor_counts, particle_positions.len());
+    let num_particles = neighbor_ptr.len() - 1;
+    init_density_storage(particle_densities, num_particles);
 
     let kernel = CubicSplineKernel::new(compact_support_radius);
-    let squared_support = compact_support_radius * compact_support_radius;
+    let self_contribution = kernel.evaluate(R::zero());
 
-    for (i, x_i) in particle_positions
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| filter(*i))
-    {
-        let mut density = kernel.evaluate(R::zero());
-        let mut weighted_neighbor_count = R::zero();
-        for x_j in particle_neighbor_lists
-            .neighbors(i)
-            .iter()
-            .map(|&j| &particle_positions[j])
-        {
-            let squared_distance = (x_j - x_i).norm_squared();
-            density += kernel.evaluate(squared_distance.sqrt());
-            weighted_neighbor_count +=
-                weighted_neighbor_count_contribution(squared_distance, squared_support);
+    if let Some(weighted_neighbor_counts) = weighted_neighbor_counts {
+        profile!("sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered");
+        init_density_storage(weighted_neighbor_counts, num_particles);
+        let squared_support = compact_support_radius * compact_support_radius;
+
+        for i in (0..num_particles).filter(|&i| filter(i)) {
+            let mut density = self_contribution;
+            let mut weighted_neighbor_count = R::zero();
+            for &squared_distance in &squared_distances[neighbor_ptr[i]..neighbor_ptr[i + 1]] {
+                density += kernel.evaluate(squared_distance.sqrt());
+                weighted_neighbor_count +=
+                    weighted_neighbor_count_contribution(squared_distance, squared_support);
+            }
+            particle_densities[i] = density * particle_rest_mass;
+            weighted_neighbor_counts[i] = weighted_neighbor_count;
         }
-        particle_densities[i] = density * particle_rest_mass;
-        weighted_neighbor_counts[i] = weighted_neighbor_count;
+    } else {
+        profile!("sequential_compute_particle_densities_filtered");
+        for i in (0..num_particles).filter(|&i| filter(i)) {
+            let mut density = self_contribution;
+            for &squared_distance in &squared_distances[neighbor_ptr[i]..neighbor_ptr[i + 1]] {
+                density += kernel.evaluate(squared_distance.sqrt());
+            }
+            particle_densities[i] = density * particle_rest_mass;
+        }
     }
 }
 

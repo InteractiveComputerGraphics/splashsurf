@@ -349,6 +349,77 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
     neighborhood_list: &mut FlatNeighborhoodList,
     filter: impl Fn(usize) -> bool,
 ) {
+    neighborhood_search_flat_filtered_impl::<I, R, true, false>(
+        domain,
+        particle_positions,
+        search_radius,
+        neighborhood_list,
+        &mut Vec::new(),
+        false,
+        filter,
+    )
+}
+
+/// Performs a neighborhood search like [`neighborhood_search_spatial_hashing_flat_filtered`] and additionally stores the squared distance of every neighbor
+///
+/// The squared distances are stored in the same order as `neighborhood_list.neighbors`, i.e. the squared
+/// distances of the neighbors of particle `i` are `squared_distances[neighbor_ptr[i]..neighbor_ptr[i + 1]]`.
+/// They are bitwise identical to `(x_j - x_i).norm_squared()` of the neighbor at `x_j` of the particle at `x_i`.
+///
+/// If `store_indices` is `false`, only the offsets `neighborhood_list.neighbor_ptr` and the squared distances
+/// are computed and `neighborhood_list.neighbors` is left empty.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances<
+    I: Index,
+    R: Real,
+>(
+    domain: &Aabb3d<R>,
+    particle_positions: &[Vector3<R>],
+    search_radius: R,
+    neighborhood_list: &mut FlatNeighborhoodList,
+    squared_distances: &mut Vec<R>,
+    store_indices: bool,
+    enable_simd: bool,
+    filter: impl Fn(usize) -> bool,
+) {
+    if store_indices {
+        neighborhood_search_flat_filtered_impl::<I, R, true, true>(
+            domain,
+            particle_positions,
+            search_radius,
+            neighborhood_list,
+            squared_distances,
+            enable_simd,
+            filter,
+        )
+    } else {
+        neighborhood_search_flat_filtered_impl::<I, R, false, true>(
+            domain,
+            particle_positions,
+            search_radius,
+            neighborhood_list,
+            squared_distances,
+            enable_simd,
+            filter,
+        )
+    }
+}
+
+/// Implementation of the flat neighborhood search, stores the indices and/or the squared distances of the neighbors
+fn neighborhood_search_flat_filtered_impl<
+    I: Index,
+    R: Real,
+    const STORE_INDICES: bool,
+    const STORE_DISTANCES: bool,
+>(
+    domain: &Aabb3d<R>,
+    particle_positions: &[Vector3<R>],
+    search_radius: R,
+    neighborhood_list: &mut FlatNeighborhoodList,
+    squared_distances: &mut Vec<R>,
+    enable_simd: bool,
+    filter: impl Fn(usize) -> bool,
+) {
     profile!("neighborhood_search_spatial_hashing_flat_filtered");
 
     assert!(
@@ -376,6 +447,7 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
             .neighbor_ptr
             .resize(particle_positions.len() + 1, 0);
         neighborhood_list.neighbors.clear();
+        squared_distances.clear();
     }
 
     // Use a dense cell grid (counting sort of the particles by cell) if the number of cells is not
@@ -387,12 +459,14 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
     if let Some(n_cells) = n_cells
         && n_cells <= 8 * particle_positions.len() + (1 << 16)
     {
-        collect_neighbors_dense_grid_flat_filtered(
+        collect_neighbors_dense_grid_flat_filtered::<I, R, STORE_INDICES, STORE_DISTANCES>(
             &grid,
             n_cells,
             particle_positions,
             search_radius_squared,
             neighborhood_list,
+            squared_distances,
+            enable_simd,
             filter,
         );
         return;
@@ -406,9 +480,10 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
         profile!("collect particle neighbors");
         let mut cell_buffer = Vec::with_capacity(27);
         let mut candidate_buffer = Vec::with_capacity(1000);
+        let mut n = 0;
         for (particle_i, pos_i) in particle_positions.iter().enumerate() {
             // Store start index of the current particle neighbor list
-            neighborhood_list.neighbor_ptr[particle_i] = neighborhood_list.neighbors.len();
+            neighborhood_list.neighbor_ptr[particle_i] = n;
 
             if !filter(particle_i) {
                 continue;
@@ -446,15 +521,21 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
                 });
 
             // Filter for particles that are actually neighbors
-            neighborhood_list.neighbors.extend(
-                candidate_buffer
-                    .iter()
-                    .filter(|(idx, dist)| *idx != particle_i && *dist < search_radius_squared)
-                    .map(|(idx, _)| idx),
-            );
+            for &(idx, dist) in candidate_buffer
+                .iter()
+                .filter(|(idx, dist)| *idx != particle_i && *dist < search_radius_squared)
+            {
+                if STORE_INDICES {
+                    neighborhood_list.neighbors.push(idx);
+                }
+                if STORE_DISTANCES {
+                    squared_distances.push(dist);
+                }
+                n += 1;
+            }
         }
         // Store end of the last neighbor list
-        *neighborhood_list.neighbor_ptr.last_mut().unwrap() = neighborhood_list.neighbors.len();
+        *neighborhood_list.neighbor_ptr.last_mut().unwrap() = n;
     }
 }
 
@@ -464,19 +545,27 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
 /// spatial hashing based implementation: cells are visited in the same order as
 /// [`UniformGrid::cells_adjacent_to_cell`] followed by the particle's own cell, and particles in each
 /// cell are visited in ascending index order.
-fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
+#[allow(clippy::too_many_arguments)]
+fn collect_neighbors_dense_grid_flat_filtered<
+    I: Index,
+    R: Real,
+    const STORE_INDICES: bool,
+    const STORE_DISTANCES: bool,
+>(
     grid: &UniformGrid<I, R>,
     n_cells: usize,
     particle_positions: &[Vector3<R>],
     search_radius_squared: R,
     neighborhood_list: &mut FlatNeighborhoodList,
+    squared_distances: &mut Vec<R>,
+    enable_simd: bool,
     filter: impl Fn(usize) -> bool,
 ) {
     let [nx, ny, nz] = grid.cells_per_dim().map(|n| n.to_usize().unwrap());
     let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
 
     // Counting sort of the particles by their enclosing cell
-    let (particle_cells, cell_start, sorted_indices, sorted_positions) = {
+    let (particle_cells, cell_start, sorted_indices, sorted_positions, particle_slots) = {
         profile!("sort particles into dense cell grid");
 
         let mut particle_cells = Vec::with_capacity(particle_positions.len());
@@ -496,7 +585,11 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
 
         let mut cell_cursor = cell_start[..n_cells].to_vec();
         let mut sorted_indices = vec![0usize; particle_positions.len()];
-        let mut sorted_positions = vec![Vector3::zeros(); particle_positions.len()];
+        // Padded by `SORTED_POSITIONS_PADDING` entries, so that the SIMD loop can load full vectors at the end
+        let mut sorted_positions =
+            vec![Vector3::zeros(); particle_positions.len() + SORTED_POSITIONS_PADDING];
+        // Position of each particle in the sorted storage
+        let mut particle_slots = vec![0usize; particle_positions.len()];
         for (particle_i, (particle, ijk)) in particle_positions
             .iter()
             .zip(particle_cells.iter())
@@ -505,11 +598,51 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
             let cursor = &mut cell_cursor[flat_cell(*ijk)];
             sorted_indices[*cursor] = particle_i;
             sorted_positions[*cursor] = *particle;
+            particle_slots[particle_i] = *cursor;
             *cursor += 1;
         }
 
-        (particle_cells, cell_start, sorted_indices, sorted_positions)
+        (
+            particle_cells,
+            cell_start,
+            sorted_indices,
+            sorted_positions,
+            particle_slots,
+        )
     };
+
+    #[cfg(target_arch = "aarch64")]
+    if !STORE_INDICES
+        && STORE_DISTANCES
+        && enable_simd
+        && std::any::TypeId::of::<R>() == std::any::TypeId::of::<f32>()
+        && std::arch::is_aarch64_feature_detected!("neon")
+    {
+        profile!("collect particle neighbors");
+        // SAFETY: `R` is `f32` (checked above)
+        unsafe {
+            let as_f32 = |v: &[Vector3<R>]| {
+                std::slice::from_raw_parts(v.as_ptr() as *const Vector3<f32>, v.len())
+            };
+            let squared_distances = &mut *(squared_distances as *mut Vec<R> as *mut Vec<f32>);
+            let search_radius_squared = *(&search_radius_squared as *const R as *const f32);
+            collect_squared_distances_dense_grid_neon(
+                [nx, ny, nz],
+                &cell_start,
+                &particle_cells,
+                &particle_slots,
+                as_f32(&sorted_positions),
+                as_f32(particle_positions),
+                search_radius_squared,
+                &mut neighborhood_list.neighbor_ptr,
+                squared_distances,
+                filter,
+            );
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (enable_simd, particle_slots);
 
     {
         profile!("collect particle neighbors");
@@ -523,9 +656,12 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
         // slot of the buffer, but the number of neighbors `n` is only incremented if the candidate
         // is actually a neighbor. The buffer is grown in advance to fit all candidates of a particle.
         let mut n = 0;
+        // Current size of the buffers
+        let mut buffer_len = 0;
 
         // Appends all particles of the sorted range of cells `[cell_begin, cell_end)` within the search radius
         let collect_range = |neighbors: &mut [usize],
+                             squared_distances: &mut [R],
                              n: &mut usize,
                              cell_begin: usize,
                              cell_end: usize,
@@ -538,7 +674,12 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
                 .zip(sorted_positions[range].iter())
             {
                 let dist_sq = (pos_j - pos_i).norm_squared();
-                neighbors[count] = particle_j;
+                if STORE_INDICES {
+                    neighbors[count] = particle_j;
+                }
+                if STORE_DISTANCES {
+                    squared_distances[count] = dist_sq;
+                }
                 count += (particle_j != particle_i && dist_sq < search_radius_squared) as usize;
             }
             *n = count;
@@ -566,8 +707,14 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
                         - cell_start[flat_cell([i, j, k_lo])];
                 }
             }
-            if neighbors.len() < n + num_candidates {
-                neighbors.resize((n + num_candidates).max(2 * neighbors.len()), 0);
+            if buffer_len < n + num_candidates {
+                buffer_len = (n + num_candidates).max(2 * buffer_len);
+                if STORE_INDICES {
+                    neighbors.resize(buffer_len, 0);
+                }
+                if STORE_DISTANCES {
+                    squared_distances.resize(buffer_len, R::zero());
+                }
             }
 
             // Adjacent cells in the order of `cells_adjacent_to_cell` (z is the fastest varying
@@ -578,15 +725,32 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
                         // Own column: cells k-1 and k+1, the particle's own cell is visited last
                         if ck > 0 {
                             let c = flat_cell([i, j, ck - 1]);
-                            collect_range(neighbors, &mut n, c, c + 1, particle_i, pos_i);
+                            collect_range(
+                                neighbors,
+                                squared_distances,
+                                &mut n,
+                                c,
+                                c + 1,
+                                particle_i,
+                                pos_i,
+                            );
                         }
                         if ck + 1 < nz {
                             let c = flat_cell([i, j, ck + 1]);
-                            collect_range(neighbors, &mut n, c, c + 1, particle_i, pos_i);
+                            collect_range(
+                                neighbors,
+                                squared_distances,
+                                &mut n,
+                                c,
+                                c + 1,
+                                particle_i,
+                                pos_i,
+                            );
                         }
                     } else {
                         collect_range(
                             neighbors,
+                            squared_distances,
                             &mut n,
                             flat_cell([i, j, k_lo]),
                             flat_cell([i, j, k_hi]) + 1,
@@ -599,12 +763,180 @@ fn collect_neighbors_dense_grid_flat_filtered<I: Index, R: Real>(
 
             // The particle's own cell
             let c = flat_cell([ci, cj, ck]);
-            collect_range(neighbors, &mut n, c, c + 1, particle_i, pos_i);
+            collect_range(
+                neighbors,
+                squared_distances,
+                &mut n,
+                c,
+                c + 1,
+                particle_i,
+                pos_i,
+            );
         }
         // Store end of the last neighbor list
-        neighbors.truncate(n);
+        if STORE_INDICES {
+            neighbors.truncate(n);
+        }
+        if STORE_DISTANCES {
+            squared_distances.truncate(n);
+        }
         *neighbor_ptr.last_mut().unwrap() = n;
     }
+}
+
+/// Number of additional entries of the sorted positions of [`collect_neighbors_dense_grid_flat_filtered`]
+const SORTED_POSITIONS_PADDING: usize = 4;
+
+/// For every 4 bit lane mask: byte shuffle that moves the selected `f32` lanes to the front (in ascending order)
+#[cfg(target_arch = "aarch64")]
+const COMPRESS_LANES_LUT: [[u8; 16]; 16] = {
+    let mut lut = [[0u8; 16]; 16];
+    let mut mask = 0;
+    while mask < 16 {
+        let mut out = 0;
+        let mut lane = 0;
+        while lane < 4 {
+            if mask & (1 << lane) != 0 {
+                let mut b = 0;
+                while b < 4 {
+                    lut[mask][4 * out + b] = (4 * lane + b) as u8;
+                    b += 1;
+                }
+                out += 1;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    lut
+};
+
+/// NEON implementation of [`collect_neighbors_dense_grid_flat_filtered`] that only stores the squared distances
+///
+/// The neighbors are visited in the same order as in the scalar implementation and the squared distances
+/// are computed with the same operations (no fused multiply-add), so the results are identical. Four
+/// candidates are tested at once, the squared distances of the neighbors among them are compacted with a
+/// table lookup and stored as a full vector at the end of the output (the buffer has space for this).
+/// Instead of comparing particle indices, the particle itself is excluded by skipping its slot in its own cell.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn collect_squared_distances_dense_grid_neon(
+    [nx, ny, nz]: [usize; 3],
+    cell_start: &[usize],
+    particle_cells: &[[usize; 3]],
+    particle_slots: &[usize],
+    sorted_positions: &[Vector3<f32>],
+    particle_positions: &[Vector3<f32>],
+    search_radius_squared: f32,
+    neighbor_ptr: &mut [usize],
+    squared_distances: &mut Vec<f32>,
+    filter: impl Fn(usize) -> bool,
+) {
+    use core::arch::aarch64::*;
+
+    let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
+    assert!(sorted_positions.len() >= particle_positions.len() + SORTED_POSITIONS_PADDING);
+    assert_eq!(cell_start.len(), nx * ny * nz + 1);
+
+    let positions_ptr = sorted_positions.as_ptr() as *const f32;
+    let radius_sq = vdupq_n_f32(search_radius_squared);
+    let lane_index = unsafe { vld1q_u32([0u32, 1, 2, 3].as_ptr()) };
+    let lane_bit = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
+
+    // Appends the squared distances of all particles in the sorted range `[begin, end)` within the search radius
+    let collect_range =
+        |out: *mut f32, n: &mut usize, begin: usize, end: usize, pos_i: [float32x4_t; 3]| {
+            let mut count = *n;
+            let mut s = begin;
+            while s < end {
+                // SAFETY: `s < end <= particle_positions.len()`, so the four loaded positions are within the padding
+                let p = unsafe { vld3q_f32(positions_ptr.add(3 * s)) };
+                let dx = vsubq_f32(p.0, pos_i[0]);
+                let dy = vsubq_f32(p.1, pos_i[1]);
+                let dz = vsubq_f32(p.2, pos_i[2]);
+                // Same operations as `norm_squared` of nalgebra: (dx * dx + dy * dy) + dz * dz
+                let dist_sq = vaddq_f32(
+                    vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)),
+                    vmulq_f32(dz, dz),
+                );
+                let in_range = vcltq_u32(lane_index, vdupq_n_u32((end - s).min(4) as u32));
+                let is_neighbor = vandq_u32(vcltq_f32(dist_sq, radius_sq), in_range);
+                let mask = vaddvq_u32(vandq_u32(is_neighbor, lane_bit)) as usize;
+                let shuffle = unsafe { vld1q_u8(COMPRESS_LANES_LUT[mask].as_ptr()) };
+                let compacted = vqtbl1q_u8(vreinterpretq_u8_f32(dist_sq), shuffle);
+                // SAFETY: the buffer is large enough for all candidates of the particle plus one vector
+                unsafe { vst1q_u8(out.add(count) as *mut u8, compacted) };
+                count += mask.count_ones() as usize;
+                s += 4;
+            }
+            *n = count;
+        };
+
+    squared_distances.clear();
+    let mut n = 0;
+    for (particle_i, pos_i) in particle_positions.iter().enumerate() {
+        neighbor_ptr[particle_i] = n;
+
+        if !filter(particle_i) {
+            continue;
+        }
+
+        let [ci, cj, ck] = particle_cells[particle_i];
+        let i_range = ci.saturating_sub(1)..=(ci + 1).min(nx - 1);
+        let j_range = cj.saturating_sub(1)..=(cj + 1).min(ny - 1);
+        let k_lo = ck.saturating_sub(1);
+        let k_hi = (ck + 1).min(nz - 1);
+
+        // Make sure that the buffer can hold all candidates of the adjacent cells plus one vector
+        let mut num_candidates = 0;
+        for i in i_range.clone() {
+            for j in j_range.clone() {
+                num_candidates +=
+                    cell_start[flat_cell([i, j, k_hi]) + 1] - cell_start[flat_cell([i, j, k_lo])];
+            }
+        }
+        let required_len = n + num_candidates + 4;
+        if squared_distances.len() < required_len {
+            let new_len = required_len.max(2 * squared_distances.len());
+            squared_distances.resize(new_len, 0.0);
+        }
+        let out = squared_distances.as_mut_ptr();
+
+        let pos_i = [
+            vdupq_n_f32(pos_i.x),
+            vdupq_n_f32(pos_i.y),
+            vdupq_n_f32(pos_i.z),
+        ];
+
+        // Same order of the cells as in `collect_neighbors_dense_grid_flat_filtered`
+        for i in i_range.clone() {
+            for j in j_range.clone() {
+                if i == ci && j == cj {
+                    if ck > 0 {
+                        let c = flat_cell([i, j, ck - 1]);
+                        collect_range(out, &mut n, cell_start[c], cell_start[c + 1], pos_i);
+                    }
+                    if ck + 1 < nz {
+                        let c = flat_cell([i, j, ck + 1]);
+                        collect_range(out, &mut n, cell_start[c], cell_start[c + 1], pos_i);
+                    }
+                } else {
+                    let begin = cell_start[flat_cell([i, j, k_lo])];
+                    let end = cell_start[flat_cell([i, j, k_hi]) + 1];
+                    collect_range(out, &mut n, begin, end, pos_i);
+                }
+            }
+        }
+
+        // The particle's own cell without the particle itself
+        let c = flat_cell([ci, cj, ck]);
+        let slot = particle_slots[particle_i];
+        collect_range(out, &mut n, cell_start[c], slot, pos_i);
+        collect_range(out, &mut n, slot + 1, cell_start[c + 1], pos_i);
+    }
+    squared_distances.truncate(n);
+    *neighbor_ptr.last_mut().unwrap() = n;
 }
 
 /// Performs a neighborhood search (multithreaded implementation)
@@ -903,4 +1235,114 @@ fn parallel_generate_cell_to_particle_map<I: Index, R: Real>(
         });
 
     particles_per_cell
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Random particles (with some duplicates) for comparisons of the neighborhood search variants
+    fn test_particles<R: Real>(n: usize) -> Vec<Vector3<R>> {
+        let mut state = 12345u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            R::from_f64((state >> 11) as f64 / (1u64 << 53) as f64).unwrap()
+        };
+        let mut particles: Vec<_> = (0..n)
+            .map(|_| Vector3::new(next(), next(), next()))
+            .collect();
+        // Duplicate some particles, they have to be neighbors of each other
+        for i in 0..n / 50 {
+            particles.push(particles[i * 7]);
+        }
+        particles
+    }
+
+    fn check_squared_distances<R: Real>(simd: bool) {
+        let particles = test_particles::<R>(5000);
+        let search_radius = R::from_f64(0.1).unwrap();
+        let mut domain = Aabb3d::par_from_points(&particles);
+        domain.grow_uniformly(search_radius);
+        let filter = |i: usize| i % 3 != 1;
+
+        // Neighbor indices only
+        let mut reference = FlatNeighborhoodList::default();
+        neighborhood_search_spatial_hashing_flat_filtered::<i64, R>(
+            &domain,
+            &particles,
+            search_radius,
+            &mut reference,
+            filter,
+        );
+
+        // Indices and squared distances (scalar implementation)
+        let mut with_indices = FlatNeighborhoodList::default();
+        let mut distances_with_indices = Vec::new();
+        neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances::<i64, R>(
+            &domain,
+            &particles,
+            search_radius,
+            &mut with_indices,
+            &mut distances_with_indices,
+            true,
+            simd,
+            filter,
+        );
+
+        // Squared distances only (SIMD implementation if supported)
+        let mut without_indices = FlatNeighborhoodList::default();
+        let mut distances_without_indices = Vec::new();
+        neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances::<i64, R>(
+            &domain,
+            &particles,
+            search_radius,
+            &mut without_indices,
+            &mut distances_without_indices,
+            false,
+            simd,
+            filter,
+        );
+
+        assert_eq!(with_indices.neighbor_ptr, reference.neighbor_ptr);
+        assert_eq!(with_indices.neighbors, reference.neighbors);
+        assert_eq!(without_indices.neighbor_ptr, reference.neighbor_ptr);
+        assert!(without_indices.neighbors.is_empty());
+        assert_eq!(distances_with_indices.len(), reference.neighbors.len());
+
+        let mut num_neighbors = 0;
+        for i in 0..particles.len() {
+            if !filter(i) {
+                assert!(reference.neighbors(i).is_empty());
+            }
+            let range = reference.neighbor_ptr[i]..reference.neighbor_ptr[i + 1];
+            for (k, &j) in range.zip(reference.neighbors(i)) {
+                let (d1, d2) = (distances_with_indices[k], distances_without_indices[k]);
+                let expected = (particles[j] - particles[i]).norm_squared();
+                // Bitwise comparison
+                assert_eq!(
+                    d1.to_f64().unwrap().to_bits(),
+                    expected.to_f64().unwrap().to_bits()
+                );
+                assert_eq!(
+                    d2.to_f64().unwrap().to_bits(),
+                    expected.to_f64().unwrap().to_bits()
+                );
+                num_neighbors += 1;
+            }
+        }
+        assert!(num_neighbors > 10 * particles.len() / 2);
+    }
+
+    #[test]
+    fn test_squared_distances_identical_f32() {
+        check_squared_distances::<f32>(true);
+        check_squared_distances::<f32>(false);
+    }
+
+    #[test]
+    fn test_squared_distances_identical_f64() {
+        check_squared_distances::<f64>(true);
+    }
 }
