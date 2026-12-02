@@ -24,7 +24,9 @@ use crate::neighborhood_search::{
     neighborhood_search_spatial_hashing_parallel,
 };
 use crate::topology::Direction;
-use crate::uniform_grid::{EdgeIndex, GridConstructionError, UniformCartesianCubeGrid3d};
+use crate::uniform_grid::{
+    EdgeIndex, GridConstructionError, PointIndex, UniformCartesianCubeGrid3d,
+};
 use crate::utils::UnsafeSlice;
 use crate::{
     Aabb3d, MapType, Parameters, RealConvert, SpatialDecomposition, SurfaceReconstruction, kernel,
@@ -1992,6 +1994,7 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
         }
         edge_to_vertex_clearing.clear();
 
+        let global_mc_grid = &parameters.global_marching_cubes_grid;
         let mut triangulate_cell = |flat_cell_idx: I| {
             let cell = mc_grid.try_unflatten_cell_index(flat_cell_idx).unwrap();
 
@@ -2030,8 +2033,18 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
                     if vertex_index == u32::MAX {
                         // TODO: Nonlinear interpolation
 
-                        let origin_coords = mc_grid.point_coordinates(edge.origin());
-                        let target_coords = mc_grid.point_coordinates(&edge.target());
+                        // Compute the coordinates of the edge end points on the global grid (like the
+                        // level-set evaluation), so that neighboring subdomains compute bit-identical
+                        // positions for the vertices on their common boundary
+                        let global_point_coordinates = |point: &PointIndex<I>| {
+                            global_mc_grid.point_coordinates_array(&local_to_global_point_ijk(
+                                *point.index(),
+                                *subdomain_idx.index(),
+                                *mc_grid.cells_per_dim(),
+                            ))
+                        };
+                        let origin_coords = global_point_coordinates(edge.origin());
+                        let target_coords = global_point_coordinates(&edge.target());
 
                         let flat_origin_idx = mc_grid
                             .flatten_point_index(edge.origin())
@@ -2912,6 +2925,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Reconstructs the surface patches of random particles with small subdomains and checks that all
+    /// subdomains sharing a boundary vertex compute bit-identical positions for it, so that the stitched
+    /// mesh does not depend on which copy of the vertex is kept
+    fn check_boundary_vertices_identical<R: Real>(enable_simd: bool) {
+        let particle_radius = R::from_f64(0.025).unwrap();
+        let mut state = 4321_u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            R::from_f64((state >> 40) as f64 / (1u64 << 24) as f64 * 1.5).unwrap()
+        };
+        let particles: Vec<Vector3<R>> = (0..10000)
+            .map(|_| Vector3::new(random(), random(), random()))
+            .collect();
+
+        for subdomain_num_cubes_per_dim in [8, 3] {
+            let mut parameters = Parameters::new_relative(
+                particle_radius,
+                R::from_f64(4.0).unwrap(),
+                R::from_f64(0.75).unwrap(),
+            );
+            parameters.enable_simd = enable_simd;
+            parameters.spatial_decomposition =
+                SpatialDecomposition::UniformGrid(crate::GridDecompositionParameters {
+                    subdomain_num_cubes_per_dim,
+                    auto_disable: false,
+                });
+            let output_surface = SurfaceReconstruction::<i64, R> {
+                grid: crate::grid_for_reconstruction(
+                    &particles,
+                    parameters.particle_radius,
+                    parameters.compact_support_radius,
+                    parameters.cube_size,
+                    None,
+                    true,
+                )
+                .unwrap(),
+                ..Default::default()
+            };
+            let parameters =
+                initialize_parameters(&parameters, &particles, &output_surface).unwrap();
+
+            let subdomains = decomposition::<
+                i64,
+                R,
+                subdomain_classification::GhostMarginClassifier<i64>,
+            >(&parameters, &particles)
+            .unwrap();
+            let (densities, _, _) = compute_global_densities_and_neighbors(
+                &parameters,
+                &particles,
+                &subdomains,
+                enable_simd,
+            );
+            let patches = reconstruct_subdomains(
+                &parameters,
+                &particles,
+                &densities,
+                &subdomains,
+                enable_simd,
+            );
+
+            // All occurrences of exterior vertices sorted by their globalized edge
+            let mut occurrences = patches
+                .iter()
+                .flat_map(|patch| {
+                    patch
+                        .vertex_inside_flags
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, is_interior)| !is_interior)
+                        .zip(patch.exterior_vertex_edge_indices.iter())
+                        .map(|((v, _), edge)| (*edge, patch.vertices[v]))
+                })
+                .collect::<Vec<_>>();
+            occurrences.sort_by_key(|a| a.0);
+
+            let mut num_shared = 0;
+            for pair in occurrences.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    num_shared += 1;
+                    assert_eq!(
+                        pair[0].1, pair[1].1,
+                        "subdomains computed different positions for a shared boundary vertex"
+                    );
+                }
+            }
+            assert!(
+                num_shared > 1000,
+                "test should cover many shared boundary vertices"
+            );
+        }
+    }
+
+    #[test]
+    fn test_boundary_vertices_identical_f32() {
+        check_boundary_vertices_identical::<f32>(false);
+        check_boundary_vertices_identical::<f32>(true);
+    }
+
+    #[test]
+    fn test_boundary_vertices_identical_f64() {
+        check_boundary_vertices_identical::<f64>(false);
     }
 
     /// The sparse level-set evaluation has to produce bit-identical values to the dense evaluation
