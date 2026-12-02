@@ -105,7 +105,7 @@ For small numbers of fluid particles (i.e., in the low thousands or less) the do
 In this case, you can try to disable the domain decomposition. The reconstruction will then use a global approach parallelized using thread-local hashmaps.
 For larger quantities of particles, the decomposition approach is always expected to be faster.
 
-With the subdomain-grid approach (the default), the output including all post-processing is deterministic, i.e. it is identical for repeated runs and does not depend on the number of threads. Due to the use of hash maps and multi-threading (if enabled), the output of the global approach (`--subdomain-grid=off`) is not deterministic.
+With the subdomain-grid approach (the default), the output including all post-processing is deterministic, i.e. it is identical for repeated runs and does not depend on the number of threads. Due to the use of hash maps and multi-threading (if enabled), the output of the global approach (`--subdomain-grid=off`) is not deterministic. Note that the global approach is also used automatically if the domain is not larger than about one subdomain (at most 20% larger than `--subdomain-cubes` along every axis). To always use the subdomain-grid approach, e.g. for deterministic output of small inputs, pass `--subdomain-grid-auto-disable=off`.
 
 As shown below, the tool can handle the output of large simulations.
 However, it was not tested with a wide range of parameters and may not be totally robust against corner-cases or extreme parameters.
