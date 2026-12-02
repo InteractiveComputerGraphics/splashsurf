@@ -55,6 +55,40 @@ impl<'a, T> UnsafeSlice<'a, T> {
         debug_assert!(i < self.len(), "index out of bounds");
         unsafe { &mut *self.slice.get_unchecked(i).get() }
     }
+
+    /// Returns a shared reference to an element of the wrapped slice without doing bounds checking
+    /// SAFETY: The element must not be modified by other threads while the reference is alive.
+    /// SAFETY: Calling this method with an out-of-bounds index is undefined behavior.
+    pub unsafe fn get_unchecked(&self, i: usize) -> &T {
+        debug_assert!(i < self.len(), "index out of bounds");
+        unsafe { &*self.slice.get_unchecked(i).get() }
+    }
+
+    /// Returns a shared reference to a range of the wrapped slice without doing bounds checking
+    /// SAFETY: The range must not be modified by other threads while the reference is alive.
+    /// SAFETY: Calling this method with an out-of-bounds range is undefined behavior.
+    pub unsafe fn slice_unchecked(&self, start: usize, len: usize) -> &[T] {
+        debug_assert!(start + len <= self.len(), "range out of bounds");
+        // SAFETY: `UnsafeCell<T>` has the same memory layout as `T`, the caller guarantees that the
+        // range is not modified concurrently
+        unsafe {
+            let cells = self.slice.get_unchecked(start..start + len);
+            &*(cells as *const [UnsafeCell<T>] as *const [T])
+        }
+    }
+
+    /// Returns a mutable reference to a range of the wrapped slice without doing bounds checking
+    /// SAFETY: The range must not be accessed by other threads while the reference is alive.
+    /// SAFETY: Calling this method with an out-of-bounds range is undefined behavior.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice_mut_unchecked(&self, start: usize, len: usize) -> &mut [T] {
+        debug_assert!(start + len <= self.len(), "range out of bounds");
+        // SAFETY: as above, the caller guarantees exclusive access to the range
+        unsafe {
+            let cells = self.slice.get_unchecked(start..start + len);
+            &mut *(cells as *const [UnsafeCell<T>] as *mut [T])
+        }
+    }
 }
 
 /// Chunk size used by the parallel compaction helpers
