@@ -5,6 +5,12 @@
 //!
 //! Entry points are the [`reconstruct_surface`] or [`reconstruct_surface_inplace`] functions.
 //!
+//! With the default spatial decomposition ([`SpatialDecomposition::UniformGrid`]), the reconstruction is
+//! deterministic, i.e. its output is identical for repeated runs and does not depend on the number of threads.
+//! The same holds for the post-processing functions used by the `splashsurf` CLI. For small domains, the
+//! global approach ([`SpatialDecomposition::None`]) is used by default instead, whose output is not
+//! deterministic with multi-threading (see [`GridDecompositionParameters::auto_disable`]).
+//!
 //! ## Feature flags
 //! The following features are all non-default features to reduce the amount of additional dependencies.
 //!
@@ -120,11 +126,18 @@ fn new_parallel_map<K: Eq + Hash, V>() -> ParallelMapType<K, V> {
 #[derive(Clone, Debug)]
 pub enum SpatialDecomposition {
     /// No spatial decomposition is used, i.e. the surface reconstruction is done globally
+    ///
+    /// The global approach uses thread-local hash maps. With multi-threading, its output (e.g. the order
+    /// of the vertices and triangles) can therefore vary between runs.
     None,
     /// Use a uniform grid of subdomains with contiguous (dense) marching cubes grids per subdomain
     ///
     /// Only subdomains containing at least one particle will be processed.
     /// The small contiguous grid per subdomain make this approach very cache efficient.
+    ///
+    /// The output of this approach is deterministic, i.e. it is identical for repeated runs and does not
+    /// depend on the number of threads. Note that the global approach ([`SpatialDecomposition::None`])
+    /// is used instead for small domains if [`GridDecompositionParameters::auto_disable`] is enabled.
     UniformGrid(GridDecompositionParameters),
 }
 
@@ -141,6 +154,11 @@ pub struct GridDecompositionParameters {
     /// Each uniform subdomain will be a cube consisting of this number of MC cube cells along each coordinate axis
     pub subdomain_num_cubes_per_dim: u32,
     /// Whether to automatically disable spatial decomposition if the domain is too small
+    ///
+    /// If enabled, the global approach ([`SpatialDecomposition::None`]) is used if the domain is at most
+    /// 20% larger than the subdomain size along every axis. It can be faster for small domains, but its
+    /// output is not deterministic with multi-threading. Disable it to always use the deterministic
+    /// subdomain grid approach.
     pub auto_disable: bool,
 }
 

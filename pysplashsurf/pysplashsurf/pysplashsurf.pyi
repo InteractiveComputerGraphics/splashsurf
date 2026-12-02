@@ -570,8 +570,10 @@ def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle
         Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (computed during the density computation).
     subdomain_grid
         Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
+        The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
     subdomain_grid_auto_disable
-        Flag to automatically disable the subdomain grid if the global domain is too small.
+        Flag to automatically disable the subdomain grid if the global domain is too small (at most 20% larger than one subdomain along every axis).
+        The global approach used in this case can be faster for small domains, but its output is not deterministic with multi-threading.
     subdomain_num_cubes_per_dim
         Number of marching cubes voxels along each coordinate axis in each subdomain if the subdomain grid is enabled.
     """
@@ -610,8 +612,10 @@ def reconstruction_pipeline(particles: numpy.typing.NDArray[typing.Any], *, attr
        Flag to enable SIMD vectorization for the reconstruction if supported by the CPU architecture.
     subdomain_grid
         Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
+        The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
     subdomain_grid_auto_disable
-        Flag to automatically disable the subdomain grid if the global domain is too small.
+        Flag to automatically disable the subdomain grid if the global domain is too small (at most 20% larger than one subdomain along every axis).
+        The global approach used in this case can be faster for small domains, but its output is not deterministic with multi-threading.
     subdomain_num_cubes_per_dim
         Number of marching cubes voxels along each coordinate axis in each subdomain if the subdomain grid is enabled.
     check_mesh_closed

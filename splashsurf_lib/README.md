@@ -24,6 +24,8 @@ See the [documentation of the crate](https://docs.rs/splashsurf_lib/latest/splas
 
 The library re-exports `nalgebra` to avoid version conflicts for users of the library.
 
+With the default spatial decomposition (`SpatialDecomposition::UniformGrid`), the reconstruction is deterministic, i.e. its output is identical for repeated runs and does not depend on the number of threads. The same holds for the post-processing functions used by the `splashsurf` CLI. For small domains (at most 20% larger than one subdomain along every axis), the global approach (`SpatialDecomposition::None`) is used by default instead, whose output is not deterministic with multi-threading. To always use the subdomain grid, disable `GridDecompositionParameters::auto_disable`.
+
 ## Feature flags
 
 By default none of the following features are enabled to reduce the dependencies introduced by this library. The following feature flags are available for `splashsurf_lib`:

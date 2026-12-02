@@ -136,7 +136,7 @@ pub(crate) struct ReconstructSubcommandArgs {
     )]
     pub simd: Switch,
 
-    /// Enable automatic spatial decomposition using a regular grid-based approach (for efficient multithreading) if the domain is large enough
+    /// Enable automatic spatial decomposition using a regular grid-based approach (for efficient multithreading) if the domain is large enough. The output of this approach (including all post-processing) is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multiple threads
     #[arg(
         help_heading = ARGS_DECOMPOSITION,
         long,
@@ -146,7 +146,7 @@ pub(crate) struct ReconstructSubcommandArgs {
         require_equals = true
     )]
     pub subdomain_grid: Switch,
-    /// Whether to automatically disable the spatial decomposition if the domain is too small
+    /// Whether to automatically disable the spatial decomposition if the domain is too small (at most 20% larger than the subdomain size along every axis). The global approach used in this case can be faster for small domains, but its output can vary between runs with multiple threads
     #[arg(
         help_heading = ARGS_DECOMPOSITION,
         long,

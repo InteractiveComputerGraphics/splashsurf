@@ -82,6 +82,8 @@ The `reconstruction_pipeline` method provides (mostly) the same arguments as the
 It may be necessary to specify the `dtype` of a function input (as done for `particles` in the example) so that the bindings know what data type to use internally.
 The extension supports single (`np.float32`) and double precision floats (`np.float64`).
 
+With the subdomain grid (`subdomain_grid=True`, the default), the reconstruction and post-processing are deterministic, i.e. the output is identical for repeated runs and does not depend on the number of threads. For small domains (at most 20% larger than one subdomain along every axis), the global approach is used by default instead, whose output can vary between runs with multi-threading. Pass `subdomain_grid_auto_disable=False` to always use the subdomain grid.
+
 ## Build instructions
 You can also manually build the package from the source code:
 1. Clone the repository
