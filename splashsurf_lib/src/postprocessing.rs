@@ -1,15 +1,15 @@
 //! Functions for post-processing of surface meshes (decimation, smoothing, etc.)
 
-use crate::halfedge_mesh::{HalfEdgeTriMesh, IllegalHalfEdgeCollapse};
+use crate::halfedge_mesh::{CollapseAccess, HalfEdgeTriMesh, IllegalHalfEdgeCollapse};
 use crate::mesh::{
     Mesh3d, MixedTriQuadMesh3d, TriMesh3d, TriMesh3dExt, TriangleOrQuadCell,
     VertexVertexConnectivity,
 };
 use crate::topology::{Axis, DirectedAxis, Direction};
 use crate::uniform_grid::UniformCartesianCubeGrid3d;
-use crate::utils::par_true_indices;
+use crate::utils::{UnsafeSlice, par_true_indices};
 use crate::{Index, MapType, Real, SetType, profile};
-use log::{info, warn};
+use log::{debug, info, warn};
 use nalgebra::Vector3;
 use rayon::prelude::*;
 
@@ -101,6 +101,9 @@ pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
 ///
 /// See Moore and Warren: ["Mesh Displacement: An Improved Contouring Method for Trivariate Data"](https://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.49.5214&rep=rep1&type=pdf) (1991)
 /// or Moore and Warren: "Compact Isocontours from Sampled Data" in "Graphics Gems III" (1992).
+///
+/// The collapses of large meshes are performed in parallel in spatial blocks of the grid. The result
+/// is deterministic and does not depend on the number of threads.
 pub fn marching_cubes_cleanup<I: Index, R: Real>(
     mesh: &mut TriMesh3d<R>,
     grid: &UniformCartesianCubeGrid3d<I, R>,
@@ -108,53 +111,81 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
     max_iter: usize,
     keep_vertices: bool,
 ) -> VertexVertexConnectivity {
-    profile!("marching_cubes_cleanup");
+    marching_cubes_cleanup_impl(
+        mesh,
+        grid,
+        max_rel_snap_distance,
+        max_iter,
+        keep_vertices,
+        Some(CleanupBlocks::default()),
+    )
+    .0
+}
 
-    let half_dx = grid.cell_size() / (R::one() + R::one());
+/// Spatial blocks for the parallel collapses of the [`marching_cubes_cleanup`]
+///
+/// The grid points are divided into cubic blocks of `block_size` points per axis. Every vertex belongs
+/// to the block of its nearest grid point. The blocks are processed in eight phases (by the parity of
+/// their block coordinates), in each phase all blocks run in parallel. A block processes its collapse
+/// candidates in index order, as long as all affected vertices (the closed one-rings of the vertices
+/// of the collapsed edges) lie in the block extended by `margin` grid points per side. Two blocks of
+/// the same phase are at least one block apart, so their extended regions are disjoint if
+/// `2 * margin <= block_size`. Candidates that would affect vertices further away are deferred to a
+/// final sequential pass. As the neighbors of a marching cubes vertex have a nearest grid point at most
+/// one grid point away per axis, a margin of two grid points avoids almost all deferrals.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct CleanupBlocks {
+    /// Edge length of the blocks in grid points
+    block_size: u32,
+    /// Number of grid points by which the region of a block extends beyond the block on each side
+    margin: u32,
+    /// Iterations with fewer collapse candidates are performed sequentially
+    min_candidates: usize,
+}
+
+impl Default for CleanupBlocks {
+    fn default() -> Self {
+        Self {
+            block_size: 64,
+            margin: 2,
+            min_candidates: 16384,
+        }
+    }
+}
+
+/// Statistics of the [`marching_cubes_cleanup`] (for tests and logging)
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct CleanupStats {
+    /// Number of candidates that were processed in parallel blocks
+    parallel_candidates: usize,
+    /// Number of candidates of the parallel blocks that were deferred to the sequential pass
+    deferred_candidates: usize,
+}
+
+/// A block of the parallel cleanup with its collapse candidates
+struct CleanupBlock {
+    /// Block coordinates
+    block: [u32; 3],
+    /// Range of the candidates of the block in the sorted candidates
+    candidates: std::ops::Range<usize>,
+}
+
+/// Implementation of [`marching_cubes_cleanup`], performs the collapses in parallel blocks if `blocks` is given
+pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
+    mesh: &mut TriMesh3d<R>,
+    grid: &UniformCartesianCubeGrid3d<I, R>,
+    max_rel_snap_distance: Option<R>,
+    max_iter: usize,
+    keep_vertices: bool,
+    blocks: Option<CleanupBlocks>,
+) -> (VertexVertexConnectivity, CleanupStats) {
+    profile!("marching_cubes_cleanup");
+    let mut stats = CleanupStats::default();
+
     let max_snap_distance_sq =
         max_rel_snap_distance.map(|factor| (factor * grid.cell_size()).powi(2));
 
-    let nearest_grid_point = {
-        profile!("determine nearest grid points");
-        mesh.vertices
-            .par_iter()
-            .enumerate()
-            .map(|(_, v)| {
-                // TODO: Move this to uniform grid
-                let cell_ijk = grid.enclosing_cell(v);
-                let min_point = grid.get_point(cell_ijk).unwrap();
-                let min_coord = grid.point_coordinates(&min_point);
-
-                let mut nearest_point = min_point;
-                if (v.x - min_coord.x) > half_dx {
-                    nearest_point = grid
-                        .get_point_neighbor(
-                            &nearest_point,
-                            DirectedAxis::new(Axis::X, Direction::Positive),
-                        )
-                        .unwrap()
-                }
-                if (v.y - min_coord.y) > half_dx {
-                    nearest_point = grid
-                        .get_point_neighbor(
-                            &nearest_point,
-                            DirectedAxis::new(Axis::Y, Direction::Positive),
-                        )
-                        .unwrap()
-                }
-                if (v.z - min_coord.z) > half_dx {
-                    nearest_point = grid
-                        .get_point_neighbor(
-                            &nearest_point,
-                            DirectedAxis::new(Axis::Z, Direction::Positive),
-                        )
-                        .unwrap()
-                }
-
-                grid.flatten_point_index(&nearest_point)
-            })
-            .collect::<Vec<_>>()
-    };
+    let nearest_grid_point = nearest_grid_points(&mesh.vertices, grid);
 
     let (tri_mesh, vertex_map) = {
         profile!("mesh displacement");
@@ -164,6 +195,14 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
         let mut vertex_sum_count = vec![1_usize; mesh.vertices.len()];
         // Buffer for vertices that should get collapsed
         let mut vertex_buffer = Vec::new();
+        // Coordinates of the nearest grid points of all vertices (only computed if needed)
+        let mut grid_point_coords = None;
+
+        let displacement = Displacement {
+            grid,
+            nearest_grid_point: &nearest_grid_point,
+            max_snap_distance_sq,
+        };
 
         for _ in 0..max_iter {
             profile!("mesh displacement iteration");
@@ -186,69 +225,84 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
                 par_true_indices(&is_candidate)
             };
 
+            let vertex_sum_count = UnsafeSlice::new(&mut vertex_sum_count);
             let mut collapse_count = 0;
-            for v0 in candidates {
-                if !mesh.is_valid_vertex(v0) {
-                    continue;
-                }
 
-                if let Some(max_snap_distance_sq) = max_snap_distance_sq {
-                    let grid_point = grid
-                        .try_unflatten_point_index(nearest_grid_point[v0])
-                        .map(|p| grid.point_coordinates(&p));
-                    if let Some(grid_point) = grid_point {
-                        // Check if this vertex is close enough to the grid vertex
-                        if (mesh.vertices[v0] - grid_point).norm_squared() <= max_snap_distance_sq {
-                            // Check for collapse with all neighbors
-                            for he in mesh.outgoing_half_edges(v0) {
-                                let v1 = he.to;
-                                if nearest_grid_point[v0] == nearest_grid_point[v1] {
-                                    // Ensure that other vertex is close enough to grid vertex
-                                    if (mesh.vertices[v1] - grid_point).norm_squared()
-                                        <= max_snap_distance_sq
-                                    {
-                                        vertex_buffer.push(v1);
+            let blocks = blocks.filter(|b| candidates.len() >= b.min_candidates);
+            let deferred = if let Some(blocks) = blocks {
+                let grid_point_coords = grid_point_coords
+                    .get_or_insert_with(|| grid_point_coordinates(grid, &nearest_grid_point));
+                // Lists of the candidates of the blocks (grouped by the eight phases)
+                if let Some((sorted_candidates, phases)) =
+                    sort_candidates_into_blocks(&candidates, grid_point_coords, &blocks)
+                {
+                    profile!("parallel collapses");
+                    let (size, margin) = (blocks.block_size, blocks.margin);
+                    let mut deferred = Vec::new();
+                    for phase in phases {
+                        // SAFETY: a block only accesses mesh elements owned by vertices in its extended
+                        // region (checked by `in_region` before modifying the mesh), the extended regions of
+                        // the blocks of a phase are disjoint (they are at least one block apart)
+                        let results = unsafe {
+                            mesh.parallel_collapses(&phase, |block, view| {
+                                let lower = block.block.map(|b| b * size);
+                                let in_region = |v: usize| {
+                                    let p = grid_point_coords[v];
+                                    (0..3).all(|a| {
+                                        p[a] + margin >= lower[a] && p[a] < lower[a] + size + margin
+                                    })
+                                };
+                                let mut vertex_buffer = Vec::new();
+                                let mut deferred = Vec::new();
+                                let mut count = 0;
+                                for &v0 in &sorted_candidates[block.candidates.clone()] {
+                                    match displacement.process_candidate(
+                                        view,
+                                        v0 as usize,
+                                        &vertex_sum_count,
+                                        &mut vertex_buffer,
+                                        Some(in_region),
+                                    ) {
+                                        Some(n) => count += n,
+                                        None => deferred.push(v0),
                                     }
                                 }
-                            }
+                                (count, deferred)
+                            })
+                        };
+                        for (count, block_deferred) in results {
+                            collapse_count += count;
+                            deferred.extend(block_deferred);
                         }
                     }
+                    stats.parallel_candidates += sorted_candidates.len();
+                    stats.deferred_candidates += deferred.len();
+                    debug!(
+                        "Mesh cleanup: {} of {} candidates were deferred from the parallel blocks to the sequential pass",
+                        deferred.len(),
+                        sorted_candidates.len()
+                    );
+                    deferred
                 } else {
-                    // Check for collapse with all neighbors
-                    for he in mesh.outgoing_half_edges(v0) {
-                        let v1 = he.to;
-                        if nearest_grid_point[v0] == nearest_grid_point[v1] {
-                            vertex_buffer.push(v1);
-                        }
-                    }
+                    candidates.iter().map(|&v| v as u32).collect()
                 }
+            } else {
+                candidates.iter().map(|&v| v as u32).collect()
+            };
 
-                for &v1 in vertex_buffer.iter() {
-                    if mesh.is_valid_vertex(v1) {
-                        if let Some(he) = mesh.half_edge(v1, v0) {
-                            if mesh.try_half_edge_collapse(he).is_ok() {
-                                collapse_count += 1;
-
-                                // Move to averaged position
-                                let pos_v0 = mesh.vertices[v0];
-                                let pos_v1 = mesh.vertices[v1];
-
-                                let n0 = vertex_sum_count[v0];
-                                let n1 = vertex_sum_count[v1];
-
-                                let n_new = n0 + n1;
-                                let pos_new = (pos_v0.scale(R::from_usize(n0).unwrap())
-                                    + pos_v1.scale(R::from_usize(n1).unwrap()))
-                                .unscale(R::from_usize(n_new).unwrap());
-
-                                vertex_sum_count[v0] = n_new;
-                                mesh.vertices[v0] = pos_new;
-                            }
-                        }
-                    }
+            {
+                profile!("sequential collapses");
+                for v0 in deferred {
+                    collapse_count += displacement
+                        .process_candidate(
+                            &mut mesh,
+                            v0 as usize,
+                            &vertex_sum_count,
+                            &mut vertex_buffer,
+                            None::<fn(usize) -> bool>,
+                        )
+                        .expect("collapses without region restriction are never deferred");
                 }
-
-                vertex_buffer.clear();
             }
 
             if collapse_count == 0 {
@@ -260,7 +314,375 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
     };
 
     *mesh = tri_mesh;
-    vertex_map
+    (vertex_map, stats)
+}
+
+/// Returns the flat index of the nearest grid point of each vertex
+fn nearest_grid_points<I: Index, R: Real>(
+    vertices: &[Vector3<R>],
+    grid: &UniformCartesianCubeGrid3d<I, R>,
+) -> Vec<I> {
+    profile!("determine nearest grid points");
+    let half_dx = grid.cell_size() / (R::one() + R::one());
+    vertices
+        .par_iter()
+        .map(|v| {
+            // TODO: Move this to uniform grid
+            let cell_ijk = grid.enclosing_cell(v);
+            let min_point = grid.get_point(cell_ijk).unwrap();
+            let min_coord = grid.point_coordinates(&min_point);
+
+            let mut nearest_point = min_point;
+            if (v.x - min_coord.x) > half_dx {
+                nearest_point = grid
+                    .get_point_neighbor(
+                        &nearest_point,
+                        DirectedAxis::new(Axis::X, Direction::Positive),
+                    )
+                    .unwrap()
+            }
+            if (v.y - min_coord.y) > half_dx {
+                nearest_point = grid
+                    .get_point_neighbor(
+                        &nearest_point,
+                        DirectedAxis::new(Axis::Y, Direction::Positive),
+                    )
+                    .unwrap()
+            }
+            if (v.z - min_coord.z) > half_dx {
+                nearest_point = grid
+                    .get_point_neighbor(
+                        &nearest_point,
+                        DirectedAxis::new(Axis::Z, Direction::Positive),
+                    )
+                    .unwrap()
+            }
+
+            grid.flatten_point_index(&nearest_point)
+        })
+        .collect()
+}
+
+/// Returns the coordinates of the nearest grid point of each vertex
+fn grid_point_coordinates<I: Index, R: Real>(
+    grid: &UniformCartesianCubeGrid3d<I, R>,
+    nearest_grid_point: &[I],
+) -> Vec<[u32; 3]> {
+    profile!("grid point coordinates");
+    nearest_grid_point
+        .par_iter()
+        .map(|&p| {
+            let point = grid
+                .try_unflatten_point_index(p)
+                .expect("nearest grid point must be part of the grid");
+            point.index().map(|i| {
+                i.to_u32()
+                    .expect("grid point index must be non-negative and fit into u32")
+            })
+        })
+        .collect()
+}
+
+/// Sorts the candidates by block and returns them with the blocks of the eight phases, returns `None` if there are too many blocks
+///
+/// The blocks are ordered by phase and block coordinates, the candidates of a block keep their order.
+fn sort_candidates_into_blocks(
+    candidates: &[usize],
+    grid_point_coords: &[[u32; 3]],
+    blocks: &CleanupBlocks,
+) -> Option<(Vec<u32>, Vec<Vec<CleanupBlock>>)> {
+    profile!("sort candidates into blocks");
+    let size = blocks.block_size;
+    assert!(
+        size >= 1 && 2 * blocks.margin as u64 <= size as u64,
+        "the extended regions of the blocks of a phase must be disjoint"
+    );
+    let n = candidates.len();
+    assert!(n <= u32::MAX as usize, "too many collapse candidates");
+
+    let block_of = |v: usize| grid_point_coords[v].map(|p| p / size);
+
+    // Number of blocks per axis (spanned by the candidates) and how many of them have even/odd coordinates
+    let max_block = candidates.par_iter().map(|&v| block_of(v)).reduce(
+        || [0; 3],
+        |a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
+    );
+    let parity_counts = max_block.map(|b| {
+        let n = b as u64 + 1;
+        [n.div_ceil(2), n / 2]
+    });
+
+    // Blocks are ordered by phase (parity of the block coordinates), then by block coordinates
+    let mut phase_offsets = [0_u64; 9];
+    for phase in 0..8 {
+        let blocks_in_phase = (0..3)
+            .map(|a| parity_counts[a][(phase >> a) & 1])
+            .product::<u64>();
+        phase_offsets[phase + 1] = phase_offsets[phase] + blocks_in_phase;
+    }
+    let num_blocks = phase_offsets[8];
+    if num_blocks > u32::MAX as u64 {
+        return None;
+    }
+    let num_blocks = num_blocks as usize;
+    let rank_of = |b: [u32; 3]| -> u32 {
+        let p = b.map(|c| (c & 1) as usize);
+        let q = b.map(|c| (c >> 1) as u64);
+        let phase = p[0] | (p[1] << 1) | (p[2] << 2);
+        (phase_offsets[phase]
+            + (q[0] * parity_counts[1][p[1]] + q[1]) * parity_counts[2][p[2]]
+            + q[2]) as u32
+    };
+    let ranks = candidates
+        .par_iter()
+        .map(|&v| rank_of(block_of(v)))
+        .collect::<Vec<_>>();
+
+    // Sorted candidates and the start of the candidates of each block (in sorted order of the blocks)
+    let (sorted_candidates, block_starts) = if num_blocks <= 4 * n + (1 << 20) {
+        counting_sort_by_rank(candidates, &ranks, num_blocks)
+    } else {
+        // Many blocks with few candidates per block
+        comparison_sort_by_rank(candidates, &ranks)
+    };
+
+    let mut phases: Vec<Vec<CleanupBlock>> = (0..8).map(|_| Vec::new()).collect();
+    for (i, &(rank, start)) in block_starts.iter().enumerate() {
+        let end = block_starts.get(i + 1).map_or(n, |&(_, end)| end as usize);
+        let phase = phase_offsets.partition_point(|&o| o <= rank as u64) - 1;
+        phases[phase].push(CleanupBlock {
+            block: block_of(sorted_candidates[start as usize] as usize),
+            candidates: start as usize..end,
+        });
+    }
+
+    Some((sorted_candidates, phases))
+}
+
+/// Sorts the candidates by their ranks (keeps the order of candidates with the same rank), returns the sorted candidates and the rank and start of each non-empty rank
+///
+/// Gives the same result as [`counting_sort_by_rank`] for candidates in increasing order.
+fn comparison_sort_by_rank(candidates: &[usize], ranks: &[u32]) -> (Vec<u32>, Vec<(u32, u32)>) {
+    let mut keys = ranks
+        .par_iter()
+        .zip(candidates.par_iter())
+        .map(|(&r, &v)| ((r as u64) << 32) | v as u64)
+        .collect::<Vec<_>>();
+    keys.par_sort_unstable();
+    let mut block_starts = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        if i == 0 || keys[i - 1] >> 32 != k >> 32 {
+            block_starts.push(((k >> 32) as u32, i as u32));
+        }
+    }
+    (
+        keys.into_par_iter().map(|k| k as u32).collect(),
+        block_starts,
+    )
+}
+
+/// Stable counting sort of the candidates by their ranks, returns the sorted candidates and the rank and start of each non-empty rank
+fn counting_sort_by_rank(
+    candidates: &[usize],
+    ranks: &[u32],
+    num_ranks: usize,
+) -> (Vec<u32>, Vec<(u32, u32)>) {
+    let n = candidates.len();
+    // The candidates are processed in contiguous chunks (the result does not depend on the chunks)
+    let num_chunks = rayon::current_num_threads()
+        .min((4 * n + (1 << 20)) / num_ranks.max(1))
+        .min(n.div_ceil(1 << 14))
+        .max(1);
+    let chunk_len = n.div_ceil(num_chunks).max(1);
+
+    // Number of candidates per rank and chunk
+    let mut offsets = ranks
+        .par_chunks(chunk_len)
+        .map(|chunk| {
+            let mut counts = vec![0_u32; num_ranks];
+            for &r in chunk {
+                counts[r as usize] += 1;
+            }
+            counts
+        })
+        .collect::<Vec<_>>();
+
+    // Exclusive prefix sum in the order (rank, chunk) gives the start of each rank in each chunk
+    const RANK_RANGE: usize = 1 << 12;
+    let mut rank_starts = vec![0_u32; num_ranks];
+    rank_starts
+        .par_chunks_mut(RANK_RANGE)
+        .enumerate()
+        .for_each(|(i, totals)| {
+            let first = i * RANK_RANGE;
+            for chunk_counts in &offsets {
+                for (total, &count) in totals.iter_mut().zip(&chunk_counts[first..]) {
+                    *total += count;
+                }
+            }
+        });
+    let mut block_starts = Vec::new();
+    let mut sum = 0_u32;
+    for (r, start) in rank_starts.iter_mut().enumerate() {
+        let count = *start;
+        *start = sum;
+        if count > 0 {
+            block_starts.push((r as u32, sum));
+        }
+        sum += count;
+    }
+    {
+        let chunk_offsets = offsets
+            .iter_mut()
+            .map(|o| UnsafeSlice::new(o.as_mut_slice()))
+            .collect::<Vec<_>>();
+        rank_starts
+            .par_chunks_mut(RANK_RANGE)
+            .enumerate()
+            .for_each(|(i, starts)| {
+                let first = i * RANK_RANGE;
+                for chunk_offsets in &chunk_offsets {
+                    // SAFETY: every task accesses its own range of ranks of the offsets of all chunks
+                    let chunk_offsets =
+                        unsafe { chunk_offsets.slice_mut_unchecked(first, starts.len()) };
+                    for (start, offset) in starts.iter_mut().zip(chunk_offsets) {
+                        let count = *offset;
+                        *offset = *start;
+                        *start += count;
+                    }
+                }
+            });
+    }
+
+    let mut sorted = vec![0_u32; n];
+    {
+        let sorted = UnsafeSlice::new(&mut sorted);
+        ranks
+            .par_chunks(chunk_len)
+            .zip(candidates.par_chunks(chunk_len))
+            .zip(offsets.par_iter_mut())
+            .for_each(|((ranks, candidates), offsets)| {
+                for (&r, &v) in ranks.iter().zip(candidates) {
+                    let i = &mut offsets[r as usize];
+                    assert!((*i as usize) < n);
+                    // SAFETY: every pair of rank and chunk writes to its own range of the output (prefix sum
+                    // of the counts), the index is in bounds
+                    unsafe { *sorted.get_mut_unchecked(*i as usize) = v as u32 };
+                    *i += 1;
+                }
+            });
+    }
+
+    (sorted, block_starts)
+}
+
+/// Parameters of the mesh displacement (collapses of vertices with the same nearest grid point)
+struct Displacement<'a, I: Index, R: Real> {
+    grid: &'a UniformCartesianCubeGrid3d<I, R>,
+    nearest_grid_point: &'a [I],
+    max_snap_distance_sq: Option<R>,
+}
+
+impl<I: Index, R: Real> Displacement<'_, I, R> {
+    /// Collapses all neighbors of `v0` with the same nearest grid point into `v0`, returns the number of collapses
+    ///
+    /// Returns `None` without modifying the mesh if the collapses could affect vertices outside of
+    /// the given region (except for the vertex `v0` itself, which has to be in the region).
+    #[inline(always)]
+    fn process_candidate<M: CollapseAccess<R>>(
+        &self,
+        mesh: &mut M,
+        v0: usize,
+        vertex_sum_count: &UnsafeSlice<usize>,
+        vertex_buffer: &mut Vec<usize>,
+        region: Option<impl Fn(usize) -> bool>,
+    ) -> Option<usize> {
+        let nearest_grid_point = self.nearest_grid_point;
+        if !mesh.is_valid_vertex_(v0) {
+            return Some(0);
+        }
+
+        // Neighbors with the same nearest grid point
+        vertex_buffer.clear();
+        let mut one_ring_in_region = true;
+        for v1 in mesh.one_ring(v0) {
+            if let Some(in_region) = &region {
+                one_ring_in_region &= in_region(v1);
+            }
+            if nearest_grid_point[v0] == nearest_grid_point[v1] {
+                vertex_buffer.push(v1);
+            }
+        }
+        if vertex_buffer.is_empty() {
+            return Some(0);
+        }
+
+        // All vertices that the collapses can access have to be in the region
+        if !one_ring_in_region {
+            return None;
+        }
+
+        if let Some(max_snap_distance_sq) = self.max_snap_distance_sq {
+            let grid_point = self
+                .grid
+                .try_unflatten_point_index(nearest_grid_point[v0])
+                .map(|p| self.grid.point_coordinates(&p));
+            match grid_point {
+                // Check if this vertex is close enough to the grid vertex
+                Some(grid_point)
+                    if (mesh.vertex(v0) - grid_point).norm_squared() <= max_snap_distance_sq =>
+                {
+                    // Ensure that other vertex is close enough to grid vertex
+                    vertex_buffer.retain(|&v1| {
+                        (mesh.vertex(v1) - grid_point).norm_squared() <= max_snap_distance_sq
+                    });
+                }
+                _ => vertex_buffer.clear(),
+            }
+        }
+
+        if let Some(in_region) = &region
+            && !vertex_buffer
+                .iter()
+                .all(|&v1| mesh.one_ring(v1).all(in_region))
+        {
+            return None;
+        }
+
+        let mut collapse_count = 0;
+        for &v1 in vertex_buffer.iter() {
+            if mesh.is_valid_vertex_(v1)
+                && let Some(he) = mesh.find_half_edge(v1, v0)
+                && mesh.check_collapse(he).is_ok()
+            {
+                mesh.collapse(he);
+                collapse_count += 1;
+
+                // Move to averaged position
+                let pos_v0 = mesh.vertex(v0);
+                let pos_v1 = mesh.vertex(v1);
+
+                // SAFETY: `v0` and `v1` are in the region, which is only accessed by this thread
+                let (n0, n1) = unsafe {
+                    (
+                        *vertex_sum_count.get_unchecked(v0),
+                        *vertex_sum_count.get_unchecked(v1),
+                    )
+                };
+
+                let n_new = n0 + n1;
+                let pos_new = (pos_v0.scale(R::from_usize(n0).unwrap())
+                    + pos_v1.scale(R::from_usize(n1).unwrap()))
+                .unscale(R::from_usize(n_new).unwrap());
+
+                // SAFETY: as above
+                unsafe { *vertex_sum_count.get_mut_unchecked(v0) = n_new };
+                mesh.set_vertex(v0, pos_new);
+            }
+        }
+
+        Some(collapse_count)
+    }
 }
 
 pub fn decimation<R: Real>(
@@ -931,5 +1353,183 @@ pub fn convert_tris_to_quads<R: Real>(
     MixedTriQuadMesh3d {
         vertices: mesh.vertices.clone(),
         cells,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Parameters, reconstruct_surface};
+
+    /// Reconstructs a closed surface of two overlapping spheres of jittered particles
+    fn test_reconstruction() -> crate::SurfaceReconstruction<i64, f64> {
+        let particle_radius = 0.025;
+        let spacing = 2.0 * particle_radius;
+        let centers = [Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.7, 0.3, 0.1)];
+        let sphere_radius = 0.5;
+
+        // Simple deterministic pseudo-random jitter
+        let mut state = 12345_u64;
+        let mut rand = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
+        };
+
+        let n = 30;
+        let mut particles = Vec::new();
+        for i in -n..=n {
+            for j in -n..=n {
+                for k in -n..=2 * n {
+                    let p = Vector3::new(i as f64, j as f64, k as f64 * 0.5) * spacing;
+                    if centers.iter().any(|c| (p - c).norm() < sphere_radius) {
+                        particles.push(p + Vector3::new(rand(), rand(), rand()) * 0.4 * spacing);
+                    }
+                }
+            }
+        }
+
+        let parameters = Parameters::new_relative(particle_radius, 4.0, 0.5);
+        reconstruct_surface::<i64, f64>(&particles, &parameters).unwrap()
+    }
+
+    /// Runs the cleanup on a copy of the mesh with the given blocks and number of threads
+    fn cleanup(
+        reconstruction: &crate::SurfaceReconstruction<i64, f64>,
+        snap: Option<f64>,
+        blocks: Option<CleanupBlocks>,
+        threads: usize,
+    ) -> (TriMesh3d<f64>, VertexVertexConnectivity, CleanupStats) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut mesh = reconstruction.mesh.clone();
+            let (connectivity, stats) = marching_cubes_cleanup_impl(
+                &mut mesh,
+                &reconstruction.grid,
+                snap,
+                5,
+                false,
+                blocks,
+            );
+            (mesh, connectivity, stats)
+        })
+    }
+
+    /// Checks that the mesh is a closed two-manifold with a connectivity consistent to its triangles
+    fn assert_valid_closed_mesh(mesh: &TriMesh3d<f64>, connectivity: &VertexVertexConnectivity) {
+        let mut edges = MapType::default();
+        for tri in &mesh.triangles {
+            assert!(tri.iter().all(|&v| v < mesh.vertices.len()));
+            assert!(tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0]);
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                assert!(
+                    edges.insert((a, b), ()).is_none(),
+                    "duplicate directed edge"
+                );
+            }
+        }
+        for &(a, b) in edges.keys() {
+            assert!(edges.contains_key(&(b, a)), "edge without opposite edge");
+        }
+
+        assert_eq!(connectivity.len(), mesh.vertices.len());
+        let mut expected = vec![Vec::new(); mesh.vertices.len()];
+        for &(a, b) in edges.keys() {
+            expected[a].push(b);
+        }
+        for (v, expected) in expected.iter_mut().enumerate() {
+            let mut neighbors = connectivity.neighbors(v).to_vec();
+            neighbors.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(&neighbors, expected);
+        }
+    }
+
+    #[test]
+    fn test_counting_sort_identical_to_comparison_sort() {
+        let mut state = 7_u64;
+        let mut rand = move |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        for (n, num_ranks) in [(0, 1), (1, 1), (100, 7), (100_000, 50), (200_000, 300_000)] {
+            let mut candidates = (0..n).map(|_| rand(4 * n + 1) as usize).collect::<Vec<_>>();
+            candidates.sort_unstable();
+            candidates.dedup();
+            let ranks = candidates
+                .iter()
+                .map(|_| rand(num_ranks) as u32)
+                .collect::<Vec<_>>();
+            let expected = comparison_sort_by_rank(&candidates, &ranks);
+            for threads in [1, 3, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let result =
+                    pool.install(|| counting_sort_by_rank(&candidates, &ranks, num_ranks as usize));
+                assert_eq!(result, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_cleanup_single_block_identical_to_sequential() {
+        let reconstruction = test_reconstruction();
+        for snap in [None, Some(0.5)] {
+            let sequential = cleanup(&reconstruction, snap, None, 4);
+            let single_block = CleanupBlocks {
+                block_size: 1 << 30,
+                margin: 0,
+                min_candidates: 0,
+            };
+            let parallel = cleanup(&reconstruction, snap, Some(single_block), 4);
+            assert!(parallel.2.parallel_candidates > 0);
+            assert_eq!(parallel.2.deferred_candidates, 0);
+            assert_eq!(sequential.0.vertices, parallel.0.vertices);
+            assert_eq!(sequential.0.triangles, parallel.0.triangles);
+            assert_eq!(sequential.1, parallel.1);
+            assert_valid_closed_mesh(&sequential.0, &sequential.1);
+        }
+    }
+
+    #[test]
+    fn test_cleanup_small_blocks_deterministic() {
+        let reconstruction = test_reconstruction();
+        assert!(reconstruction.mesh.vertices.len() > 10000);
+        for snap in [None, Some(0.5)] {
+            let sequential = cleanup(&reconstruction, snap, None, 4);
+            for (block_size, margin) in [(2, 0), (3, 0), (4, 1), (32, 2)] {
+                let blocks = CleanupBlocks {
+                    block_size,
+                    margin,
+                    min_candidates: 0,
+                };
+                let reference = cleanup(&reconstruction, snap, Some(blocks), 1);
+                assert!(reference.2.parallel_candidates > 0);
+                if margin == 0 {
+                    assert!(reference.2.deferred_candidates > 0);
+                }
+                assert_valid_closed_mesh(&reference.0, &reference.1);
+                // The blocks only change the order of the collapses
+                let num_vertices = |m: &TriMesh3d<f64>| m.vertices.len() as f64;
+                assert!(
+                    (num_vertices(&reference.0) / num_vertices(&sequential.0) - 1.0).abs() < 0.01
+                );
+
+                for threads in [3, 8] {
+                    let result = cleanup(&reconstruction, snap, Some(blocks), threads);
+                    assert_eq!(reference.0.vertices, result.0.vertices);
+                    assert_eq!(reference.0.triangles, result.0.triangles);
+                    assert_eq!(reference.1, result.1);
+                }
+            }
+        }
     }
 }
