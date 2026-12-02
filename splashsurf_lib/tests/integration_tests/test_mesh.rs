@@ -1,6 +1,6 @@
 use splashsurf_lib::halfedge_mesh::HalfEdgeTriMesh;
 use splashsurf_lib::io;
-use splashsurf_lib::mesh::{Mesh3d, MeshWithData};
+use splashsurf_lib::mesh::{Mesh3d, MeshWithData, VertexVertexConnectivity};
 
 #[test]
 fn test_halfedge_ico() -> Result<(), anyhow::Error> {
@@ -18,8 +18,17 @@ fn test_halfedge_ico() -> Result<(), anyhow::Error> {
 
     he_mesh.try_half_edge_collapse(he_mesh.half_edge(0, 16).unwrap())?;
 
-    let (tri_mesh, _vertex_map) = he_mesh.into_parts(true);
-    let _tri_vertex_map = tri_mesh.vertex_vertex_connectivity();
+    let (tri_mesh, vertex_map) = he_mesh.into_parts(true);
+    let tri_vertex_map = tri_mesh.vertex_vertex_connectivity();
+
+    // The connectivity of the half-edge mesh has to contain the same neighbors as the triangle mesh
+    let sorted = |c: &VertexVertexConnectivity| {
+        let mut lists = c.to_vec_vec();
+        lists.iter_mut().for_each(|l| l.sort_unstable());
+        lists
+    };
+    assert_eq!(vertex_map.len(), tri_mesh.vertices.len());
+    assert_eq!(sorted(&vertex_map), sorted(&tri_vertex_map));
 
     io::obj_format::mesh_to_obj(&MeshWithData::new(tri_mesh), "../out/icosphere_new.obj")?;
     Ok(())
@@ -63,4 +72,34 @@ fn test_halfedge_plane() -> Result<(), anyhow::Error> {
 
     io::obj_format::mesh_to_obj(&MeshWithData::new(tri_mesh), "../out/plane_new_1.obj")?;
     Ok(())
+}
+
+#[test]
+fn test_vertex_vertex_connectivity() {
+    let lists = vec![vec![1, 2], vec![], vec![0]];
+    let connectivity = VertexVertexConnectivity::from(lists.as_slice());
+
+    assert_eq!(connectivity.len(), 3);
+    assert!(!connectivity.is_empty());
+    assert_eq!(connectivity.neighbors(0), &[1, 2]);
+    assert!(connectivity.neighbors(1).is_empty());
+    assert_eq!(connectivity.neighbors(2), &[0]);
+    assert_eq!(connectivity.offsets(), &[0, 2, 2, 3]);
+    assert_eq!(connectivity.flat_neighbors(), &[1, 2, 0]);
+    assert_eq!(connectivity.iter().len(), 3);
+    assert_eq!(connectivity.to_vec_vec(), lists);
+    assert_eq!(
+        connectivity,
+        VertexVertexConnectivity::from_offsets_and_neighbors(vec![0, 2, 2, 3], vec![1, 2, 0])
+    );
+
+    let empty = VertexVertexConnectivity::default();
+    assert!(empty.is_empty());
+    assert_eq!(empty.offsets(), &[0]);
+}
+
+#[test]
+#[should_panic(expected = "offsets have to be non-decreasing")]
+fn test_vertex_vertex_connectivity_invalid_offsets() {
+    VertexVertexConnectivity::from_offsets_and_neighbors(vec![0, 2, 1, 3], vec![1, 2, 0]);
 }

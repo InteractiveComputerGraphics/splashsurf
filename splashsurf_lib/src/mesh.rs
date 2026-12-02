@@ -262,6 +262,102 @@ impl<R: Real> PointCloud3d<R> {
     }
 }
 
+/// Vertex-vertex connectivity of a mesh: the neighbor vertices of every vertex
+///
+/// The neighbor lists of all vertices are stored contiguously in a single flat array (instead of a
+/// separate `Vec` per vertex, which is costly to create and to free for large meshes). The neighbors
+/// of vertex `i` are `neighbors[offsets[i]..offsets[i + 1]]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexVertexConnectivity {
+    /// Offsets of the neighbor lists of all vertices (one more entry than the number of vertices)
+    offsets: Vec<usize>,
+    /// Neighbor lists of all vertices
+    neighbors: Vec<usize>,
+}
+
+impl Default for VertexVertexConnectivity {
+    fn default() -> Self {
+        Self {
+            offsets: vec![0],
+            neighbors: Vec::new(),
+        }
+    }
+}
+
+impl VertexVertexConnectivity {
+    /// Constructs the connectivity from the offsets of the neighbor lists and the flat neighbor storage
+    ///
+    /// The offsets have to start with zero, be non-decreasing and end with the length of `neighbors`.
+    /// Panics if this is not the case.
+    pub fn from_offsets_and_neighbors(offsets: Vec<usize>, neighbors: Vec<usize>) -> Self {
+        assert_eq!(offsets.first(), Some(&0), "offsets have to start with zero");
+        assert_eq!(
+            offsets.last(),
+            Some(&neighbors.len()),
+            "the last offset has to be the number of neighbors"
+        );
+        assert!(
+            offsets.windows(2).all(|w| w[0] <= w[1]),
+            "offsets have to be non-decreasing"
+        );
+        Self { offsets, neighbors }
+    }
+
+    /// Returns the number of vertices
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// Returns whether the connectivity contains no vertices
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the neighbor vertices of the given vertex
+    #[inline(always)]
+    pub fn neighbors(&self, vertex: usize) -> &[usize] {
+        &self.neighbors[self.offsets[vertex]..self.offsets[vertex + 1]]
+    }
+
+    /// Iterator over the neighbor lists of all vertices
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[usize]> + '_ {
+        self.offsets.windows(2).map(|w| &self.neighbors[w[0]..w[1]])
+    }
+
+    /// Returns the offsets of the neighbor lists of all vertices (one more entry than the number of vertices)
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets
+    }
+
+    /// Returns the flat storage of the neighbor lists of all vertices
+    pub fn flat_neighbors(&self) -> &[usize] {
+        &self.neighbors
+    }
+
+    /// Converts the connectivity into a separate `Vec` of neighbors per vertex
+    pub fn to_vec_vec(&self) -> Vec<Vec<usize>> {
+        self.iter().map(|n| n.to_vec()).collect()
+    }
+}
+
+impl From<&[Vec<usize>]> for VertexVertexConnectivity {
+    /// Converts separate neighbor lists per vertex into the flat representation
+    fn from(lists: &[Vec<usize>]) -> Self {
+        let mut offsets = Vec::with_capacity(lists.len() + 1);
+        offsets.push(0);
+        let mut n = 0;
+        for list in lists {
+            n += list.len();
+            offsets.push(n);
+        }
+        let mut neighbors = Vec::with_capacity(n);
+        for list in lists {
+            neighbors.extend_from_slice(list);
+        }
+        Self { offsets, neighbors }
+    }
+}
+
 /// Basic functionality that is provided by all meshes of the library
 ///
 /// Meshes consist of vertices and cells. Cells identify their associated vertices using indices
@@ -287,7 +383,7 @@ where
     ) -> Self;
 
     /// Returns a mapping of all mesh vertices to the set of their connected neighbor vertices
-    fn vertex_vertex_connectivity(&self) -> Vec<Vec<usize>> {
+    fn vertex_vertex_connectivity(&self) -> VertexVertexConnectivity {
         profile!("vertex_vertex_connectivity");
 
         let mut connectivity_map: Vec<Vec<usize>> =
@@ -302,7 +398,7 @@ where
             }
         }
 
-        connectivity_map
+        VertexVertexConnectivity::from(connectivity_map.as_slice())
     }
 
     /// Returns a mapping of all mesh vertices to the set of the cells they belong to

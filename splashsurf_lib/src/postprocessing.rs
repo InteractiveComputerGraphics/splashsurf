@@ -1,7 +1,10 @@
 //! Functions for post-processing of surface meshes (decimation, smoothing, etc.)
 
 use crate::halfedge_mesh::{HalfEdgeTriMesh, IllegalHalfEdgeCollapse};
-use crate::mesh::{Mesh3d, MixedTriQuadMesh3d, TriMesh3d, TriMesh3dExt, TriangleOrQuadCell};
+use crate::mesh::{
+    Mesh3d, MixedTriQuadMesh3d, TriMesh3d, TriMesh3dExt, TriangleOrQuadCell,
+    VertexVertexConnectivity,
+};
 use crate::topology::{Axis, DirectedAxis, Direction};
 use crate::uniform_grid::UniformCartesianCubeGrid3d;
 use crate::utils::par_true_indices;
@@ -17,7 +20,7 @@ use rayon::prelude::*;
 /// Additionally, feature weights can be specified to apply a varying amount of smoothing over the mesh.
 pub fn par_laplacian_smoothing_inplace<R: Real>(
     mesh: &mut TriMesh3d<R>,
-    vertex_connectivity: &[Vec<usize>],
+    vertex_connectivity: &VertexVertexConnectivity,
     iterations: usize,
     beta: R,
     weights: &[R],
@@ -38,12 +41,13 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
                 let beta_eff = beta * weights[i];
 
                 // Compute mean position of neighboring vertices
+                let neighbors = vertex_connectivity.neighbors(i);
                 let mut vertex_sum = Vector3::zeros();
-                for j in vertex_connectivity[i].iter() {
+                for j in neighbors.iter() {
                     vertex_sum += vertex_buffer[*j];
                 }
-                if !vertex_connectivity[i].is_empty() {
-                    let n = R::from_usize(vertex_connectivity[i].len()).unwrap();
+                if !neighbors.is_empty() {
+                    let n = R::from_usize(neighbors.len()).unwrap();
                     vertex_sum /= n;
                 }
 
@@ -55,7 +59,7 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
 /// Laplacian smoothing of a normal field
 pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
     normals: &mut [Vector3<R>],
-    vertex_connectivity: &[Vec<usize>],
+    vertex_connectivity: &VertexVertexConnectivity,
     iterations: usize,
 ) {
     profile!("par_laplacian_smoothing_normals_inplace");
@@ -76,10 +80,10 @@ pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
 
         normals_smoothed
             .par_iter_mut()
-            .zip(vertex_connectivity.par_iter())
-            .for_each(|(normal_i, connectivity_i)| {
+            .enumerate()
+            .for_each(|(i, normal_i)| {
                 *normal_i = Vector3::zeros();
-                for j in connectivity_i.iter().copied() {
+                for j in vertex_connectivity.neighbors(i).iter().copied() {
                     let normal_j = normals_old[j];
                     *normal_i += normal_j;
                 }
@@ -103,7 +107,7 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
     max_rel_snap_distance: Option<R>,
     max_iter: usize,
     keep_vertices: bool,
-) -> Vec<Vec<usize>> {
+) -> VertexVertexConnectivity {
     profile!("marching_cubes_cleanup");
 
     let half_dx = grid.cell_size() / (R::one() + R::one());
@@ -259,7 +263,10 @@ pub fn marching_cubes_cleanup<I: Index, R: Real>(
     vertex_map
 }
 
-pub fn decimation<R: Real>(mesh: &mut TriMesh3d<R>, keep_vertices: bool) -> Vec<Vec<usize>> {
+pub fn decimation<R: Real>(
+    mesh: &mut TriMesh3d<R>,
+    keep_vertices: bool,
+) -> VertexVertexConnectivity {
     profile!("decimation");
 
     let mut half_edge_mesh = HalfEdgeTriMesh::from(std::mem::take(mesh));

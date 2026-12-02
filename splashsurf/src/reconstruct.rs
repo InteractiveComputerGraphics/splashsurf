@@ -1353,13 +1353,6 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
                 }
             }
         }
-
-        // Free the vertex connectivity (one list per vertex) in parallel, this is considerably faster
-        // than the sequential drop at the end of the scope
-        if let Some(vertex_connectivity) = vertex_connectivity {
-            profile!("free vertex connectivity");
-            vertex_connectivity.into_par_iter().for_each(drop);
-        }
     }
 
     // Remove and clamp cells outside AABB
