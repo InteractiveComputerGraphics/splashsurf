@@ -25,6 +25,7 @@ use crate::neighborhood_search::{
 };
 use crate::topology::Direction;
 use crate::uniform_grid::{EdgeIndex, GridConstructionError, UniformCartesianCubeGrid3d};
+use crate::utils::UnsafeSlice;
 use crate::{
     Aabb3d, MapType, Parameters, RealConvert, SpatialDecomposition, SurfaceReconstruction, kernel,
     new_map, new_parallel_map, profile,
@@ -82,10 +83,30 @@ impl<I: Index, R: Real> ParametersSubdomainGrid<I, R> {
 
 /// Result of the subdomain decomposition procedure
 pub(crate) struct Subdomains<I: Index> {
-    // Flat subdomain coordinate indices (same order as the particle list)
+    // Flat subdomain coordinate indices (sorted)
     flat_subdomain_indices: Vec<I>,
     // Particles of each subdomain (including ghost particles)
     per_subdomain_particles: Vec<Vec<usize>>,
+}
+
+impl<I: Index> Subdomains<I> {
+    /// Returns the positions of the subdomains in the order they should be processed in parallel
+    ///
+    /// The order is pseudo-random (by a hash of the flat subdomain index) but deterministic. Neighboring subdomains
+    /// often have similar numbers of particles, so in sorted order, the subdomains with the most work are often
+    /// processed at the end, leaving the other threads idle. Processing the subdomains with the most particles
+    /// first was slower as well (probably as all threads then compete for memory bandwidth at the same time).
+    fn processing_order(&self) -> Vec<usize> {
+        let mut order = (0..self.flat_subdomain_indices.len()).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&i| {
+            let flat_index = self.flat_subdomain_indices[i].to_u64().unwrap_or(0);
+            (
+                flat_index.wrapping_mul(0x9E3779B97F4A7C15).rotate_left(32),
+                i,
+            )
+        });
+        order
+    }
 }
 
 pub(crate) fn initialize_parameters<I: Index, R: Real>(
@@ -348,7 +369,13 @@ pub(crate) fn extract_narrow_band<I: Index, R: Real>(
     }
 }
 
-/// Performs classification and decomposition of particles into a regular grid of subdomains
+/// Upper limit for the number of entries of the dense per chunk subdomain counters of [`decomposition_dense`]
+const MAX_DENSE_DECOMPOSITION_COUNTERS: usize = 1 << 26;
+
+/// Performs the classification of the particles into subdomains (including ghost particles)
+///
+/// The subdomains are sorted by their flat index and the particles of each subdomain are sorted by
+/// their index, independent of the number of threads.
 pub(crate) fn decomposition<
     I: Index,
     R: Real,
@@ -360,6 +387,218 @@ pub(crate) fn decomposition<
     profile!("decomposition");
     info!("Starting classification of particles into subdomains.");
 
+    let num_subdomains = parameters
+        .subdomain_grid
+        .cells_per_dim()
+        .iter()
+        .try_fold(1_usize, |acc, n| acc.checked_mul(n.to_usize()?));
+    let num_chunks = (rayon::current_num_threads() * 2)
+        .min(particles.len().div_ceil(1 << 14))
+        .max(1);
+
+    match num_subdomains {
+        Some(num_subdomains)
+            if num_subdomains
+                .checked_mul(num_chunks)
+                .is_some_and(|n| n <= MAX_DENSE_DECOMPOSITION_COUNTERS)
+                && particles.len() < u32::MAX as usize =>
+        {
+            Ok(decomposition_dense::<I, R, C>(
+                parameters,
+                particles,
+                num_subdomains,
+                num_chunks,
+            ))
+        }
+        _ => Ok(decomposition_sparse::<I, R, C>(parameters, particles)),
+    }
+}
+
+/// Classification of the particles into subdomains with dense counters per subdomain
+///
+/// The particles are split into chunks. First, each chunk counts its particles per subdomain, then
+/// the counts are turned into the offsets of each chunk in the particle lists of the subdomains and
+/// the particle indices are written to their final positions. No locks and no sorting are required,
+/// as the chunks are processed in order of the particle indices.
+fn decomposition_dense<
+    I: Index,
+    R: Real,
+    C: subdomain_classification::ParticleToSubdomainClassifier<I, R>,
+>(
+    parameters: &ParametersSubdomainGrid<I, R>,
+    particles: &[Vector3<R>],
+    num_subdomains: usize,
+    num_chunks: usize,
+) -> Subdomains<I> {
+    let chunk_size = particles.len().div_ceil(num_chunks).max(1);
+    let flat_index = |subdomain: I| {
+        subdomain
+            .to_usize()
+            .expect("flat subdomain index has to fit into usize")
+    };
+
+    /// Subdomains of the particles of a chunk
+    struct ChunkSubdomains {
+        /// Number of particles per subdomain, later the next write offset of the chunk per subdomain
+        counters: Vec<u32>,
+        /// Flat indices of the subdomains with particles of this chunk (sorted), the number of
+        /// their particles in this chunk and the first write offset of the chunk
+        subdomains: Vec<(usize, u32, u32)>,
+    }
+
+    // Count the particles of each chunk per subdomain
+    let mut chunks: Vec<ChunkSubdomains> = {
+        profile!("classifying particles");
+        particles
+            .par_chunks(chunk_size)
+            .map(|particle_chunk| {
+                let mut counters = vec![0_u32; num_subdomains];
+                let mut subdomains = Vec::new();
+                let mut classifier = C::new();
+                for particle in particle_chunk {
+                    classifier.classify_particle(
+                        particle,
+                        &parameters.subdomain_grid,
+                        parameters.ghost_particle_margin,
+                    );
+                    for i in 0..classifier.len() {
+                        let subdomain = flat_index(classifier.get(i));
+                        if counters[subdomain] == 0 {
+                            subdomains.push((subdomain, 0, 0));
+                        }
+                        counters[subdomain] += 1;
+                    }
+                }
+                subdomains.sort_unstable();
+                for (subdomain, count, _) in subdomains.iter_mut() {
+                    *count = counters[*subdomain];
+                }
+                ChunkSubdomains {
+                    counters,
+                    subdomains,
+                }
+            })
+            .collect()
+    };
+
+    // All non-empty subdomains (sorted) and their position in this list
+    let (
+        flat_subdomain_indices,
+        subdomain_positions,
+        subdomain_counts,
+        mut per_subdomain_particles,
+    ) = {
+        profile!("initializing flat subdomain data and index mapping");
+
+        let mut non_empty = chunks
+            .iter()
+            .flat_map(|chunk| chunk.subdomains.iter().map(|&(subdomain, _, _)| subdomain))
+            .collect::<Vec<_>>();
+        non_empty.sort_unstable();
+        non_empty.dedup();
+
+        let mut subdomain_positions = vec![u32::MAX; num_subdomains];
+        for (position, &subdomain) in non_empty.iter().enumerate() {
+            subdomain_positions[subdomain] = position as u32;
+        }
+
+        // Offsets of the chunks in the particle lists of the subdomains (in chunk order)
+        let mut subdomain_counts = vec![0_u32; non_empty.len()];
+        for chunk in chunks.iter_mut() {
+            for (subdomain, count, start) in chunk.subdomains.iter_mut() {
+                let total = &mut subdomain_counts[subdomain_positions[*subdomain] as usize];
+                *start = *total;
+                chunk.counters[*subdomain] = *total;
+                *total += *count;
+            }
+        }
+
+        let flat_subdomain_indices = non_empty
+            .iter()
+            .map(|&subdomain| I::from_usize(subdomain).expect("subdomain index has to fit into I"))
+            .collect::<Vec<_>>();
+        let per_subdomain_particles = subdomain_counts
+            .iter()
+            .map(|&count| Vec::with_capacity(count as usize))
+            .collect::<Vec<Vec<usize>>>();
+        (
+            flat_subdomain_indices,
+            subdomain_positions,
+            subdomain_counts,
+            per_subdomain_particles,
+        )
+    };
+
+    {
+        profile!("copying particles to subdomains");
+
+        let outputs = per_subdomain_particles
+            .iter_mut()
+            .zip(subdomain_counts.iter())
+            .map(|(particles, &count)| {
+                UnsafeSlice::new(&mut particles.spare_capacity_mut()[..count as usize])
+            })
+            .collect::<Vec<_>>();
+
+        particles
+            .par_chunks(chunk_size)
+            .zip(chunks.par_iter_mut())
+            .enumerate()
+            .for_each(|(chunk_idx, (particle_chunk, chunk))| {
+                let offsets = &mut chunk.counters;
+                let mut classifier = C::new();
+                for (i, particle) in particle_chunk.iter().enumerate() {
+                    let particle_idx = chunk_idx * chunk_size + i;
+                    classifier.classify_particle(
+                        particle,
+                        &parameters.subdomain_grid,
+                        parameters.ghost_particle_margin,
+                    );
+                    for i in 0..classifier.len() {
+                        let subdomain = flat_index(classifier.get(i));
+                        let output = &outputs[subdomain_positions[subdomain] as usize];
+                        let offset = offsets[subdomain] as usize;
+                        assert!(offset < output.len());
+                        // SAFETY: The offset is in bounds and the ranges of the chunks are disjoint (checked below)
+                        unsafe { output.get_mut_unchecked(offset) }.write(particle_idx);
+                        offsets[subdomain] += 1;
+                    }
+                }
+                // Every chunk has to write exactly its counted range of each subdomain, so that each
+                // element is written exactly once
+                for &(subdomain, count, start) in chunk.subdomains.iter() {
+                    assert_eq!(
+                        offsets[subdomain],
+                        start + count,
+                        "classification of particles is not deterministic"
+                    );
+                }
+            });
+    }
+
+    // SAFETY: The ranges of all chunks cover the counted particles of each subdomain and were completely written (checked above)
+    for (particles, &count) in per_subdomain_particles
+        .iter_mut()
+        .zip(subdomain_counts.iter())
+    {
+        unsafe { particles.set_len(count as usize) };
+    }
+
+    Subdomains {
+        flat_subdomain_indices,
+        per_subdomain_particles,
+    }
+}
+
+/// Classification of the particles into subdomains with hash maps (for subdomain grids with too many subdomains for dense counters)
+fn decomposition_sparse<
+    I: Index,
+    R: Real,
+    C: subdomain_classification::ParticleToSubdomainClassifier<I, R>,
+>(
+    parameters: &ParametersSubdomainGrid<I, R>,
+    particles: &[Vector3<R>],
+) -> Subdomains<I> {
     // Count the number of particles and ghost particles per subdomain (with thread local counters)
     let per_subdomain_counter_tls = ThreadLocal::<RefCell<MapType<I, usize>>>::new();
     {
@@ -416,7 +655,10 @@ pub(crate) fn decomposition<
     let per_subdomain_particle_count: Vec<usize> = {
         profile!("initializing flat subdomain data and index mapping");
 
-        global_per_subdomain_counter
+        // Sort the subdomains by their flat index for a deterministic order
+        let mut sorted_counter = global_per_subdomain_counter.into_iter().collect::<Vec<_>>();
+        sorted_counter.sort_unstable_by_key(|&(flat_cell_index, _)| flat_cell_index);
+        sorted_counter
             .into_iter()
             .enumerate()
             .map(|(i, (flat_cell_index, particle_count))| {
@@ -490,10 +732,10 @@ pub(crate) fn decomposition<
             });
     }
 
-    Ok(Subdomains {
+    Subdomains {
         flat_subdomain_indices,
         per_subdomain_particles,
-    })
+    }
 }
 
 pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
@@ -533,10 +775,14 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     let workspace_tls = ThreadLocal::<RefCell<SubdomainWorkspace<R>>>::new();
 
     subdomains
-        .flat_subdomain_indices
-        .par_iter()
-        .copied()
-        .zip(subdomains.per_subdomain_particles.par_iter())
+        .processing_order()
+        .into_par_iter()
+        .map(|i| {
+            (
+                subdomains.flat_subdomain_indices[i],
+                &subdomains.per_subdomain_particles[i],
+            )
+        })
         .for_each(|(flat_subdomain_idx, subdomain_particle_indices)| {
             profile!("subdomain density computation", parent = parent);
 
@@ -1893,12 +2139,17 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
         }
     };
 
-    let mut surface_patches = Vec::with_capacity(subdomains.flat_subdomain_indices.len());
-    subdomains
-        .flat_subdomain_indices
+    // The patches are reconstructed in the processing order and then returned in the order of the subdomains
+    let processing_order = subdomains.processing_order();
+    let mut patches_in_processing_order = Vec::with_capacity(processing_order.len());
+    processing_order
         .par_iter()
-        .copied()
-        .zip(subdomains.per_subdomain_particles.par_iter())
+        .map(|&i| {
+            (
+                subdomains.flat_subdomain_indices[i],
+                &subdomains.per_subdomain_particles[i],
+            )
+        })
         .map(|(flat_subdomain_idx, subdomain_particle_indices)| {
             // TODO: Decision should consider size of compact support radius in relation to subdomain
             //  If support radius is huge, the dense method might be better even for few particles
@@ -1910,9 +2161,18 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
                 reconstruct_patch(flat_subdomain_idx, subdomain_particle_indices, false)
             }
         })
-        .collect_into_vec(&mut surface_patches);
+        .collect_into_vec(&mut patches_in_processing_order);
 
+    let mut surface_patches = (0..processing_order.len())
+        .map(|_| None)
+        .collect::<Vec<_>>();
+    for (&i, patch) in processing_order.iter().zip(patches_in_processing_order) {
+        surface_patches[i] = Some(patch);
+    }
     surface_patches
+        .into_iter()
+        .map(|patch| patch.expect("every subdomain has a patch"))
+        .collect()
 }
 
 pub(crate) fn stitching<I: Index, R: Real>(
@@ -2283,6 +2543,28 @@ pub(crate) mod subdomain_classification {
                 ])
             };
 
+        if subdomain_radius == 1 {
+            // Only the direct neighbors can be reached: determine the steps per axis for which the particle
+            // is in the ghost margin first, then visit the same subdomains in the same order as below
+            let steps_in_margin = |axis: usize| {
+                [-1, 0, 1].map(|step| is_in_ghost_margin_single_dim(step, axis).then_some(step))
+            };
+            let [x_steps, y_steps, z_steps] = [0, 1, 2].map(steps_in_margin);
+            for i in x_steps.into_iter().flatten() {
+                for j in y_steps.into_iter().flatten() {
+                    for k in z_steps.into_iter().flatten() {
+                        if let Some(neighbor_subdomain_ijk) =
+                            checked_apply_step_ijk(subdomain_ijk, i, j, k)
+                            && let Some(cell) = subdomain_grid.get_cell(neighbor_subdomain_ijk)
+                        {
+                            subdomains.push(subdomain_grid.flatten_cell_index(&cell));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         let r = subdomain_radius;
         for i in -r..=r {
             for j in -r..=r {
@@ -2555,6 +2837,82 @@ fn gather_subdomain_data<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decomposition with dense counters has to produce the same subdomains as the decomposition
+    /// with hash maps (sorted by flat index, with the particles sorted by index), for any number of chunks
+    #[test]
+    fn test_decomposition_dense_identical_to_sparse() {
+        let particle_radius = 0.025_f32;
+        // Particles in random order
+        let mut state = 1234_u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let particles: Vec<Vector3<f32>> = (0..20000)
+            .map(|_| Vector3::new(random(), random(), random()) * 1.5)
+            .collect();
+
+        // Subdomains of 8 cubes: the ghost margin reaches only the direct neighbors, with 3 cubes also the next ones
+        for subdomain_num_cubes_per_dim in [8, 3] {
+            let mut parameters = Parameters::new_relative(particle_radius, 4.0, 1.0);
+            parameters.spatial_decomposition =
+                SpatialDecomposition::UniformGrid(crate::GridDecompositionParameters {
+                    subdomain_num_cubes_per_dim,
+                    auto_disable: false,
+                });
+            let output_surface = SurfaceReconstruction::<i64, f32> {
+                grid: crate::grid_for_reconstruction(
+                    &particles,
+                    parameters.particle_radius,
+                    parameters.compact_support_radius,
+                    parameters.cube_size,
+                    None,
+                    true,
+                )
+                .unwrap(),
+                ..Default::default()
+            };
+            let parameters =
+                initialize_parameters(&parameters, &particles, &output_surface).unwrap();
+            let num_subdomains = parameters
+                .subdomain_grid
+                .cells_per_dim()
+                .iter()
+                .product::<i64>() as usize;
+
+            let sparse = decomposition_sparse::<
+                i64,
+                f32,
+                subdomain_classification::GhostMarginClassifier<i64>,
+            >(&parameters, &particles);
+            assert!(sparse.flat_subdomain_indices.len() > 100);
+            assert!(
+                sparse
+                    .per_subdomain_particles
+                    .iter()
+                    .map(Vec::len)
+                    .sum::<usize>()
+                    > 2 * particles.len(),
+                "test should cover ghost particles"
+            );
+
+            for num_chunks in [1, 7, 64] {
+                let dense = decomposition_dense::<
+                    i64,
+                    f32,
+                    subdomain_classification::GhostMarginClassifier<i64>,
+                >(&parameters, &particles, num_subdomains, num_chunks);
+                assert_eq!(dense.flat_subdomain_indices, sparse.flat_subdomain_indices);
+                assert_eq!(
+                    dense.per_subdomain_particles,
+                    sparse.per_subdomain_particles
+                );
+            }
+        }
+    }
 
     /// The sparse level-set evaluation has to produce bit-identical values to the dense evaluation
     /// (with SIMD if supported), so that neighboring dense and sparse subdomains agree on their boundary
