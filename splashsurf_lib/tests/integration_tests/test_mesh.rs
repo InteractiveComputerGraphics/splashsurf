@@ -103,3 +103,76 @@ fn test_vertex_vertex_connectivity() {
 fn test_vertex_vertex_connectivity_invalid_offsets() {
     VertexVertexConnectivity::from_offsets_and_neighbors(vec![0, 2, 1, 3], vec![1, 2, 0]);
 }
+
+/// The parallel vertex normals have to be bit-identical to the sequential ones (independent of the
+/// number of threads), also for vertices with many adjacent triangles
+#[test]
+fn test_par_vertex_normals_identical_to_sequential() {
+    use nalgebra::Vector3;
+    use splashsurf_lib::mesh::TriMesh3d;
+
+    let mut state = 42_u64;
+    let mut random = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+
+    // Perturbed grid of quads split into triangles
+    let n = 300;
+    let mut vertices = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            vertices.push(Vector3::new(
+                i as f32 + 0.3 * random(),
+                j as f32 + 0.3 * random(),
+                random(),
+            ));
+        }
+    }
+    let mut triangles = Vec::new();
+    for i in 0..n - 1 {
+        for j in 0..n - 1 {
+            let v = i * n + j;
+            triangles.push([v, v + n, v + 1]);
+            triangles.push([v + 1, v + n, v + n + 1]);
+        }
+    }
+
+    // Fan of triangles around a single vertex (more adjacent triangles than usual)
+    let center = vertices.len();
+    vertices.push(Vector3::new(-10.0, -10.0, 0.0));
+    let num_fan = 100;
+    for k in 0..num_fan {
+        let angle = k as f32 / num_fan as f32 * std::f32::consts::TAU;
+        vertices.push(Vector3::new(
+            -10.0 + angle.cos(),
+            -10.0 + angle.sin(),
+            random(),
+        ));
+    }
+    for k in 0..num_fan {
+        triangles.push([center, center + 1 + k, center + 1 + (k + 1) % num_fan]);
+    }
+
+    // Shuffle the triangles
+    for i in (1..triangles.len()).rev() {
+        let j = (random() * i as f32) as usize % (i + 1);
+        triangles.swap(i, j);
+    }
+
+    let mesh = TriMesh3d {
+        vertices,
+        triangles,
+    };
+    let sequential = mesh.vertex_normals();
+    for num_threads in [1, 3, 8] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build()
+            .unwrap();
+        let parallel = pool.install(|| mesh.par_vertex_normals());
+        assert_eq!(sequential, parallel);
+    }
+}

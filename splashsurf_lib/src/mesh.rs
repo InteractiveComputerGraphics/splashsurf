@@ -20,10 +20,8 @@ use bytemuck_derive::{Pod, Zeroable};
 use nalgebra::{Scalar, Unit, Vector3};
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
-use thread_local::ThreadLocal;
 #[cfg(feature = "vtk_extras")]
 use vtkio::model::{Attribute, UnstructuredGridPiece};
 
@@ -892,43 +890,104 @@ impl<R: Real> TriMesh3d<R> {
     }
 
     /// Same as [`Self::vertex_normal_directions_inplace`] but assumes that the output is already zeroed
+    ///
+    /// The result is deterministic and bit-identical to the sequential version: every vertex sums the
+    /// normals of its adjacent triangles in the order of the triangle indices.
     fn par_vertex_normal_directions_inplace_assume_zeroed(
         &self,
         normal_directions: &mut [Vector3<R>],
     ) {
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
         assert_eq!(normal_directions.len(), self.vertices.len());
 
-        let tl_normals = ThreadLocal::new();
-        let init_tl_normals = || RefCell::new(vec![Vector3::zeros(); normal_directions.len()]);
+        let num_vertices = self.vertices.len();
+        let num_triangles = self.triangles.len();
+        // The adjacent triangles are stored with 32-bit indices
+        if num_triangles > u32::MAX as usize {
+            self.vertex_normal_directions_inplace_assume_zeroed(normal_directions);
+            return;
+        }
 
-        self.triangles.par_chunks(256).for_each(|tri_chunk| {
-            let mut tl_normals_ref = tl_normals.get_or(init_tl_normals).borrow_mut();
-            let tl_normals = &mut *tl_normals_ref;
-
-            for tri_verts in tri_chunk.iter() {
+        // Normals of all triangles (weighted by twice their area)
+        let triangle_normals = self
+            .triangles
+            .par_iter()
+            .with_min_len(1024)
+            .map(|tri_verts| {
                 let v0 = &self.vertices[tri_verts[0]];
                 let v1 = &self.vertices[tri_verts[1]];
                 let v2 = &self.vertices[tri_verts[2]];
-                let normal = (v1 - v0).cross(&(v2 - v1));
-
-                tl_normals[tri_verts[0]] += normal;
-                tl_normals[tri_verts[1]] += normal;
-                tl_normals[tri_verts[2]] += normal;
-            }
-        });
-
-        let tl_normals = tl_normals
-            .into_iter()
-            .map(|cell| cell.into_inner())
+                (v1 - v0).cross(&(v2 - v1))
+            })
             .collect::<Vec<_>>();
 
+        // Count the adjacent triangles of each vertex
+        let counts = (0..num_vertices)
+            .into_par_iter()
+            .map(|_| AtomicUsize::new(0))
+            .collect::<Vec<_>>();
+        self.triangles
+            .par_iter()
+            .with_min_len(1024)
+            .for_each(|tri_verts| {
+                for &v in tri_verts {
+                    counts[v].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+        // Offsets of the adjacent triangles of each vertex
+        let mut offsets = Vec::with_capacity(num_vertices + 1);
+        offsets.push(0);
+        let mut total = 0;
+        for count in counts.iter() {
+            total += count.load(Ordering::Relaxed);
+            offsets.push(total);
+        }
+
+        // Fill in the adjacent triangles of each vertex (in arbitrary order)
+        counts
+            .par_iter()
+            .zip(offsets.par_iter())
+            .for_each(|(c, &start)| c.store(start, Ordering::Relaxed));
+        let adjacent_triangles = (0..total)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>();
+        self.triangles
+            .par_iter()
+            .with_min_len(1024)
+            .enumerate()
+            .for_each(|(tri_idx, tri_verts)| {
+                for &v in tri_verts {
+                    let pos = counts[v].fetch_add(1, Ordering::Relaxed);
+                    adjacent_triangles[pos].store(tri_idx as u32, Ordering::Relaxed);
+                }
+            });
+
+        // Sum the normals of the adjacent triangles of each vertex in the order of their indices
         normal_directions
             .par_iter_mut()
-            .with_min_len(256)
+            .with_min_len(1024)
             .enumerate()
-            .for_each(|(i, out_normal)| {
-                for tl_normals in tl_normals.iter() {
-                    *out_normal += tl_normals[i];
+            .for_each(|(v, out_normal)| {
+                let adjacent = &adjacent_triangles[offsets[v]..offsets[v + 1]];
+                let mut sum_sorted = |tris: &mut [u32]| {
+                    for (t, a) in tris.iter_mut().zip(adjacent) {
+                        *t = a.load(Ordering::Relaxed);
+                    }
+                    tris.sort_unstable();
+                    for &t in tris.iter() {
+                        *out_normal += triangle_normals[t as usize];
+                    }
+                };
+                // Most vertices have only a few adjacent triangles
+                const STACK_LEN: usize = 16;
+                if adjacent.len() <= STACK_LEN {
+                    let mut tris = [0; STACK_LEN];
+                    sum_sorted(&mut tris[..adjacent.len()]);
+                } else {
+                    sum_sorted(&mut vec![0; adjacent.len()]);
                 }
             });
     }
