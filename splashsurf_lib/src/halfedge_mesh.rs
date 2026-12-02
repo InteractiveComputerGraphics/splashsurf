@@ -1346,28 +1346,29 @@ fn closed_mesh_half_edges_parallel(
     num_vertices: usize,
     triangles: &[[usize; 3]],
 ) -> Option<(Vec<PackedHalfEdge>, VertexHalfEdgeMap)> {
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     // Directed edges are identified by `k = 3 * triangle + i` for the edge from local vertex `i` to `i + 1`
     let num_edges = 3 * triangles.len();
     // All indices have to fit into the compact representation (the casts to `u32` below are lossless),
     // larger meshes are handled (i.e. rejected) by the sequential construction
-    if num_edges == 0 || num_edges >= NO_INDEX as usize {
+    if num_edges == 0 || num_edges >= NO_INDEX as usize || num_vertices >= NO_INDEX as usize {
         return None;
     }
     let edge_from = |k: usize| triangles[k / 3][k % 3];
     let edge_to = |k: usize| triangles[k / 3][(k % 3 + 1) % 3];
     let next_edge = |k: usize| 3 * (k / 3) + (k % 3 + 1) % 3;
 
+    // The directed edges (and vertices) are processed in chunks of this size
+    const CHUNK_SIZE: usize = 1 << 16;
+
     // Sort the directed edges into buckets by their start vertex
-    let (bucket_start, bucket_edges) = {
+    let (bucket_start, bucket_to, bucket_edge) = {
         profile!("sort edges by vertex");
-        if num_vertices >= NO_INDEX as usize {
-            return None;
-        }
+        // Number of directed edges starting at each vertex
         let counts = (0..num_vertices)
             .into_par_iter()
-            .map(|_| AtomicUsize::new(0))
+            .map(|_| AtomicU32::new(0))
             .collect::<Vec<_>>();
         let degenerate = triangles.par_iter().any(|tri| {
             for &v in tri {
@@ -1379,127 +1380,132 @@ fn closed_mesh_half_edges_parallel(
             return None;
         }
 
-        let mut bucket_start = Vec::with_capacity(num_vertices + 1);
-        let mut offset = 0;
-        bucket_start.push(0);
-        for c in counts.iter() {
-            offset += c.load(Ordering::Relaxed);
-            bucket_start.push(offset);
-        }
-
-        // Reuse the counters as cursors to fill the buckets
-        counts
-            .par_iter()
-            .zip(bucket_start.par_iter())
-            .for_each(|(c, &start)| c.store(start, Ordering::Relaxed));
-        // Each bucket entry stores the end vertex and the index of the directed edge
-        let bucket_edges = (0..num_edges)
-            .into_par_iter()
-            .map(|_| [AtomicU32::new(0), AtomicU32::new(0)])
+        // Start of the bucket of each vertex (exclusive prefix sum of the counts in parallel chunks),
+        // the counters are reused as cursors to fill the buckets
+        let chunk_sums = counts
+            .par_chunks(CHUNK_SIZE)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|c| c.load(Ordering::Relaxed) as usize)
+                    .sum::<usize>()
+            })
             .collect::<Vec<_>>();
-        (0..num_edges).into_par_iter().for_each(|k| {
-            let pos = counts[edge_from(k)].fetch_add(1, Ordering::Relaxed);
-            bucket_edges[pos][0].store(edge_to(k) as u32, Ordering::Relaxed);
-            bucket_edges[pos][1].store(k as u32, Ordering::Relaxed);
-        });
-        (bucket_start, bucket_edges)
-    };
-    // Iterator over the end vertices and indices of the directed edges starting at the given vertex
-    let bucket = |v: usize| {
-        bucket_edges[bucket_start[v]..bucket_start[v + 1]]
-            .iter()
-            .map(|[to, k]| [to.load(Ordering::Relaxed), k.load(Ordering::Relaxed)])
+        let chunk_offsets = exclusive_prefix_sum(&chunk_sums);
+        let mut bucket_start = vec![0; num_vertices + 1];
+        bucket_start[..num_vertices]
+            .par_chunks_mut(CHUNK_SIZE)
+            .zip(counts.par_chunks(CHUNK_SIZE))
+            .zip(chunk_offsets.par_iter())
+            .for_each(|((starts, counts), &offset)| {
+                let mut start = offset;
+                for (s, c) in starts.iter_mut().zip(counts) {
+                    *s = start;
+                    start += c.load(Ordering::Relaxed) as usize;
+                    c.store(*s as u32, Ordering::Relaxed);
+                }
+            });
+        bucket_start[num_vertices] = num_edges;
+
+        // The buckets store the end vertices and the indices of the directed edges (in separate arrays,
+        // the search for opposite edges mostly reads the end vertices)
+        let mut bucket_to = vec![0_u32; num_edges];
+        let mut bucket_edge = vec![0_u32; num_edges];
+        {
+            let bucket_to = UnsafeSlice::new(&mut bucket_to);
+            let bucket_edge = UnsafeSlice::new(&mut bucket_edge);
+            (0..num_edges).into_par_iter().for_each(|k| {
+                let pos = counts[edge_from(k)].fetch_add(1, Ordering::Relaxed) as usize;
+                assert!(pos < num_edges);
+                // SAFETY: the cursors hand out every position of the buckets exactly once (each vertex
+                // has as many directed edges as were counted above), the position is in bounds
+                unsafe {
+                    *bucket_to.get_mut_unchecked(pos) = edge_to(k) as u32;
+                    *bucket_edge.get_mut_unchecked(pos) = k as u32;
+                }
+            });
+        }
+        (bucket_start, bucket_to, bucket_edge)
     };
 
-    // Find the opposite directed edge of every directed edge
-    let opposite_edge = {
+    // Find the opposite directed edge of every directed edge. The pair of half-edges of an edge is
+    // created by the first of its two directed edges (in the order of the triangles), the first edges
+    // of each chunk are numbered consecutively (the numbering is completed by the chunk offsets below).
+    let mut opposite_edge = vec![0_u32; num_edges];
+    let mut pair_in_chunk = vec![0_u32; num_edges];
+    let chunk_counts = {
         profile!("find opposite edges");
-        let opposite_edge = (0..num_edges)
-            .into_par_iter()
-            .map(|k| {
-                let (from, to) = (edge_from(k), edge_to(k));
-                let mut opposite = None;
-                let mut num_opposite = 0;
-                for [o_to, o] in bucket(to) {
-                    if o_to as usize == from {
-                        opposite = Some(o);
-                        num_opposite += 1;
+        opposite_edge
+            .par_chunks_mut(CHUNK_SIZE)
+            .zip(pair_in_chunk.par_chunks_mut(CHUNK_SIZE))
+            .enumerate()
+            .map(|(chunk, (opposites, pairs))| {
+                let mut count = 0_u32;
+                for (j, (opposite, pair)) in opposites.iter_mut().zip(pairs).enumerate() {
+                    let k = chunk * CHUNK_SIZE + j;
+                    let (from, to) = (edge_from(k), edge_to(k));
+                    // Every directed edge needs exactly one opposite directed edge. This also rules out
+                    // duplicate directed edges: the opposite of a duplicate edge would have two opposites.
+                    let bucket = bucket_start[to]..bucket_start[to + 1];
+                    let mut num_opposite = 0;
+                    for (i, &o_to) in bucket.clone().zip(&bucket_to[bucket]) {
+                        if o_to as usize == from {
+                            *opposite = bucket_edge[i];
+                            num_opposite += 1;
+                        }
+                    }
+                    if num_opposite != 1 {
+                        return None;
+                    }
+                    if k < *opposite as usize {
+                        *pair = count;
+                        count += 1;
                     }
                 }
-                let num_same = bucket(from)
-                    .filter(|&[o_to, _]| o_to as usize == to)
-                    .count();
-                // Exactly one opposite and no duplicate edge in the same direction
-                match opposite {
-                    Some(o) if num_opposite == 1 && num_same == 1 => o,
-                    _ => u32::MAX,
-                }
+                Some(count as usize)
             })
-            .collect::<Vec<u32>>();
-        if opposite_edge.par_iter().any(|&o| o == u32::MAX) {
-            return None;
-        }
-        opposite_edge
+            .collect::<Option<Vec<_>>>()?
     };
+    let chunk_offsets = exclusive_prefix_sum(&chunk_counts);
+    let num_pairs = chunk_offsets.last().unwrap() + chunk_counts.last().unwrap();
 
-    // The pair of half-edges of an edge is created by the first of its two directed edges (in the
-    // order of the triangles), the pairs are numbered in this order (exclusive prefix sum)
+    // Index of the half-edge of every directed edge (computed in place of the numbering of the pairs):
+    // the first directed edge of an edge corresponds to the first half-edge of its pair, the other
+    // directed edge to the second half-edge of the pair
     let is_first = |k: usize| k < opposite_edge[k] as usize;
-    const CHUNK_SIZE: usize = 1 << 16;
-    let (chunk_counts, chunk_offsets, half_edge_of_edge) = {
+    let half_edge_of_edge = {
         profile!("number half-edges");
-        let chunk_counts = (0..num_edges)
-            .into_par_iter()
-            .step_by(CHUNK_SIZE)
-            .map(|start| {
-                (start..(start + CHUNK_SIZE).min(num_edges))
-                    .filter(|&k| is_first(k))
-                    .count()
-            })
-            .collect::<Vec<_>>();
-        let chunk_offsets = chunk_counts
-            .iter()
-            .scan(0, |acc, &c| {
-                let offset = *acc;
-                *acc += c;
-                Some(offset)
-            })
-            .collect::<Vec<_>>();
-
-        // Index of the pair of each first directed edge
-        let mut pair_index = vec![0_u32; num_edges];
-        pair_index
+        let mut half_edge_of_edge = pair_in_chunk;
+        half_edge_of_edge
             .par_chunks_mut(CHUNK_SIZE)
             .zip(chunk_offsets.par_iter())
             .enumerate()
-            .for_each(|(chunk, (pairs, &offset))| {
-                let mut p = offset as u32;
-                for (j, pair) in pairs.iter_mut().enumerate() {
+            .for_each(|(chunk, (half_edges, &offset))| {
+                for (j, he) in half_edges.iter_mut().enumerate() {
                     if is_first(chunk * CHUNK_SIZE + j) {
-                        *pair = p;
-                        p += 1;
+                        *he = 2 * (offset as u32 + *he);
                     }
                 }
             });
-
-        // The first directed edge corresponds to the first half-edge of the pair, the other directed
-        // edge to the second half-edge of the pair
-        let half_edge_of_edge = (0..num_edges)
-            .into_par_iter()
-            .map(|k| {
-                if is_first(k) {
-                    2 * pair_index[k] as usize
-                } else {
-                    2 * pair_index[opposite_edge[k] as usize] as usize + 1
+        {
+            let half_edges = UnsafeSlice::new(&mut half_edge_of_edge);
+            (0..num_edges).into_par_iter().for_each(|k| {
+                if !is_first(k) {
+                    let o = opposite_edge[k] as usize;
+                    assert!(o < num_edges && k < num_edges);
+                    // SAFETY: only the entries of the other directed edges are written and only the
+                    // entries of the first directed edges are read, the indices are in bounds
+                    unsafe {
+                        *half_edges.get_mut_unchecked(k) = *half_edges.get_unchecked(o) + 1;
+                    }
                 }
-            })
-            .collect::<Vec<_>>();
-        (chunk_counts, chunk_offsets, half_edge_of_edge)
+            });
+        }
+        half_edge_of_edge
     };
 
     let half_edges = {
         profile!("create half-edges");
-        let num_pairs = chunk_offsets.last().unwrap() + chunk_counts.last().unwrap();
         let mut pairs: Vec<[PackedHalfEdge; 2]> = Vec::with_capacity(num_pairs);
 
         // Split the (uninitialized) storage into the ranges of pairs created by each chunk of edges
@@ -1519,18 +1525,18 @@ fn closed_mesh_half_edges_parallel(
                     .filter(|&k| is_first(k));
                 for (pair, k) in chunk_pairs.iter_mut().zip(first_edges) {
                     let o = opposite_edge[k] as usize;
-                    let he = half_edge_of_edge[k];
+                    let he = half_edge_of_edge[k] as usize;
                     pair.write([
                         PackedHalfEdge {
                             to: edge_to(k) as u32,
                             face: (k / 3) as u32,
-                            next: half_edge_of_edge[next_edge(k)] as u32,
+                            next: half_edge_of_edge[next_edge(k)],
                             opposite: (he + 1) as u32,
                         },
                         PackedHalfEdge {
                             to: edge_from(k) as u32,
                             face: (o / 3) as u32,
-                            next: half_edge_of_edge[next_edge(o)] as u32,
+                            next: half_edge_of_edge[next_edge(o)],
                             opposite: he as u32,
                         },
                     ]);
@@ -1547,10 +1553,11 @@ fn closed_mesh_half_edges_parallel(
     // (the buckets of the vertices are the slots of the flat connectivity storage)
     let vertex_half_edge_map = {
         profile!("collect vertex connectivity");
-        let mut data = bucket_edges
-            .par_iter()
-            .map(|[_, k]| half_edge_of_edge[k.load(Ordering::Relaxed) as usize] as u32)
-            .collect::<Vec<_>>();
+        // The storage of the opposite edges is not needed anymore and is reused (avoids touching new memory)
+        let mut data = opposite_edge;
+        data.par_iter_mut()
+            .zip(bucket_edge.par_iter())
+            .for_each(|(he, &k)| *he = half_edge_of_edge[k as usize]);
 
         // Sort the half-edges of each vertex, the vertices are processed in parallel blocks
         const BLOCK_SIZE: usize = 1 << 12;
@@ -1585,6 +1592,18 @@ fn closed_mesh_half_edges_parallel(
     };
 
     Some((half_edges, vertex_half_edge_map))
+}
+
+/// Returns the exclusive prefix sum of the given values
+fn exclusive_prefix_sum(values: &[usize]) -> Vec<usize> {
+    values
+        .iter()
+        .scan(0, |acc, &v| {
+            let offset = *acc;
+            *acc += v;
+            Some(offset)
+        })
+        .collect()
 }
 
 #[test]
@@ -1639,6 +1658,11 @@ fn test_parallel_half_edge_construction_rejects_open_meshes() {
     // Degenerate triangle
     let triangles = vec![[0, 0, 1]];
     assert!(closed_mesh_half_edges_parallel(2, &triangles).is_none());
+    // Closed tetrahedron is accepted, but not twice (every directed edge occurs twice)
+    let tetrahedron = vec![[0, 1, 2], [0, 3, 1], [1, 3, 2], [0, 2, 3]];
+    assert!(closed_mesh_half_edges_parallel(4, &tetrahedron).is_some());
+    let triangles = [tetrahedron.clone(), tetrahedron].concat();
+    assert!(closed_mesh_half_edges_parallel(4, &triangles).is_none());
 }
 
 #[test]
