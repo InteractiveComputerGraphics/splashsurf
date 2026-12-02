@@ -15,15 +15,12 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use thread_local::ThreadLocal;
 
-use crate::density_map::{
-    sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered,
-    sequential_compute_particle_densities_filtered,
-};
+use crate::density_map::sequential_compute_particle_densities_from_squared_distances_filtered;
 use crate::kernel::{CubicSplineKernel, SymmetricKernel3d};
 use crate::marching_cubes::marching_cubes_lut::marching_cubes_triangulation_iter;
 use crate::mesh::{HexMesh3d, TriMesh3d};
 use crate::neighborhood_search::{
-    FlatNeighborhoodList, neighborhood_search_spatial_hashing_flat_filtered,
+    FlatNeighborhoodList, neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances,
     neighborhood_search_spatial_hashing_parallel,
 };
 use crate::topology::Direction;
@@ -503,6 +500,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     parameters: &ParametersSubdomainGrid<I, R>,
     global_particles: &[Vector3<R>],
     subdomains: &Subdomains<I>,
+    enable_simd: bool,
 ) -> (Vec<R>, Option<Vec<R>>, Vec<Vec<usize>>) {
     profile!(parent, "compute_global_density_vector");
     info!("Starting computation of global density vector.");
@@ -522,6 +520,8 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
         subdomain_particles: Vec<Vector3<R>>,
         // Per particle neighborhood lists
         neighborhood_lists: FlatNeighborhoodList,
+        // Squared distances of the neighbors (in the same order as the neighborhood lists)
+        squared_distances: Vec<R>,
         // Per particle density values of this subdomain
         particle_densities: Vec<R>,
         // Per particle weighted neighbor counts of this subdomain
@@ -546,6 +546,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
             let SubdomainWorkspace {
                 subdomain_particles,
                 neighborhood_lists,
+                squared_distances,
                 particle_densities,
                 weighted_neighbor_counts,
                 is_inside,
@@ -590,36 +591,29 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
                 );
             }
 
-            // The neighborhood lists of a subdomain fit into the cache, so computing densities and weighted
-            // neighbor counts from them is faster than evaluating them directly during the search
-            neighborhood_search_spatial_hashing_flat_filtered::<I, R>(
+            // The neighborhood search stores the squared distances of the neighbors, so the densities and
+            // weighted neighbor counts can be computed without accessing the particle positions again.
+            // The indices of the neighbors are only stored if the global neighborhood lists are requested.
+            neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances::<I, R>(
                 &margin_aabb,
                 subdomain_particles,
                 parameters.compact_support_radius,
                 neighborhood_lists,
+                squared_distances,
+                parameters.global_neighborhood_list,
+                enable_simd,
                 |i| is_inside[i],
             );
 
-            if compute_weighted_neighbor_counts {
-                sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered(
-                    subdomain_particles,
-                    neighborhood_lists,
-                    parameters.compact_support_radius,
-                    parameters.particle_rest_mass,
-                    particle_densities,
-                    weighted_neighbor_counts,
-                    |i| is_inside[i],
-                );
-            } else {
-                sequential_compute_particle_densities_filtered::<I, R, _>(
-                    subdomain_particles,
-                    neighborhood_lists,
-                    parameters.compact_support_radius,
-                    parameters.particle_rest_mass,
-                    particle_densities,
-                    |i| is_inside[i],
-                );
-            }
+            sequential_compute_particle_densities_from_squared_distances_filtered(
+                &neighborhood_lists.neighbor_ptr,
+                squared_distances,
+                parameters.compact_support_radius,
+                parameters.particle_rest_mass,
+                particle_densities,
+                compute_weighted_neighbor_counts.then_some(&mut *weighted_neighbor_counts),
+                |i| is_inside[i],
+            );
 
             // Write particle densities into global storage
             {

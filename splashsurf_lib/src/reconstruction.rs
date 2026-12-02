@@ -37,6 +37,7 @@ pub(crate) fn reconstruct_surface_subdomain_grid<I: Index, R: Real>(
             &internal_parameters,
             particle_positions,
             &subdomains,
+            parameters.enable_simd,
         );
 
     let surface_patches = reconstruct_subdomains(
