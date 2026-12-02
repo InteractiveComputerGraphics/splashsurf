@@ -632,7 +632,7 @@ pub(crate) mod arguments {
                 splashsurf_lib::SpatialDecomposition::UniformGrid(
                     splashsurf_lib::GridDecompositionParameters {
                         subdomain_num_cubes_per_dim: args.subdomain_cubes,
-                        auto_disable: !args.subdomain_grid_auto_disable.into_bool(),
+                        auto_disable: args.subdomain_grid_auto_disable.into_bool(),
                     },
                 )
             } else {
