@@ -370,9 +370,9 @@ Advanced parameters:
 
 Domain decomposition parameters:
       --subdomain-grid=<off|on>
-          Enable automatic spatial decomposition using a regular grid-based approach (for efficient multithreading) if the domain is large enough [default: on] [possible values: off, on]
+          Enable automatic spatial decomposition using a regular grid-based approach (for efficient multithreading) if the domain is large enough. The output of this approach (including all post-processing) is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multiple threads [default: on] [possible values: off, on]
       --subdomain-grid-auto-disable=<off|on>
-          Whether to automatically disable the spatial decomposition if the domain is too small [default: on] [possible values: off, on]
+          Whether to automatically disable the spatial decomposition if the domain is too small (at most 20% larger than the subdomain size along every axis). The global approach used in this case can be faster for small domains, but its output can vary between runs with multiple threads [default: on] [possible values: off, on]
       --subdomain-cubes <SUBDOMAIN_CUBES>
           Each subdomain will be a cube consisting of this number of MC grid cells along each coordinate axis [default: 64]
 
