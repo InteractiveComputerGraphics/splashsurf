@@ -1373,8 +1373,9 @@ pub fn density_grid_loop_neon(
         let particle_zs = vdupq_n_f32(p_i[2]);
 
         // Function to evaluate kernel contribution of current particle to 4 grid points at once,
-        // given the squared distance in the xy-plane (constant for a row of grid points along z)
-        let evaluate_contribution = |k: usize, dxy_sq: float32x4_t| -> float32x4_t {
+        // given the squared distance in the xy-plane (constant for a row of grid points along z).
+        // For rows in the outer branch of the kernel, only its outer polynomial is evaluated.
+        let evaluate_contribution = |k: usize, dxy_sq: float32x4_t, outer: bool| -> float32x4_t {
             let grid_zs = unsafe { vld1q_f32(grid_zs_table.as_ptr().add(k)) };
             let dzs = vsubq_f32(particle_zs, grid_zs);
             // Distance squared
@@ -1382,7 +1383,11 @@ pub fn density_grid_loop_neon(
             // Compute weights, then mask out lanes outside support
             let inside_mask = vcltq_f32(dist_sq, support_sq_v);
             let dist = vsqrtq_f32(dist_sq);
-            let w = kernel_neon.evaluate(dist);
+            let w = if outer {
+                kernel_neon.evaluate_outer(dist)
+            } else {
+                kernel_neon.evaluate(dist)
+            };
             vbslq_f32(inside_mask, w, vdupq_n_f32(0.0))
         };
 
@@ -1408,6 +1413,11 @@ pub fn density_grid_loop_neon(
                     continue;
                 }
                 let dxy_sq_v = vdupq_n_f32(dxy_sq);
+                // All grid points of the row are at least as far from the particle as its projection
+                // on the row: if that distance is in the outer branch of the kernel, the outer
+                // polynomial gives exactly the same values (the squared distances of the points are
+                // `dxy_sq` plus a non-negative value, and the rounded square root is monotonic)
+                let outer = kernel_neon.is_outer_branch(dxy_sq.sqrt());
 
                 // Restrict the row to the grid points that may be inside the kernel support.
                 // The range is computed only from global quantities, so neighboring subdomains
@@ -1433,37 +1443,53 @@ pub fn density_grid_loop_neon(
                 let remainder = (k_end - k_begin) % LANES;
                 let k_end_aligned = k_end - remainder;
 
-                for k in (k_begin..k_end_aligned).step_by(LANES) {
-                    let flat_point_idx = flat_index_base + k;
-                    let w_ij = evaluate_contribution(k, dxy_sq_v);
+                // Separate code for the two kernel variants, so that the compiler does not evaluate
+                // both of them and select the result per vector
+                macro_rules! update_row {
+                    ($outer:literal) => {
+                        for k in (k_begin..k_end_aligned).step_by(LANES) {
+                            let flat_point_idx = flat_index_base + k;
+                            let w_ij = evaluate_contribution(k, dxy_sq_v, $outer);
 
-                    let prev_val = unsafe { vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx)) };
-                    let val = vmlaq_n_f32(prev_val, w_ij, v_i);
-                    unsafe { vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val) };
-                }
-
-                // Handle remainder
-                if remainder > 0 {
-                    let flat_point_idx = flat_index_base + k_end_aligned;
-                    let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v);
-                    if flat_point_idx + LANES <= levelset_grid.len() {
-                        // Full vector update with zero weights for the lanes beyond the row: adding
-                        // exactly zero to these grid points does not change their values
-                        let lane_mask = vcltq_u32(k_offsets, vdupq_n_u32(remainder as u32));
-                        let w_ij = vbslq_f32(lane_mask, w_ij, vdupq_n_f32(0.0));
-                        let prev_val =
-                            unsafe { vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx)) };
-                        let val = vmlaq_n_f32(prev_val, w_ij, v_i);
-                        unsafe { vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val) };
-                    } else {
-                        // At the end of the grid, update the remaining grid points individually
-                        let mut w_ij_v = [0.0_f32; LANES];
-                        // SAFETY: The array has space for a full vector
-                        unsafe { vst1q_f32(w_ij_v.as_mut_ptr(), vmulq_n_f32(w_ij, v_i)) };
-                        for rr in 0..remainder {
-                            levelset_grid[flat_point_idx + rr] += w_ij_v[rr];
+                            let prev_val =
+                                unsafe { vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx)) };
+                            let val = vmlaq_n_f32(prev_val, w_ij, v_i);
+                            unsafe {
+                                vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val)
+                            };
                         }
-                    }
+
+                        // Handle remainder
+                        if remainder > 0 {
+                            let flat_point_idx = flat_index_base + k_end_aligned;
+                            let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v, $outer);
+                            if flat_point_idx + LANES <= levelset_grid.len() {
+                                // Full vector update with zero weights for the lanes beyond the row: adding
+                                // exactly zero to these grid points does not change their values
+                                let lane_mask = vcltq_u32(k_offsets, vdupq_n_u32(remainder as u32));
+                                let w_ij = vbslq_f32(lane_mask, w_ij, vdupq_n_f32(0.0));
+                                let prev_val =
+                                    unsafe { vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx)) };
+                                let val = vmlaq_n_f32(prev_val, w_ij, v_i);
+                                unsafe {
+                                    vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val)
+                                };
+                            } else {
+                                // At the end of the grid, update the remaining grid points individually
+                                let mut w_ij_v = [0.0_f32; LANES];
+                                // SAFETY: The array has space for a full vector
+                                unsafe { vst1q_f32(w_ij_v.as_mut_ptr(), vmulq_n_f32(w_ij, v_i)) };
+                                for rr in 0..remainder {
+                                    levelset_grid[flat_point_idx + rr] += w_ij_v[rr];
+                                }
+                            }
+                        }
+                    };
+                }
+                if outer {
+                    update_row!(true);
+                } else {
+                    update_row!(false);
                 }
             }
         }
