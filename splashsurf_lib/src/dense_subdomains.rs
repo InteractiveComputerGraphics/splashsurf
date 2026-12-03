@@ -761,23 +761,24 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     });
     let global_neighbors = Mutex::new(vec![Vec::new(); global_particles.len()]);
 
+    /// Thread local buffers for the density computation of a subdomain
     #[derive(Default)]
-    struct SubdomainWorkspace<R: Real> {
-        // Particle positions of this subdomain
+    struct DensityWorkspace<R: Real> {
+        /// Particle positions of this subdomain
         subdomain_particles: Vec<Vector3<R>>,
-        // Per particle neighborhood lists
+        /// Per particle neighborhood lists
         neighborhood_lists: FlatNeighborhoodList,
-        // Squared distances of the neighbors (in the same order as the neighborhood lists)
+        /// Squared distances of the neighbors (in the same order as the neighborhood lists)
         squared_distances: Vec<R>,
-        // Per particle density values of this subdomain
+        /// Per particle density values of this subdomain
         particle_densities: Vec<R>,
-        // Per particle weighted neighbor counts of this subdomain
+        /// Per particle weighted neighbor counts of this subdomain
         weighted_neighbor_counts: Vec<R>,
-        // Per particle flag whether the particle is in the interior of this subdomain (non-ghost particle)
+        /// Per particle flag whether the particle is in the interior of this subdomain (non-ghost particle)
         is_inside: Vec<bool>,
     }
 
-    let workspace_tls = ThreadLocal::<RefCell<SubdomainWorkspace<R>>>::new();
+    let workspace_tls = ThreadLocal::<RefCell<DensityWorkspace<R>>>::new();
 
     subdomains
         .processing_order()
@@ -794,7 +795,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
             // Obtain thread local workspace and clear it
             let mut workspace = workspace_tls.get_or_default().borrow_mut();
 
-            let SubdomainWorkspace {
+            let DensityWorkspace {
                 subdomain_particles,
                 neighborhood_lists,
                 squared_distances,
@@ -1833,6 +1834,303 @@ fn density_grid_loop_sparse_impl<I: Index, R: Real>(
     }
 }
 
+/// Thread local buffers for the reconstruction of a subdomain
+#[derive(Default)]
+struct SubdomainWorkspace<I: Index, R: Real> {
+    /// Particle positions of this subdomain
+    subdomain_particles: Vec<Vector3<R>>,
+    /// Per particle density values of this subdomain
+    subdomain_particle_densities: Vec<R>,
+    /// Cache for the level-set values
+    levelset_grid: Vec<R>,
+    /// Cache for indices
+    index_cache: Vec<I>,
+    /// Cache for edge to vertex mapping (sentinel value u32::MAX)
+    edge_to_vertex: Vec<u32>,
+    /// Keeps track of the flattened edge indices that have been written to, for fast clearing
+    edge_to_vertex_clearing: Vec<usize>,
+}
+
+/// Returns a unique identifier for an edge of a subdomain that is used for the stitching
+///
+/// Edges on the max boundary of a subdomain are translated to the neighboring subdomain where they lie on
+/// the min boundary, so that both subdomains identify the edge in the same way.
+fn globalize_local_edge<I: Index, R: Real>(
+    mc_grid: &UniformCartesianCubeGrid3d<I, R>,
+    subdomain_grid: &UniformCartesianCubeGrid3d<I, R>,
+    subdomain_index: I,
+    local_edge: &EdgeIndex<I>,
+) -> (I, EdgeIndex<I>) {
+    // We globalize the boundary edge index by translating the local edge index to the subdomain
+    // where it lies on the lower boundary of that domain.
+
+    let max_mc_point_index = mc_grid.points_per_dim().map(|i| i - I::one());
+    let max_subdomain_index = subdomain_grid
+        .cells_per_dim()
+        .map(|i| i.saturating_sub(&I::one()).max(I::zero()));
+
+    // Check along which axes this edge is on the max boundary
+    let is_max = local_edge.axis().orthogonal_axes().map(|orth_axis| {
+        if local_edge.origin().index()[orth_axis.dim()] == max_mc_point_index[orth_axis.dim()] {
+            // We are on the max side of this domain along the axis
+            true
+        } else {
+            // We are either
+            //  - On the min side of this domain along the axis
+            //  - Somewhere in the middle (in this case this axis is irrelevant)
+            false
+        }
+    });
+
+    if !is_max[0] && !is_max[1] {
+        // Edge is already in the correct subdomain
+        (subdomain_index, *local_edge)
+    } else {
+        // We have to translate to the neighboring subdomain (+1 in all directions where is_max == true)
+        let subdomain_cell = subdomain_grid
+            .try_unflatten_cell_index(subdomain_index)
+            .expect("invalid subdomain index");
+
+        let mut target_subdomain_ijk = *subdomain_cell.index();
+        let mut target_local_origin_ijk = *local_edge.origin().index();
+
+        // Obtain index of new subdomain and new origin point
+        for (&orth_axis, &is_max) in local_edge
+            .axis()
+            .orthogonal_axes()
+            .iter()
+            .zip(is_max.iter())
+        {
+            if is_max {
+                // Clamp the step to the subdomain grid because we are not interested in subdomains outside the grid
+                // (globalization is not needed on the outermost boundary of the entire problem domain)
+                target_subdomain_ijk[orth_axis.dim()] = (target_subdomain_ijk[orth_axis.dim()]
+                    + I::one())
+                .min(max_subdomain_index[orth_axis.dim()]);
+                // Move origin point from max boundary to min boundary
+                target_local_origin_ijk[orth_axis.dim()] = I::zero();
+            }
+        }
+
+        let target_subdomain = subdomain_grid
+            .get_cell(target_subdomain_ijk)
+            .expect("target subdomain has to exist");
+        let flat_target_subdomain = subdomain_grid.flatten_cell_index(&target_subdomain);
+
+        // We re-use the same marching cubes domain here because the domain is anyway rectangular,
+        // therefore this shift gives the same result
+        let new_local_edge = mc_grid
+            .get_edge(target_local_origin_ijk, local_edge.axis())
+            .expect("failed to translate edge");
+
+        (flat_target_subdomain, new_local_edge)
+    }
+}
+
+/// Triangulates the level-set function of a subdomain with marching cubes
+///
+/// Sparse subdomains only triangulate the cells in the index cache, dense subdomains all cells with grid points
+/// inside and outside of the surface (in the order of their indices).
+fn triangulate_subdomain<I: Index, R: Real>(
+    parameters: &ParametersSubdomainGrid<I, R>,
+    workspace: &mut SubdomainWorkspace<I, R>,
+    mc_grid: &UniformCartesianCubeGrid3d<I, R>,
+    subdomain_ijk: [I; 3],
+    flat_subdomain_idx: I,
+    sparse: bool,
+) -> SurfacePatch<I, R> {
+    let SubdomainWorkspace {
+        levelset_grid,
+        index_cache,
+        edge_to_vertex,
+        edge_to_vertex_clearing,
+        ..
+    } = workspace;
+    let num_points = mc_grid
+        .points_per_dim()
+        .iter()
+        .map(|n| n.to_usize().unwrap())
+        .product::<usize>();
+
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+
+    let mut vertex_inside_count = 0;
+    let mut triangle_inside_count = 0;
+
+    let mut vertex_inside_flags = Vec::new();
+    let mut triangle_inside_flags = Vec::new();
+
+    let mut exterior_vertex_edge_indices = Vec::new();
+
+    let total_edges = num_points * 3;
+    if edge_to_vertex.len() < total_edges {
+        edge_to_vertex.resize(total_edges, u32::MAX);
+    }
+    for &idx in edge_to_vertex_clearing.iter() {
+        edge_to_vertex[idx] = u32::MAX;
+    }
+    edge_to_vertex_clearing.clear();
+
+    let global_mc_grid = &parameters.global_marching_cubes_grid;
+    let mut triangulate_cell = |flat_cell_idx: I| {
+        let cell = mc_grid.try_unflatten_cell_index(flat_cell_idx).unwrap();
+
+        let mut vertices_inside = [true; 8];
+        let mut any_inside = false;
+        for local_point_index in 0..8 {
+            let point = cell.global_point_index_of(local_point_index).unwrap();
+            let flat_point_idx = mc_grid.flatten_point_index(&point);
+            let flat_point_idx = flat_point_idx.to_usize().unwrap();
+            // Get value of density map
+            let density_value = levelset_grid[flat_point_idx];
+            // Update inside/outside surface flag
+            let vertex_inside = density_value > parameters.surface_threshold;
+            any_inside |= vertex_inside;
+            vertices_inside[local_point_index] = vertex_inside;
+        }
+
+        if !any_inside {
+            // No vertices inside surface, skip triangulation
+            return;
+        }
+
+        for triangle in marching_cubes_triangulation_iter(&vertices_inside) {
+            let mut global_triangle = [0; 3];
+            for (v_idx, local_edge_index) in triangle.iter().copied().enumerate() {
+                let edge = cell
+                    .global_edge_index_of(local_edge_index as usize)
+                    .unwrap();
+                let flat_edge_idx = mc_grid
+                    .flatten_point_index(edge.origin())
+                    .to_usize()
+                    .unwrap()
+                    * 3
+                    + edge.axis().dim();
+                let mut vertex_index = edge_to_vertex[flat_edge_idx];
+                if vertex_index == u32::MAX {
+                    // TODO: Nonlinear interpolation
+
+                    // Compute the coordinates of the edge end points on the global grid (like the
+                    // level-set evaluation), so that neighboring subdomains compute bit-identical
+                    // positions for the vertices on their common boundary
+                    let global_point_coordinates = |point: &PointIndex<I>| {
+                        global_mc_grid.point_coordinates_array(&local_to_global_point_ijk(
+                            *point.index(),
+                            subdomain_ijk,
+                            *mc_grid.cells_per_dim(),
+                        ))
+                    };
+                    let origin_coords = global_point_coordinates(edge.origin());
+                    let target_coords = global_point_coordinates(&edge.target());
+
+                    let flat_origin_idx = mc_grid
+                        .flatten_point_index(edge.origin())
+                        .to_usize()
+                        .unwrap();
+                    let flat_target_idx = mc_grid
+                        .flatten_point_index(&edge.target())
+                        .to_usize()
+                        .unwrap();
+
+                    let origin_value = levelset_grid[flat_origin_idx];
+                    let target_value = levelset_grid[flat_target_idx];
+
+                    let alpha = (parameters.surface_threshold - origin_value)
+                        / (target_value - origin_value);
+                    let interpolated_coords =
+                        origin_coords * (R::one() - alpha) + target_coords * alpha;
+                    let vertex_coords = interpolated_coords;
+
+                    vertices.push(vertex_coords);
+                    vertex_index = (vertices.len() - 1) as u32;
+                    edge_to_vertex[flat_edge_idx] = vertex_index;
+                    edge_to_vertex_clearing.push(flat_edge_idx);
+
+                    let is_interior_vertex = !mc_grid.is_boundary_edge(&edge);
+                    vertex_inside_count += is_interior_vertex as usize;
+                    vertex_inside_flags.push(is_interior_vertex);
+
+                    if !is_interior_vertex {
+                        exterior_vertex_edge_indices.push(globalize_local_edge(
+                            mc_grid,
+                            &parameters.subdomain_grid,
+                            flat_subdomain_idx,
+                            &edge,
+                        ));
+                    }
+                }
+
+                global_triangle[v_idx] = vertex_index as usize;
+            }
+
+            let all_tri_vertices_inside = global_triangle
+                .iter()
+                .copied()
+                .all(|v_idx| vertex_inside_flags[v_idx]);
+
+            triangles.push(global_triangle);
+            triangle_inside_count += all_tri_vertices_inside as usize;
+            triangle_inside_flags.push(all_tri_vertices_inside);
+        }
+    };
+
+    {
+        profile!("mc triangulation loop");
+
+        if sparse {
+            index_cache.sort_unstable();
+            for flat_cell_idx in index_cache.iter().copied().dedup() {
+                triangulate_cell(flat_cell_idx);
+            }
+        } else {
+            // Only cells with grid points inside and outside of the surface produce triangles, all
+            // other cells are skipped without computing their indices (the order of the remaining
+            // cells is unchanged)
+            let [cx, cy, cz] = mc_grid.cells_per_dim().map(|n| n.to_usize().unwrap());
+            let [_, py, pz] = mc_grid.points_per_dim().map(|n| n.to_usize().unwrap());
+            let threshold = parameters.surface_threshold;
+            let point_inside = levelset_grid[..num_points]
+                .iter()
+                .map(|&v| (v > threshold) as u8)
+                .collect::<Vec<_>>();
+            for i in 0..cx {
+                for j in 0..cy {
+                    let p00 = (i * py + j) * pz;
+                    let p01 = p00 + pz;
+                    let p10 = p00 + py * pz;
+                    let p11 = p10 + pz;
+                    let cell_base = (i * cy + j) * cz;
+                    for k in 0..cz {
+                        let num_inside = point_inside[p00 + k]
+                            + point_inside[p00 + k + 1]
+                            + point_inside[p01 + k]
+                            + point_inside[p01 + k + 1]
+                            + point_inside[p10 + k]
+                            + point_inside[p10 + k + 1]
+                            + point_inside[p11 + k]
+                            + point_inside[p11 + k + 1];
+                        if num_inside != 0 && num_inside != 8 {
+                            triangulate_cell(I::from_usize(cell_base + k).unwrap());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SurfacePatch {
+        vertices,
+        triangles,
+        vertex_inside_count,
+        triangle_inside_count,
+        vertex_inside_flags,
+        triangle_inside_flags,
+        exterior_vertex_edge_indices,
+    }
+}
+
+/// Evaluates the level-set function and triangulates it in every subdomain, returns the patches in subdomain order
 pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
     parameters: &ParametersSubdomainGrid<I, R>,
     global_particles: &[Vector3<R>],
@@ -1876,127 +2174,24 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
 
     info!("Starting reconstruction (level-set evaluation and local triangulation).");
 
-    // Returns a unique identifier for any edge index of a subdomain that can be later used for stitching
-    let globalize_local_edge = |mc_grid: &UniformCartesianCubeGrid3d<I, R>,
-                                subdomain_grid: &UniformCartesianCubeGrid3d<I, R>,
-                                subdomain_index: I,
-                                local_edge: &EdgeIndex<I>|
-     -> (I, EdgeIndex<I>) {
-        // We globalize the boundary edge index by translating the local edge index to the subdomain
-        // where it lies on the lower boundary of that domain.
-
-        let max_mc_point_index = mc_grid.points_per_dim().map(|i| i - I::one());
-        let max_subdomain_index = subdomain_grid
-            .cells_per_dim()
-            .map(|i| i.saturating_sub(&I::one()).max(I::zero()));
-
-        // Check along which axes this edge is on the max boundary
-        let is_max = local_edge.axis().orthogonal_axes().map(|orth_axis| {
-            if local_edge.origin().index()[orth_axis.dim()] == max_mc_point_index[orth_axis.dim()] {
-                // We are on the max side of this domain along the axis
-                true
-            } else {
-                // We are either
-                //  - On the min side of this domain along the axis
-                //  - Somewhere in the middle (in this case this axis is irrelevant)
-                false
-            }
-        });
-
-        if !is_max[0] && !is_max[1] {
-            // Edge is already in the correct subdomain
-            (subdomain_index, *local_edge)
-        } else {
-            // We have to translate to the neighboring subdomain (+1 in all directions where is_max == true)
-            let subdomain_cell = subdomain_grid
-                .try_unflatten_cell_index(subdomain_index)
-                .expect("invalid subdomain index");
-
-            let mut target_subdomain_ijk = *subdomain_cell.index();
-            let mut target_local_origin_ijk = *local_edge.origin().index();
-
-            // Obtain index of new subdomain and new origin point
-            for (&orth_axis, &is_max) in local_edge
-                .axis()
-                .orthogonal_axes()
-                .iter()
-                .zip(is_max.iter())
-            {
-                if is_max {
-                    // Clamp the step to the subdomain grid because we are not interested in subdomains outside the grid
-                    // (globalization is not needed on the outermost boundary of the entire problem domain)
-                    target_subdomain_ijk[orth_axis.dim()] = (target_subdomain_ijk[orth_axis.dim()]
-                        + I::one())
-                    .min(max_subdomain_index[orth_axis.dim()]);
-                    // Move origin point from max boundary to min boundary
-                    target_local_origin_ijk[orth_axis.dim()] = I::zero();
-                }
-            }
-
-            let target_subdomain = subdomain_grid
-                .get_cell(target_subdomain_ijk)
-                .expect("target subdomain has to exist");
-            let flat_target_subdomain = subdomain_grid.flatten_cell_index(&target_subdomain);
-
-            // We re-use the same marching cubes domain here because the domain is anyway rectangular,
-            // therefore this shift gives the same result
-            let new_local_edge = mc_grid
-                .get_edge(target_local_origin_ijk, local_edge.axis())
-                .expect("failed to translate edge");
-
-            (flat_target_subdomain, new_local_edge)
-        }
-    };
-
-    #[derive(Default)]
-    struct SubdomainWorkspace<I: Index, R: Real> {
-        // Particle positions of this subdomain
-        subdomain_particles: Vec<Vector3<R>>,
-        // Per particle density values of this subdomain
-        subdomain_particle_densities: Vec<R>,
-        // Cache for the level-set values
-        levelset_grid: Vec<R>,
-        // Cache for indices
-        index_cache: Vec<I>,
-        // Cache for edge to vertex mapping (sentinel value u32::MAX)
-        edge_to_vertex: Vec<u32>,
-        // Keeps track of the flattened edge indices that have been written to, for fast clearing
-        edge_to_vertex_clearing: Vec<usize>,
-    }
-
     let workspace_tls = ThreadLocal::<RefCell<SubdomainWorkspace<I, R>>>::new();
 
     let reconstruct_patch =
-        |flat_subdomain_idx: I, subdomain_particle_indices: &Vec<usize>, sparse: bool| {
-            // Obtain thread local workspace and clear it
+        |flat_subdomain_idx: I, subdomain_particle_indices: &[usize], sparse: bool| {
             let mut workspace = workspace_tls.get_or_default().borrow_mut();
-
-            let SubdomainWorkspace {
-                subdomain_particles,
-                subdomain_particle_densities,
-                levelset_grid,
-                index_cache,
-                edge_to_vertex,
-                edge_to_vertex_clearing,
-            } = &mut *workspace;
-
-            let flat_subdomain_idx: I = flat_subdomain_idx;
-            let subdomain_particle_indices: &[usize] = subdomain_particle_indices.as_slice();
+            let workspace = &mut *workspace;
 
             // Collect all particle positions and densities of this subdomain
-            {
-                //profile!("collect subdomain data");
-                gather_subdomain_data(
-                    global_particles,
-                    subdomain_particle_indices,
-                    subdomain_particles,
-                );
-                gather_subdomain_data(
-                    global_particle_densities,
-                    subdomain_particle_indices,
-                    subdomain_particle_densities,
-                );
-            }
+            gather_subdomain_data(
+                global_particles,
+                subdomain_particle_indices,
+                &mut workspace.subdomain_particles,
+            );
+            gather_subdomain_data(
+                global_particle_densities,
+                subdomain_particle_indices,
+                &mut workspace.subdomain_particle_densities,
+            );
 
             // Get the cell index and AABB of the subdomain
             let subdomain_idx = parameters
@@ -2012,10 +2207,11 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
             )
             .unwrap();
 
-            levelset_grid.fill(R::zero());
-            levelset_grid.resize(mc_total_points.to_usize().unwrap(), R::zero());
-
-            index_cache.clear();
+            workspace.levelset_grid.fill(R::zero());
+            workspace
+                .levelset_grid
+                .resize(mc_total_points.to_usize().unwrap(), R::zero());
+            workspace.index_cache.clear();
 
             let levelset_params = DensityGridLoopParameters {
                 subdomain_mc_grid: &mc_grid,
@@ -2026,194 +2222,26 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
                 particle_rest_mass: parameters.particle_rest_mass,
             };
             evaluate_subdomain_levelset(
-                levelset_grid,
+                &mut workspace.levelset_grid,
                 sparse.then_some(SparseCellCollection {
-                    index_cache: &mut *index_cache,
+                    index_cache: &mut workspace.index_cache,
                     surface_threshold: parameters.surface_threshold,
                 }),
-                subdomain_particles,
-                subdomain_particle_densities,
+                &workspace.subdomain_particles,
+                &workspace.subdomain_particle_densities,
                 &levelset_params,
                 &kernel,
                 enable_simd,
             );
 
-            let mut vertices = Vec::new();
-            let mut triangles = Vec::new();
-
-            let mut vertex_inside_count = 0;
-            let mut triangle_inside_count = 0;
-
-            let mut vertex_inside_flags = Vec::new();
-            let mut triangle_inside_flags = Vec::new();
-
-            let mut exterior_vertex_edge_indices = Vec::new();
-
-            let total_edges = mc_total_points.to_usize().unwrap() * 3;
-            if edge_to_vertex.len() < total_edges {
-                edge_to_vertex.resize(total_edges, u32::MAX);
-            }
-            for &idx in edge_to_vertex_clearing.iter() {
-                edge_to_vertex[idx] = u32::MAX;
-            }
-            edge_to_vertex_clearing.clear();
-
-            let global_mc_grid = &parameters.global_marching_cubes_grid;
-            let mut triangulate_cell = |flat_cell_idx: I| {
-                let cell = mc_grid.try_unflatten_cell_index(flat_cell_idx).unwrap();
-
-                let mut vertices_inside = [true; 8];
-                let mut any_inside = false;
-                for local_point_index in 0..8 {
-                    let point = cell.global_point_index_of(local_point_index).unwrap();
-                    let flat_point_idx = mc_grid.flatten_point_index(&point);
-                    let flat_point_idx = flat_point_idx.to_usize().unwrap();
-                    // Get value of density map
-                    let density_value = levelset_grid[flat_point_idx];
-                    // Update inside/outside surface flag
-                    let vertex_inside = density_value > parameters.surface_threshold;
-                    any_inside |= vertex_inside;
-                    vertices_inside[local_point_index] = vertex_inside;
-                }
-
-                if !any_inside {
-                    // No vertices inside surface, skip triangulation
-                    return;
-                }
-
-                for triangle in marching_cubes_triangulation_iter(&vertices_inside) {
-                    let mut global_triangle = [0; 3];
-                    for (v_idx, local_edge_index) in triangle.iter().copied().enumerate() {
-                        let edge = cell
-                            .global_edge_index_of(local_edge_index as usize)
-                            .unwrap();
-                        let flat_edge_idx = mc_grid
-                            .flatten_point_index(edge.origin())
-                            .to_usize()
-                            .unwrap()
-                            * 3
-                            + edge.axis().dim();
-                        let mut vertex_index = edge_to_vertex[flat_edge_idx];
-                        if vertex_index == u32::MAX {
-                            // TODO: Nonlinear interpolation
-
-                            // Compute the coordinates of the edge end points on the global grid (like the
-                            // level-set evaluation), so that neighboring subdomains compute bit-identical
-                            // positions for the vertices on their common boundary
-                            let global_point_coordinates = |point: &PointIndex<I>| {
-                                global_mc_grid.point_coordinates_array(&local_to_global_point_ijk(
-                                    *point.index(),
-                                    *subdomain_idx.index(),
-                                    *mc_grid.cells_per_dim(),
-                                ))
-                            };
-                            let origin_coords = global_point_coordinates(edge.origin());
-                            let target_coords = global_point_coordinates(&edge.target());
-
-                            let flat_origin_idx = mc_grid
-                                .flatten_point_index(edge.origin())
-                                .to_usize()
-                                .unwrap();
-                            let flat_target_idx = mc_grid
-                                .flatten_point_index(&edge.target())
-                                .to_usize()
-                                .unwrap();
-
-                            let origin_value = levelset_grid[flat_origin_idx];
-                            let target_value = levelset_grid[flat_target_idx];
-
-                            let alpha = (parameters.surface_threshold - origin_value)
-                                / (target_value - origin_value);
-                            let interpolated_coords =
-                                origin_coords * (R::one() - alpha) + target_coords * alpha;
-                            let vertex_coords = interpolated_coords;
-
-                            vertices.push(vertex_coords);
-                            vertex_index = (vertices.len() - 1) as u32;
-                            edge_to_vertex[flat_edge_idx] = vertex_index;
-                            edge_to_vertex_clearing.push(flat_edge_idx);
-
-                            let is_interior_vertex = !mc_grid.is_boundary_edge(&edge);
-                            vertex_inside_count += is_interior_vertex as usize;
-                            vertex_inside_flags.push(is_interior_vertex);
-
-                            if !is_interior_vertex {
-                                exterior_vertex_edge_indices.push(globalize_local_edge(
-                                    &mc_grid,
-                                    &parameters.subdomain_grid,
-                                    flat_subdomain_idx,
-                                    &edge,
-                                ));
-                            }
-                        }
-
-                        global_triangle[v_idx] = vertex_index as usize;
-                    }
-
-                    let all_tri_vertices_inside = global_triangle
-                        .iter()
-                        .copied()
-                        .all(|v_idx| vertex_inside_flags[v_idx]);
-
-                    triangles.push(global_triangle);
-                    triangle_inside_count += all_tri_vertices_inside as usize;
-                    triangle_inside_flags.push(all_tri_vertices_inside);
-                }
-            };
-
-            {
-                profile!("mc triangulation loop");
-
-                if sparse {
-                    index_cache.sort_unstable();
-                    for flat_cell_idx in index_cache.iter().copied().dedup() {
-                        triangulate_cell(flat_cell_idx);
-                    }
-                } else {
-                    // Only cells with grid points inside and outside of the surface produce triangles, all
-                    // other cells are skipped without computing their indices (the order of the remaining
-                    // cells is unchanged)
-                    let [cx, cy, cz] = mc_grid.cells_per_dim().map(|n| n.to_usize().unwrap());
-                    let [_, py, pz] = mc_grid.points_per_dim().map(|n| n.to_usize().unwrap());
-                    let threshold = parameters.surface_threshold;
-                    let point_inside = levelset_grid[..mc_total_points.to_usize().unwrap()]
-                        .iter()
-                        .map(|&v| (v > threshold) as u8)
-                        .collect::<Vec<_>>();
-                    for i in 0..cx {
-                        for j in 0..cy {
-                            let p00 = (i * py + j) * pz;
-                            let p01 = p00 + pz;
-                            let p10 = p00 + py * pz;
-                            let p11 = p10 + pz;
-                            let cell_base = (i * cy + j) * cz;
-                            for k in 0..cz {
-                                let num_inside = point_inside[p00 + k]
-                                    + point_inside[p00 + k + 1]
-                                    + point_inside[p01 + k]
-                                    + point_inside[p01 + k + 1]
-                                    + point_inside[p10 + k]
-                                    + point_inside[p10 + k + 1]
-                                    + point_inside[p11 + k]
-                                    + point_inside[p11 + k + 1];
-                                if num_inside != 0 && num_inside != 8 {
-                                    triangulate_cell(I::from_usize(cell_base + k).unwrap());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            SurfacePatch {
-                vertices,
-                triangles,
-                vertex_inside_count,
-                triangle_inside_count,
-                vertex_inside_flags,
-                triangle_inside_flags,
-                exterior_vertex_edge_indices,
-            }
+            triangulate_subdomain(
+                parameters,
+                workspace,
+                &mc_grid,
+                *subdomain_idx.index(),
+                flat_subdomain_idx,
+                sparse,
+            )
         };
 
     // The patches are reconstructed in the processing order and then returned in the order of the subdomains
