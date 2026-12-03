@@ -1163,10 +1163,10 @@ pub fn density_grid_loop_auto(
     params: &DensityGridLoopParameters<i64, f32>,
     kernel: &CubicSplineKernel<f32>,
 ) {
-    match crate::utils::detect_simd_support() {
+    match utils::detect_simd_support() {
         // SAFETY: AVX2 and FMA are supported
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        Some(crate::utils::SimdFeatures::Avx2Fma) => unsafe {
+        Some(utils::SimdFeatures::Avx2Fma) => unsafe {
             density_grid_loop_avx(
                 levelset_grid,
                 subdomain_particles,
@@ -1177,7 +1177,7 @@ pub fn density_grid_loop_auto(
         },
         // SAFETY: NEON is supported
         #[cfg(target_arch = "aarch64")]
-        Some(crate::utils::SimdFeatures::Neon) => unsafe {
+        Some(utils::SimdFeatures::Neon) => unsafe {
             density_grid_loop_neon(
                 levelset_grid,
                 subdomain_particles,
@@ -1704,10 +1704,10 @@ pub(crate) fn density_grid_loop_sparse_auto(
     let support = kernel.compact_support_radius();
     let support_sq = support * support;
 
-    match crate::utils::detect_simd_support() {
+    match utils::detect_simd_support() {
         #[cfg(target_arch = "aarch64")]
-        Some(crate::utils::SimdFeatures::Neon) => {
-            let kernel_neon = crate::kernel::CubicSplineKernelNeonF32::new(support);
+        Some(utils::SimdFeatures::Neon) => {
+            let kernel_neon = kernel::CubicSplineKernelNeonF32::new(support);
             density_grid_loop_sparse_impl(
                 levelset_grid,
                 index_cache,
@@ -1736,8 +1736,8 @@ pub(crate) fn density_grid_loop_sparse_auto(
             )
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        Some(crate::utils::SimdFeatures::Avx2Fma) => {
-            let kernel_avx = crate::kernel::CubicSplineKernelAvxF32::new(support);
+        Some(utils::SimdFeatures::Avx2Fma) => {
+            let kernel_avx = kernel::CubicSplineKernelAvxF32::new(support);
             density_grid_loop_sparse_impl(
                 levelset_grid,
                 index_cache,
