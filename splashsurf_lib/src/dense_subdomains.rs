@@ -1669,12 +1669,18 @@ fn density_grid_loop_sparse_impl<I: Index, R: Real>(
 
                     let flat_point_idx = mc_grid.flatten_point_index(&local_point);
                     let flat_point_idx = flat_point_idx.to_usize().unwrap();
+                    let old_value = levelset_grid[flat_point_idx];
+                    // The contributions are non-negative and the grid starts at zero, so the values only grow.
+                    // It is therefore enough to collect the adjacent cells once, when a point crosses the
+                    // threshold (or on its first update if it is above the threshold from the start). The
+                    // cache is sorted and deduplicated afterwards, so the resulting set of cells is the same.
                     if update(
                         &mut levelset_grid[flat_point_idx],
                         &p_i,
                         global_point_ijk,
                         v_i,
                     ) && levelset_grid[flat_point_idx] > surface_threshold
+                        && (old_value <= surface_threshold || old_value == R::zero())
                     {
                         for c in mc_grid
                             .cells_adjacent_to_point(&mc_grid.get_point_neighborhood(&local_point))
