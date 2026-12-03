@@ -356,3 +356,24 @@ mod tests_from_files {
         );
     }
 }
+
+#[test]
+fn test_flat_neighborhood_list_accessors() {
+    let lists = vec![vec![1, 2], vec![], vec![0]];
+    let nl = FlatNeighborhoodList {
+        offsets: vec![0, 2, 2, 3],
+        neighbors: vec![1, 2, 0],
+    };
+
+    assert_eq!(nl.len(), 3);
+    assert!(!nl.is_empty());
+    assert!(FlatNeighborhoodList::default().is_empty());
+    assert_eq!(nl.neighbors(0), &[1, 2]);
+    assert_eq!(&nl[2], &[0]);
+    assert_eq!(nl.get_neighbors(1), Some(&[][..]));
+    assert_eq!(nl.get_neighbors(3), None);
+    assert_eq!(nl.iter().len(), 3);
+    assert_eq!(nl.iter().collect::<Vec<_>>(), [&[1, 2][..], &[], &[0]]);
+    assert_eq!(nl.to_vec_vec(), lists);
+    assert_eq!(NeighborhoodList::neighbors(&nl, 0), &[1, 2]);
+}

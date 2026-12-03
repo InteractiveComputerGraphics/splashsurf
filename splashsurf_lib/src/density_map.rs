@@ -249,13 +249,13 @@ pub fn compute_weighted_neighbor_counts<R: Real>(
 
 /// Computes the densities (and optionally the weighted neighbor counts) of all particles selected by the filter from the squared distances to their neighbors
 ///
-/// The squared distances of the neighbors of particle `i` are `squared_distances[neighbor_ptr[i]..neighbor_ptr[i + 1]]`
+/// The squared distances of the neighbors of particle `i` are `squared_distances[offsets[i]..offsets[i + 1]]`
 /// (as computed by the neighborhood search). If they are bitwise identical to `(x_j - x_i).norm_squared()` and in the
 /// order of the neighborhood lists, the densities are identical to [`sequential_compute_particle_densities_filtered`]
 /// and the weighted neighbor counts are identical to [`compute_weighted_neighbor_counts`] (see
 /// [`weighted_neighbor_count_contribution`]).
 pub(crate) fn sequential_compute_particle_densities_from_squared_distances_filtered<R: Real>(
-    neighbor_ptr: &[usize],
+    offsets: &[usize],
     squared_distances: &[R],
     compact_support_radius: R,
     particle_rest_mass: R,
@@ -263,7 +263,7 @@ pub(crate) fn sequential_compute_particle_densities_from_squared_distances_filte
     weighted_neighbor_counts: Option<&mut Vec<R>>,
     filter: impl Fn(usize) -> bool,
 ) {
-    let num_particles = neighbor_ptr.len() - 1;
+    let num_particles = offsets.len() - 1;
     init_density_storage(particle_densities, num_particles);
 
     let kernel = CubicSplineKernel::new(compact_support_radius);
@@ -277,7 +277,7 @@ pub(crate) fn sequential_compute_particle_densities_from_squared_distances_filte
         for i in (0..num_particles).filter(|&i| filter(i)) {
             let mut density = self_contribution;
             let mut weighted_neighbor_count = R::zero();
-            for &squared_distance in &squared_distances[neighbor_ptr[i]..neighbor_ptr[i + 1]] {
+            for &squared_distance in &squared_distances[offsets[i]..offsets[i + 1]] {
                 density += kernel.evaluate(squared_distance.sqrt());
                 weighted_neighbor_count +=
                     weighted_neighbor_count_contribution(squared_distance, squared_support);
@@ -289,7 +289,7 @@ pub(crate) fn sequential_compute_particle_densities_from_squared_distances_filte
         profile!("sequential_compute_particle_densities_filtered");
         for i in (0..num_particles).filter(|&i| filter(i)) {
             let mut density = self_contribution;
-            for &squared_distance in &squared_distances[neighbor_ptr[i]..neighbor_ptr[i + 1]] {
+            for &squared_distance in &squared_distances[offsets[i]..offsets[i + 1]] {
                 density += kernel.evaluate(squared_distance.sqrt());
             }
             particle_densities[i] = density * particle_rest_mass;

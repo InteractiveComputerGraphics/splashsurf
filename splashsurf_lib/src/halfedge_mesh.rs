@@ -553,15 +553,15 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         let half_edges = &self.half_edges;
 
         // Offsets of the lists (exclusive prefix sum of their lengths)
-        let mut neighbor_ptr = Vec::with_capacity(vertices.len() + 1);
-        neighbor_ptr.push(0);
-        neighbor_ptr.par_extend(
+        let mut offsets = Vec::with_capacity(vertices.len() + 1);
+        offsets.push(0);
+        offsets.par_extend(
             vertices
                 .par_iter()
                 .map(|&v| vertex_map.slots[v].len as usize),
         );
         let mut n = 0;
-        for ptr in neighbor_ptr.iter_mut() {
+        for ptr in offsets.iter_mut() {
             n += *ptr;
             *ptr = n;
         }
@@ -571,17 +571,17 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             let neighbors = UnsafeSlice::new(&mut neighbors);
             vertices.par_iter().enumerate().for_each(|(i, &v)| {
                 for (j, &he) in vertex_map.get(v).iter().enumerate() {
-                    // SAFETY: the ranges `neighbor_ptr[i]..neighbor_ptr[i + 1]` of the vertices are disjoint
+                    // SAFETY: the ranges `offsets[i]..offsets[i + 1]` of the vertices are disjoint
                     // and within bounds (prefix sum of the lengths of the lists)
                     unsafe {
-                        *neighbors.get_mut_unchecked(neighbor_ptr[i] + j) =
+                        *neighbors.get_mut_unchecked(offsets[i] + j) =
                             new_vertex_index(half_edges[he as usize].to as usize);
                     }
                 }
             });
         }
 
-        VertexVertexConnectivity::from_offsets_and_neighbors(neighbor_ptr, neighbors)
+        VertexVertexConnectivity::from_offsets_and_neighbors(offsets, neighbors)
     }
 }
 
