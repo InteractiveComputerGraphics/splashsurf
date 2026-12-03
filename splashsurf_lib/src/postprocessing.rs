@@ -12,6 +12,7 @@ use crate::{Index, MapType, Real, SetType, profile};
 use log::{debug, info, warn};
 use nalgebra::Vector3;
 use rayon::prelude::*;
+use std::ops::IndexMut;
 
 /// Laplacian Smoothing with feature weights
 ///
@@ -249,7 +250,6 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
                 par_true_indices(&is_candidate)
             };
 
-            let vertex_sum_count = UnsafeSlice::new(&mut vertex_sum_count);
             let mut collapse_count = 0;
 
             let blocks = blocks.filter(|b| candidates.len() >= b.min_candidates);
@@ -264,35 +264,40 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
                     let (size, margin) = (blocks.block_size, blocks.margin);
                     let mut deferred = Vec::new();
                     for phase in phases {
-                        // SAFETY: a block only accesses mesh elements owned by vertices in its extended
-                        // region (checked by `in_region` before modifying the mesh), the extended regions of
+                        // SAFETY: a block only accesses mesh elements and vertex sum counts owned by vertices in
+                        // its extended region (checked by `in_region` before modifying the mesh), the extended regions of
                         // the blocks of a phase are disjoint (they are at least one block apart)
                         let results = unsafe {
-                            mesh.parallel_collapses(&phase, |block, view| {
-                                let lower = block.block.map(|b| b * size);
-                                let in_region = |v: usize| {
-                                    let p = grid_point_coords[v];
-                                    (0..3).all(|a| {
-                                        p[a] + margin >= lower[a] && p[a] < lower[a] + size + margin
-                                    })
-                                };
-                                let mut vertex_buffer = Vec::new();
-                                let mut deferred = Vec::new();
-                                let mut count = 0;
-                                for &v0 in &sorted_candidates[block.candidates.clone()] {
-                                    match displacement.process_candidate(
-                                        view,
-                                        v0 as usize,
-                                        &vertex_sum_count,
-                                        &mut vertex_buffer,
-                                        Some(in_region),
-                                    ) {
-                                        Some(n) => count += n,
-                                        None => deferred.push(v0),
+                            mesh.parallel_collapses(
+                                &mut vertex_sum_count,
+                                &phase,
+                                |block, view, vertex_sum_count| {
+                                    let lower = block.block.map(|b| b * size);
+                                    let in_region = |v: usize| {
+                                        let p = grid_point_coords[v];
+                                        (0..3).all(|a| {
+                                            p[a] + margin >= lower[a]
+                                                && p[a] < lower[a] + size + margin
+                                        })
+                                    };
+                                    let mut vertex_buffer = Vec::new();
+                                    let mut deferred = Vec::new();
+                                    let mut count = 0;
+                                    for &v0 in &sorted_candidates[block.candidates.clone()] {
+                                        match displacement.process_candidate(
+                                            view,
+                                            v0 as usize,
+                                            vertex_sum_count,
+                                            &mut vertex_buffer,
+                                            Some(in_region),
+                                        ) {
+                                            Some(n) => count += n,
+                                            None => deferred.push(v0),
+                                        }
                                     }
-                                }
-                                (count, deferred)
-                            })
+                                    (count, deferred)
+                                },
+                            )
                         };
                         for (count, block_deferred) in results {
                             collapse_count += count;
@@ -321,7 +326,7 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
                         .process_candidate(
                             &mut mesh,
                             v0 as usize,
-                            &vertex_sum_count,
+                            &mut vertex_sum_count,
                             &mut vertex_buffer,
                             None::<fn(usize) -> bool>,
                         )
@@ -617,7 +622,7 @@ impl<I: Index, R: Real> Displacement<'_, I, R> {
         &self,
         mesh: &mut M,
         v0: usize,
-        vertex_sum_count: &UnsafeSlice<usize>,
+        vertex_sum_count: &mut impl IndexMut<usize, Output = usize>,
         vertex_buffer: &mut Vec<usize>,
         region: Option<impl Fn(usize) -> bool>,
     ) -> Option<usize> {
@@ -686,21 +691,14 @@ impl<I: Index, R: Real> Displacement<'_, I, R> {
                 let pos_v0 = mesh.vertex(v0);
                 let pos_v1 = mesh.vertex(v1);
 
-                // SAFETY: `v0` and `v1` are in the region, which is only accessed by this thread
-                let (n0, n1) = unsafe {
-                    (
-                        *vertex_sum_count.get_unchecked(v0),
-                        *vertex_sum_count.get_unchecked(v1),
-                    )
-                };
+                let (n0, n1) = (vertex_sum_count[v0], vertex_sum_count[v1]);
 
                 let n_new = n0 + n1;
                 let pos_new = (pos_v0.scale(R::from_usize(n0).unwrap())
                     + pos_v1.scale(R::from_usize(n1).unwrap()))
                 .unscale(R::from_usize(n_new).unwrap());
 
-                // SAFETY: as above
-                unsafe { *vertex_sum_count.get_mut_unchecked(v0) = n_new };
+                vertex_sum_count[v0] = n_new;
                 mesh.set_vertex(v0, pos_new);
             }
         }

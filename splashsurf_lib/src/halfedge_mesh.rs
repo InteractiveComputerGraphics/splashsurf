@@ -4,11 +4,13 @@
 
 use crate::mesh::{Mesh3d, TriMesh3d, TriMesh3dExt, VertexVertexConnectivity};
 use crate::utils::{
-    UnsafeSlice, par_compacted_indices, par_filter_indexed, par_filter_map_indices,
+    UnsafeSlice, exclusive_prefix_sum, par_compacted_indices, par_filter_indexed,
+    par_filter_map_indices,
 };
 use crate::{Real, profile};
 use nalgebra::{Scalar, Vector3};
 use rayon::prelude::*;
+use std::ops::{Index, IndexMut};
 use thiserror::Error as ThisError;
 
 impl<R: Real> TriMesh3dExt<R> for HalfEdgeTriMesh<R> {
@@ -1164,24 +1166,63 @@ impl<R: Real> CollapseAccess<R> for BlockCollapseView<'_, '_, R> {
     }
 }
 
+/// Additional per vertex data of a mesh for concurrent collapses in disjoint regions (see [`BlockCollapseView`])
+///
+/// The data of a vertex is owned by the vertex: it may only be accessed by the view of the region that
+/// owns the vertex. All accesses are bounds checked.
+pub(crate) struct BlockVertexData<'s, 'a, D> {
+    data: &'s UnsafeSlice<'a, D>,
+}
+
+impl<D> Index<usize> for BlockVertexData<'_, '_, D> {
+    type Output = D;
+    #[inline(always)]
+    fn index(&self, v: usize) -> &D {
+        assert!(v < self.data.len());
+        // SAFETY: in bounds, the caller of `parallel_collapses` ensures that the vertex is only accessed by this view
+        unsafe { self.data.get_unchecked(v) }
+    }
+}
+
+impl<D> IndexMut<usize> for BlockVertexData<'_, '_, D> {
+    #[inline(always)]
+    fn index_mut(&mut self, v: usize) -> &mut D {
+        assert!(v < self.data.len());
+        // SAFETY: as above, `&mut self` ensures that this view holds no other reference to the data
+        unsafe { self.data.get_mut_unchecked(v) }
+    }
+}
+
 impl<R: Real> HalfEdgeTriMesh<R> {
     /// Performs collapses concurrently in disjoint regions of the mesh, returns the results of all regions (in the given order)
     ///
-    /// For every region, `f` is called with a [`BlockCollapseView`] of the mesh, possibly at the same
-    /// time as for other regions. The function may read and modify the mesh through the view. The
-    /// result of the mesh is deterministic if `f` is deterministic and if each call only accesses
-    /// elements of the mesh that are owned by vertices of a vertex set that is disjoint to the vertex
-    /// sets of all other calls. A half-edge is owned by its start vertex and a triangle by its vertices.
+    /// For every region, `f` is called with a [`BlockCollapseView`] of the mesh and a view of the
+    /// additional per vertex data `vertex_data`, possibly at the same time as for other regions. The
+    /// function may read and modify the mesh and the per vertex data through the views. The result is
+    /// deterministic if `f` is deterministic and if each call only accesses elements of the mesh and per
+    /// vertex data that are owned by vertices of a vertex set that is disjoint to the vertex sets of all
+    /// other calls. A half-edge is owned by its start vertex and a triangle by its vertices.
     ///
     /// # Safety
-    /// Accessing elements of the mesh that are owned by vertices of another region is a data race and
-    /// therefore undefined behavior. The collapse methods of [`CollapseAccess`] access the elements owned
-    /// by the closed one-rings of the two vertices of the collapsed half-edge.
-    pub(crate) unsafe fn parallel_collapses<T: Send, B: Sync>(
+    /// Accessing elements of the mesh or per vertex data that are owned by vertices of another region is a
+    /// data race and therefore undefined behavior. The collapse methods of [`CollapseAccess`] access the
+    /// elements owned by the closed one-rings of the two vertices of the collapsed half-edge.
+    ///
+    /// # Panics
+    /// Panics if the length of `vertex_data` is not the number of vertices of the mesh.
+    pub(crate) unsafe fn parallel_collapses<T: Send, B: Sync, D: Send + Sync>(
         &mut self,
+        vertex_data: &mut [D],
         regions: &[B],
-        f: impl Fn(&B, &mut BlockCollapseView<R>) -> T + Sync,
+        f: impl Fn(&B, &mut BlockCollapseView<R>, &mut BlockVertexData<D>) -> T + Sync,
     ) -> Vec<T> {
+        assert_eq!(
+            vertex_data.len(),
+            self.vertices.len(),
+            "there has to be one per vertex data entry per vertex"
+        );
+        let vertex_data = UnsafeSlice::new(vertex_data);
+
         self.removed_vertices.ensure_len(self.vertices.len());
         self.removed_triangles.ensure_len(self.triangles.len());
         self.removed_half_edges.ensure_len(self.half_edges.len());
@@ -1207,7 +1248,8 @@ impl<R: Real> HalfEdgeTriMesh<R> {
                         local_slot_vertices: Vec::new(),
                         collapse_buffer: Vec::new(),
                     };
-                    let result = f(region, &mut view);
+                    let mut vertex_data = BlockVertexData { data: &vertex_data };
+                    let result = f(region, &mut view, &mut vertex_data);
                     (result, view.local, view.local_slot_vertices)
                 })
                 .collect()
@@ -1602,18 +1644,6 @@ fn closed_mesh_half_edges_parallel(
     };
 
     Some((half_edges, vertex_half_edge_map))
-}
-
-/// Returns the exclusive prefix sum of the given values
-fn exclusive_prefix_sum(values: &[usize]) -> Vec<usize> {
-    values
-        .iter()
-        .scan(0, |acc, &v| {
-            let offset = *acc;
-            *acc += v;
-            Some(offset)
-        })
-        .collect()
 }
 
 #[test]

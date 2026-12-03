@@ -48,7 +48,8 @@ use crate::uniform_grid::{
     EdgeIndex, GridConstructionError, PointIndex, UniformCartesianCubeGrid3d,
 };
 use crate::utils::{
-    self, UnsafeSlice, try_cast_mut, try_cast_ref, try_cast_slice, try_cast_slice_mut,
+    self, UnsafeSlice, reserve_total, try_cast_mut, try_cast_ref, try_cast_slice,
+    try_cast_slice_mut,
 };
 use crate::{
     Aabb3d, MapType, Parameters, RealConvert, SpatialDecomposition, SurfaceReconstruction, kernel,
@@ -2955,13 +2956,6 @@ pub(crate) mod debug {
 /// Performs integer division and rounds the result up if there is a remainder
 fn int_ceil_div<T: Integer + Copy>(numerator: T, denominator: T) -> T {
     numerator / denominator + (numerator % denominator).min(T::one())
-}
-
-/// Ensures that at least the specified total capacity is reserved for the given vector
-fn reserve_total<T>(vec: &mut Vec<T>, total_capacity: usize) {
-    if total_capacity > vec.capacity() {
-        vec.reserve(total_capacity - vec.capacity());
-    }
 }
 
 /// Gathers particle related data from global storage to subdomain storage

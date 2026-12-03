@@ -91,6 +91,18 @@ impl<'a, T> UnsafeSlice<'a, T> {
     }
 }
 
+/// Returns the exclusive prefix sum of the given values
+pub(crate) fn exclusive_prefix_sum(values: &[usize]) -> Vec<usize> {
+    values
+        .iter()
+        .scan(0, |acc, &v| {
+            let offset = *acc;
+            *acc += v;
+            Some(offset)
+        })
+        .collect()
+}
+
 /// Minimum number of items per chunk for [`par_num_chunks`]
 const MIN_PAR_CHUNK_SIZE: usize = 1 << 14;
 
@@ -189,14 +201,7 @@ pub(crate) fn par_compacted_indices(
     keep: impl Fn(usize) -> bool + Sync,
 ) -> (Vec<usize>, usize) {
     let chunk_counts = par_count_kept_per_chunk(n, &keep);
-    let chunk_offsets = chunk_counts
-        .iter()
-        .scan(0, |acc, &c| {
-            let offset = *acc;
-            *acc += c;
-            Some(offset)
-        })
-        .collect::<Vec<_>>();
+    let chunk_offsets = exclusive_prefix_sum(&chunk_counts);
 
     let mut new_indices = vec![0; n];
     new_indices
