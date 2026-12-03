@@ -91,6 +91,20 @@ impl<'a, T> UnsafeSlice<'a, T> {
     }
 }
 
+/// Minimum number of items per chunk for [`par_num_chunks`]
+const MIN_PAR_CHUNK_SIZE: usize = 1 << 14;
+
+/// Returns the number of chunks to split `num_items` into for parallel processing
+///
+/// Uses `chunks_per_thread` chunks per thread of the current rayon thread pool (for load balancing), but
+/// fewer chunks if they would get smaller than [`MIN_PAR_CHUNK_SIZE`] items, and at least one chunk.
+/// See [`ChunkSize`] for a chunking that is configurable by a [`ParallelPolicy`].
+pub(crate) fn par_num_chunks(num_items: usize, chunks_per_thread: usize) -> usize {
+    (rayon::current_num_threads() * chunks_per_thread)
+        .min(num_items.div_ceil(MIN_PAR_CHUNK_SIZE))
+        .max(1)
+}
+
 /// Chunk size used by the parallel compaction helpers
 const COMPACTION_CHUNK_SIZE: usize = 1 << 16;
 
@@ -262,6 +276,9 @@ impl Default for ParallelPolicy {
     }
 }
 
+/// Chunking of items for parallel processing according to a [`ParallelPolicy`]
+///
+/// See [`par_num_chunks`] for a simpler chunking with a fixed minimum chunk size.
 pub(crate) struct ChunkSize {
     pub num_items: usize,
     pub num_chunks: usize,

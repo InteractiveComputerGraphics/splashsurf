@@ -2,7 +2,7 @@
 
 use crate::kernel::SymmetricKernel3d;
 use crate::profile;
-use crate::utils::{UnsafeSlice, par_filter_map_indices};
+use crate::utils::{self, UnsafeSlice, par_filter_map_indices};
 use crate::{Aabb3d, Real};
 use crate::{ThreadSafe, kernel};
 use nalgebra::{SVector, Unit, Vector3};
@@ -376,7 +376,9 @@ impl<R: Real> SortedCellGrid<R> {
         // Index of the non-empty cells per column to avoid searching all cells, only built if the
         // number of columns is not excessive compared to the number of particles
         let n_columns = (n_cells[0] * n_cells[1]) as usize;
-        let column_starts = if n_columns <= 8 * particle_positions.len() + (1 << 16)
+        let column_starts = if n_columns
+            <= COLUMN_INDEX_BASE_MAX_COLUMNS
+                + COLUMN_INDEX_MAX_COLUMNS_PER_PARTICLE * particle_positions.len()
             && cell_keys.len() < u32::MAX as usize
         {
             // Number of non-empty cells in all previous columns (cells of a column are contiguous)
@@ -528,6 +530,12 @@ const SORT_MAX_BUCKET_BITS: u32 = 12;
 /// Buckets with more particles than this are sorted and gathered in parallel
 const SORT_LARGE_BUCKET_SIZE: usize = 1 << 16;
 
+/// The column index of the cell grid is only built if the grid has at most [`COLUMN_INDEX_BASE_MAX_COLUMNS`]
+/// plus this number of columns per particle, otherwise its memory and construction time are excessive
+const COLUMN_INDEX_MAX_COLUMNS_PER_PARTICLE: usize = 8;
+/// Number of columns for which the column index of the cell grid is always built (independent of the number of particles)
+const COLUMN_INDEX_BASE_MAX_COLUMNS: usize = 1 << 16;
+
 impl<R: Real> SortedParticles<R> {
     /// Sorts all particles at once by their cell key and index
     fn sort_globally(
@@ -618,9 +626,7 @@ impl<R: Real> SortedParticles<R> {
         let index_mask = u64::MAX >> (u64::BITS - num_index_bits);
 
         // Count the particles per bucket in each chunk of particles
-        let num_chunks = (rayon::current_num_threads() * 4)
-            .min(n.div_ceil(1 << 14))
-            .max(1);
+        let num_chunks = utils::par_num_chunks(n, 4);
         let chunk_size = n.div_ceil(num_chunks);
         let chunk_counts: Vec<Vec<usize>> = particle_positions
             .par_chunks(chunk_size)
