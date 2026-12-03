@@ -162,6 +162,10 @@ pub struct GridDecompositionParameters {
     pub auto_disable: bool,
 }
 
+/// With [`GridDecompositionParameters::auto_disable`], the subdomain grid is only used if the domain is larger than
+/// this factor times the subdomain size along any axis
+const AUTO_DISABLE_SUBDOMAIN_MARGIN_FACTOR: f64 = 1.2;
+
 impl Default for GridDecompositionParameters {
     fn default() -> Self {
         Self {
@@ -468,7 +472,7 @@ pub fn reconstruct_surface_inplace<I: Index, R: Real>(
     match &parameters.spatial_decomposition {
         SpatialDecomposition::UniformGrid(p) => {
             let use_decomposition = if p.auto_disable {
-                // Enable spatial decomposition if the domain has more cubes than the subdomain size + 20% margin
+                // Enable spatial decomposition if the domain has more cubes than the subdomain size + margin
                 let max_cubes = output_surface
                     .grid
                     .cells_per_dim()
@@ -476,13 +480,22 @@ pub fn reconstruct_surface_inplace<I: Index, R: Real>(
                     .copied()
                     .max()
                     .unwrap_or(I::one());
-                let subdomain_cubes_with_margin =
-                    (1.2 * p.subdomain_num_cubes_per_dim as f64) as u32;
+                let subdomain_cubes_with_margin = (AUTO_DISABLE_SUBDOMAIN_MARGIN_FACTOR
+                    * p.subdomain_num_cubes_per_dim as f64)
+                    as u32;
                 let use_decomposition =
                     max_cubes.to_u32().unwrap_or(u32::MAX) > subdomain_cubes_with_margin;
                 info!(
-                    "Enabling decomposition: {}. Max domain extent ({}) > cubes per subdomain + 20% ({})",
-                    use_decomposition, max_cubes, subdomain_cubes_with_margin
+                    "{} subdomain grid: max domain extent ({}) {} cubes per subdomain + {}% ({}).",
+                    if use_decomposition {
+                        "Using"
+                    } else {
+                        "Automatically disabling"
+                    },
+                    max_cubes,
+                    if use_decomposition { ">" } else { "<=" },
+                    ((AUTO_DISABLE_SUBDOMAIN_MARGIN_FACTOR - 1.0) * 100.0).round(),
+                    subdomain_cubes_with_margin
                 );
                 use_decomposition
             } else {

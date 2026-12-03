@@ -2,6 +2,26 @@
 //!
 //! Note that we do not guarantee API stability of these functions, they are only exposed for
 //! testing and benchmarking purposes.
+//!
+//! # Consistency at subdomain boundaries
+//!
+//! The subdomains are reconstructed independently and in parallel without any synchronization. Their
+//! surface patches can only be stitched together if neighboring subdomains agree exactly on everything
+//! on their common boundary. This is ensured by computing all boundary values in both subdomains with
+//! bit-identical floating point operations:
+//! - Every particle gets its density from the subdomain that owns it (as a non-ghost particle), all other
+//!   subdomains use this global value for their ghost particles
+//!   (`compute_global_densities_and_neighbors`).
+//! - Grid point coordinates are always computed from global grid point indices on the global marching
+//!   cubes grid (`local_to_global_point_ijk`) and never from the local subdomain grid.
+//! - The level-set values at a grid point are accumulated with the same operations in the same order by
+//!   dense and sparse subdomains (see `density_grid_loop_sparse_auto`), with or without SIMD.
+//! - Vertices on the boundary are interpolated on the global coordinates of their edge and identified by
+//!   the subdomain where their edge lies on the min boundary (`globalize_local_edge`), so that the
+//!   stitching can deduplicate them (`stitching`).
+//!
+//! The tests `test_boundary_vertices_identical_*` and `test_sparse_level_set_identical_to_dense` check
+//! these properties.
 
 use anyhow::{Context, anyhow};
 use itertools::Itertools;
@@ -27,7 +47,9 @@ use crate::topology::Direction;
 use crate::uniform_grid::{
     EdgeIndex, GridConstructionError, PointIndex, UniformCartesianCubeGrid3d,
 };
-use crate::utils::{UnsafeSlice, try_cast_mut, try_cast_ref, try_cast_slice, try_cast_slice_mut};
+use crate::utils::{
+    self, UnsafeSlice, try_cast_mut, try_cast_ref, try_cast_slice, try_cast_slice_mut,
+};
 use crate::{
     Aabb3d, MapType, Parameters, RealConvert, SpatialDecomposition, SurfaceReconstruction, kernel,
     new_map, new_parallel_map, profile,
@@ -37,6 +59,16 @@ use crate::{Index, Real};
 // TODO: Implement single-threaded processing
 
 type GlobalIndex = i64;
+
+/// Factor to enlarge the ghost particle margin and the squared compact support radius of the level-set
+/// evaluation (i.e. by about 0.5% of the radius), so that no particles or grid points exactly on the
+/// boundary of the kernel support are missed
+const SUPPORT_MARGIN_FACTOR: f64 = 1.01;
+/// Subdomains with at most `1 / SPARSE_LIMIT_DIVISOR` (i.e. 5%) of the particles of the largest subdomain are
+/// processed as sparse subdomains
+const SPARSE_LIMIT_DIVISOR: usize = 20;
+/// Subdomains with at most this number of particles are always processed as sparse subdomains
+const SPARSE_LIMIT_MIN_PARTICLES: usize = 100;
 
 pub(crate) struct ParametersSubdomainGrid<I: Index, R: Real> {
     /// SPH particle radius (in simulation units)
@@ -143,7 +175,7 @@ pub(crate) fn initialize_parameters<I: Index, R: Real>(
     let particle_rest_mass = particle_rest_volume * particle_rest_density;
 
     let ghost_particle_margin =
-        (compact_support_radius / cube_size).ceil() * cube_size * 1.01.convert();
+        (compact_support_radius / cube_size).ceil() * cube_size * SUPPORT_MARGIN_FACTOR.convert();
 
     // Compute information of ghost margin volume for debugging
     {
@@ -279,7 +311,7 @@ pub(crate) fn extract_narrow_band<I: Index, R: Real>(
     let compact_support_radius = parameters.compact_support_radius;
     let ghost_particle_margin = (compact_support_radius / parameters.cube_size).ceil()
         * parameters.cube_size
-        * 1.01.convert();
+        * SUPPORT_MARGIN_FACTOR.convert();
 
     // AABB of the particles
     let aabb = {
@@ -394,9 +426,7 @@ pub(crate) fn decomposition<
         .cells_per_dim()
         .iter()
         .try_fold(1_usize, |acc, n| acc.checked_mul(n.to_usize()?));
-    let num_chunks = (rayon::current_num_threads() * 2)
-        .min(particles.len().div_ceil(1 << 14))
-        .max(1);
+    let num_chunks = utils::par_num_chunks(particles.len(), 2);
 
     match num_subdomains {
         Some(num_subdomains)
@@ -977,6 +1007,8 @@ fn particle_influence_aabb<I: Index, R: Real>(
 }
 
 /// Converts a local (subdomain) grid point index to a global grid point index
+///
+/// Coordinates of grid points have to be computed from the global index, see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries).
 fn local_to_global_point_ijk<I: Index>(
     local_point_ijk: [I; 3],
     subdomain_ijk: [I; 3],
@@ -1667,6 +1699,7 @@ pub fn density_grid_loop_sparse<I: Index, R: Real, K: SymmetricKernel3d<R>>(
 /// [`density_grid_loop_auto`]: the same SIMD kernel, coordinate and distance computations and the same
 /// (fused or non-fused) accumulation. If no SIMD support is detected, this is equivalent to
 /// [`density_grid_loop_sparse`] (just like [`density_grid_loop_auto`] falls back to [`density_grid_loop_scalar`]).
+/// See also [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries).
 pub(crate) fn density_grid_loop_sparse_auto(
     levelset_grid: &mut [f32],
     index_cache: &mut Vec<i64>,
@@ -1854,7 +1887,7 @@ struct SubdomainWorkspace<I: Index, R: Real> {
 /// Returns a unique identifier for an edge of a subdomain that is used for the stitching
 ///
 /// Edges on the max boundary of a subdomain are translated to the neighboring subdomain where they lie on
-/// the min boundary, so that both subdomains identify the edge in the same way.
+/// the min boundary, so that both subdomains identify the edge in the same way (see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries)).
 fn globalize_local_edge<I: Index, R: Real>(
     mc_grid: &UniformCartesianCubeGrid3d<I, R>,
     subdomain_grid: &UniformCartesianCubeGrid3d<I, R>,
@@ -2141,8 +2174,8 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
     profile!(parent, "reconstruction");
 
     let squared_support = parameters.compact_support_radius * parameters.compact_support_radius;
-    // Add 1% so that we don't exclude grid points that are just on the kernel boundary
-    let squared_support_with_margin = squared_support * 1.01.convert();
+    // Add a margin so that we don't exclude grid points that are just on the kernel boundary
+    let squared_support_with_margin = squared_support * SUPPORT_MARGIN_FACTOR.convert();
     // Compute radial distance in terms of grid points we have to evaluate for each particle
     let cube_radius = I::from((parameters.compact_support_radius / parameters.cube_size).ceil())
         .expect("kernel radius in cubes has to fit in index type");
@@ -2165,8 +2198,8 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
         .unwrap_or(0);
     info!("Largest subdomain has {} particles.", max_particles);
 
-    // Maximum number of particles such that a subdomain will be considered "sparse" (5% of max)
-    let sparse_limit = (max_particles / (100 / 5)).max(100);
+    // Maximum number of particles such that a subdomain will be considered "sparse"
+    let sparse_limit = (max_particles / SPARSE_LIMIT_DIVISOR).max(SPARSE_LIMIT_MIN_PARTICLES);
     info!(
         "Subdomains with {} or less particles will be considered sparse.",
         sparse_limit
@@ -3029,7 +3062,7 @@ mod tests {
 
     /// Reconstructs the surface patches of random particles with small subdomains and checks that all
     /// subdomains sharing a boundary vertex compute bit-identical positions for it, so that the stitched
-    /// mesh does not depend on which copy of the vertex is kept
+    /// mesh does not depend on which copy of the vertex is kept (see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries))
     fn check_boundary_vertices_identical<R: Real>(enable_simd: bool) {
         let particle_radius = R::from_f64(0.025).unwrap();
         let mut state = 4321_u64;
@@ -3135,6 +3168,7 @@ mod tests {
 
     /// The sparse level-set evaluation has to produce bit-identical values to the dense evaluation
     /// (with SIMD if supported), so that neighboring dense and sparse subdomains agree on their boundary
+    /// (see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries))
     #[test]
     fn test_sparse_level_set_identical_to_dense() {
         let particle_radius = 0.011_f32;
