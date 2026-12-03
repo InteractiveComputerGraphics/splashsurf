@@ -344,6 +344,7 @@ impl ChunkSize {
     }
 }
 
+/// SIMD instruction set extensions for which this crate has specialized implementations
 #[allow(dead_code)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SimdFeatures {
@@ -351,7 +352,7 @@ pub(crate) enum SimdFeatures {
     Neon,
 }
 
-/// Returns the SIMD
+/// Returns the SIMD instruction set extensions supported by the CPU (detected at runtime) that are used by this crate
 pub(crate) fn detect_simd_support() -> Option<SimdFeatures> {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
