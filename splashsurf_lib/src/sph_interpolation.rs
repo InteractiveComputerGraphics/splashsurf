@@ -622,7 +622,7 @@ impl<R: Real> SortedParticles<R> {
             .min(n.div_ceil(1 << 14))
             .max(1);
         let chunk_size = n.div_ceil(num_chunks);
-        let mut chunk_offsets: Vec<Vec<usize>> = particle_positions
+        let chunk_counts: Vec<Vec<usize>> = particle_positions
             .par_chunks(chunk_size)
             .map(|chunk| {
                 let mut counts = vec![0_usize; num_buckets];
@@ -633,19 +633,20 @@ impl<R: Real> SortedParticles<R> {
             })
             .collect();
 
-        // Turn the counts into the offsets where each chunk writes its particles of each bucket
+        // Turn the counts into the half-open ranges `next..end` (stored as `[next, end]`) where each chunk writes its particles of each bucket
         let mut bucket_starts = Vec::with_capacity(num_buckets + 1);
+        let mut chunk_ranges = vec![vec![[0_usize; 2]; num_buckets]; chunk_counts.len()];
         let mut offset = 0;
         for b in 0..num_buckets {
             bucket_starts.push(offset);
-            for offsets in chunk_offsets.iter_mut() {
-                let count = offsets[b];
-                offsets[b] = offset;
-                offset += count;
+            for (counts, ranges) in chunk_counts.iter().zip(chunk_ranges.iter_mut()) {
+                ranges[b] = [offset, offset + counts[b]];
+                offset += counts[b];
             }
         }
         bucket_starts.push(offset);
         assert_eq!(offset, n);
+        drop(chunk_counts);
 
         // Distribute the particles to the buckets as (local cell key, index) packed into an integer
         let mut packed = Vec::<u64>::with_capacity(n);
@@ -653,21 +654,28 @@ impl<R: Real> SortedParticles<R> {
             let packed_out = UnsafeSlice::new(&mut packed.spare_capacity_mut()[..n]);
             particle_positions
                 .par_chunks(chunk_size)
-                .zip(chunk_offsets.par_iter_mut())
+                .zip(chunk_ranges.par_iter_mut())
                 .enumerate()
-                .for_each(|(chunk, (positions, offsets))| {
+                .for_each(|(chunk, (positions, ranges))| {
                     for (j, p) in positions.iter().enumerate() {
                         let i = chunk * chunk_size + j;
                         let key = cell_key(p);
-                        let offset = &mut offsets[(key >> shift) as usize];
-                        // SAFETY: The ranges of all chunks and buckets are disjoint and cover `0..n`
-                        unsafe { packed_out.get_mut_unchecked(*offset) }
+                        let [next, end] = &mut ranges[(key >> shift) as usize];
+                        assert!(*next < *end, "cell keys have to be deterministic");
+                        // SAFETY: The position is in the range of this chunk and bucket (checked above), the
+                        // ranges of all chunks and buckets are disjoint and cover `0..n`
+                        unsafe { packed_out.get_mut_unchecked(*next) }
                             .write(((key & local_key_mask) << num_index_bits) | i as u64);
-                        *offset += 1;
+                        *next += 1;
                     }
                 });
         }
-        // SAFETY: Every particle was written to exactly one position in `0..n` above
+        // Every chunk has to fill its ranges completely, so that every position in `0..n` was written
+        assert!(
+            chunk_ranges.iter().flatten().all(|[next, end]| next == end),
+            "cell keys have to be deterministic"
+        );
+        // SAFETY: Every particle was written to exactly one position in `0..n` above (checked above)
         unsafe { packed.set_len(n) };
 
         // Writes the particle data of the range `start..start + positions.len()` of a sorted bucket,
