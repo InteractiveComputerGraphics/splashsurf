@@ -214,6 +214,52 @@ impl CubicSplineKernelNeonF32 {
         vgetq_lane_f32::<0>(self.evaluate(vdupq_n_f32(r)))
     }
 
+    /// Returns `q = r / h` and the powers `v`, `v^2` and `v^3` of `v = max(1 - q, 0)` used by both branches of the kernel
+    #[target_feature(enable = "neon")]
+    fn normalized_distance_powers(
+        &self,
+        r: float32x4_t,
+    ) -> (float32x4_t, float32x4_t, float32x4_t, float32x4_t) {
+        use core::arch::aarch64::*;
+
+        // q = r / h, v = 1 - q
+        let q = vmulq_n_f32(r, self.compact_support_inv);
+        let v = vsubq_f32(vdupq_n_f32(1.0), q);
+        // Clamp v to [0, 1] to implicitly zero-out contributions with q > 1
+        let v = vmaxq_f32(v, vdupq_n_f32(0.0));
+
+        // Reuse v^2 and v^3 for both branches
+        let v2 = vmulq_f32(v, v);
+        let v3 = vmulq_f32(v2, v);
+        (q, v, v2, v3)
+    }
+
+    /// Returns whether [`Self::evaluate_outer`] returns exactly the same values as [`Self::evaluate`] for all radial distances of at least `r_min`
+    ///
+    /// This is the case if `r_min` is in the outer branch of the kernel (`q > 1/2`, where `evaluate` selects
+    /// the outer polynomial). The check uses the same rounded operations as `evaluate` to compute `q`, and the
+    /// rounded multiplication is monotonic. Therefore, every `r >= r_min` (e.g. a correctly rounded square
+    /// root of a squared distance that is at least as large as the one `r_min` was computed from) is in the
+    /// outer branch as well.
+    pub fn is_outer_branch(&self, r_min: f32) -> bool {
+        r_min * self.compact_support_inv > 0.5
+    }
+
+    /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
+    ///
+    /// Returns exactly the same values as [`Self::evaluate`] if all distances are in the outer branch (see
+    /// [`Self::is_outer_branch`]), but with fewer instructions.
+    ///
+    /// # Safety
+    /// The CPU has to support NEON (calling this function from code without these target features is `unsafe`).
+    #[target_feature(enable = "neon")]
+    pub fn evaluate_outer(&self, r: float32x4_t) -> float32x4_t {
+        use core::arch::aarch64::*;
+        let (_, _, _, v3) = self.normalized_distance_powers(r);
+        // 2*sigma*(1 - q)^3 = 2*sigma*v^3
+        vmulq_n_f32(v3, 2.0 * self.sigma)
+    }
+
     /// Evaluates the cubic spline kernel at the specified radial distances
     ///
     /// # Safety
@@ -222,19 +268,8 @@ impl CubicSplineKernelNeonF32 {
     pub fn evaluate(&self, r: float32x4_t) -> float32x4_t {
         use core::arch::aarch64::*;
 
-        let one = vdupq_n_f32(1.0);
         let half = vdupq_n_f32(0.5);
-        let zero = vdupq_n_f32(0.0);
-
-        // q = r / h, v = 1 - q
-        let q = vmulq_n_f32(r, self.compact_support_inv);
-        let v = vsubq_f32(one, q);
-        // Clamp v to [0, 1] to implicitly zero-out contributions with q > 1
-        let v = vmaxq_f32(v, zero);
-
-        // Reuse v^2 and v^3 for both branches
-        let v2 = vmulq_f32(v, v);
-        let v3 = vmulq_f32(v2, v);
+        let (q, v, v2, v3) = self.normalized_distance_powers(r);
 
         // Outer branch (0.5 < q <= 1.0): 2*sigma*(1 - q)^3 = 2*sigma*v^3
         let res_outer = vmulq_n_f32(v3, 2.0 * self.sigma);
@@ -330,6 +365,49 @@ fn test_cubic_spline_kernel_neon() {
                     tol
                 );
             }
+        }
+    }
+}
+
+/// Tests that the outer branch of the NEON kernel is bit-identical to the full kernel for all distances
+/// that are at least as large as one that passes `is_outer_branch`
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_cubic_spline_kernel_neon_outer_branch() {
+    use core::arch::aarch64::*;
+
+    for h in [0.025_f32, 0.044, 0.1, 1.0, 3.7] {
+        let neon = CubicSplineKernelNeonF32::new(h);
+        // The smallest distance passing the check (searched by stepping over adjacent floats around h/2)
+        let mut r_min = 0.5 * h;
+        while neon.is_outer_branch(r_min) {
+            r_min = f32::from_bits(r_min.to_bits() - 1);
+        }
+        while !neon.is_outer_branch(r_min) {
+            r_min = f32::from_bits(r_min.to_bits() + 1);
+        }
+
+        // Adjacent floats above `r_min` and an even sampling up to beyond the support radius
+        let rs = (0..64)
+            .map(|i| f32::from_bits(r_min.to_bits() + i))
+            .chain((0..=1100).map(|i| r_min + (1.1 * h - r_min) * i as f32 / 1100.0));
+        for r in rs {
+            assert!(
+                neon.is_outer_branch(r),
+                "check is not monotonic at r={r} (h={h})"
+            );
+            let (full, outer) = unsafe {
+                let v = vdupq_n_f32(r);
+                (
+                    vgetq_lane_f32::<0>(neon.evaluate(v)),
+                    vgetq_lane_f32::<0>(neon.evaluate_outer(v)),
+                )
+            };
+            assert_eq!(
+                full.to_bits(),
+                outer.to_bits(),
+                "outer branch differs at r={r} (h={h}): full {full}, outer {outer}"
+            );
         }
     }
 }
