@@ -205,6 +205,9 @@ impl CubicSplineKernelNeonF32 {
     }
 
     /// Evaluates the cubic spline kernel at a single radial distance with exactly the same operations (and rounding) as [`Self::evaluate`]
+    ///
+    /// # Safety
+    /// The CPU has to support NEON (calling this function from code without these target features is `unsafe`).
     #[target_feature(enable = "neon")]
     pub fn evaluate_single(&self, r: f32) -> f32 {
         use core::arch::aarch64::*;
@@ -212,6 +215,9 @@ impl CubicSplineKernelNeonF32 {
     }
 
     /// Evaluates the cubic spline kernel at the specified radial distances
+    ///
+    /// # Safety
+    /// The CPU has to support NEON (calling this function from code without these target features is `unsafe`).
     #[target_feature(enable = "neon")]
     pub fn evaluate(&self, r: float32x4_t) -> float32x4_t {
         use core::arch::aarch64::*;
@@ -350,6 +356,9 @@ impl CubicSplineKernelAvxF32 {
     }
 
     /// Evaluates the cubic spline kernel at a single radial distance with exactly the same operations (and rounding) as [`Self::evaluate`]
+    ///
+    /// # Safety
+    /// The CPU has to support AVX2 and FMA (calling this function from code without these target features is `unsafe`).
     #[target_feature(enable = "avx2,fma")]
     pub fn evaluate_single(&self, r: f32) -> f32 {
         #[cfg(target_arch = "x86")]
@@ -360,6 +369,9 @@ impl CubicSplineKernelAvxF32 {
     }
 
     /// Evaluates the cubic spline kernel at the specified radial distances
+    ///
+    /// # Safety
+    /// The CPU has to support AVX2 and FMA (calling this function from code without these target features is `unsafe`).
     #[target_feature(enable = "avx2,fma")]
     pub fn evaluate(&self, r: __m256) -> __m256 {
         #[cfg(target_arch = "x86")]

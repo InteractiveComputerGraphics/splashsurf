@@ -561,7 +561,10 @@ fn decomposition_dense<
                         let output = &outputs[subdomain_positions[subdomain] as usize];
                         let offset = offsets[subdomain] as usize;
                         assert!(offset < output.len());
-                        // SAFETY: The offset is in bounds and the ranges of the chunks are disjoint (checked below)
+                        // SAFETY: The offset is in bounds. The classification is deterministic (required by
+                        // the unsafe trait `ParticleToSubdomainClassifier`), so this chunk writes exactly the
+                        // range of each subdomain that it counted above, which is disjoint to the ranges of
+                        // all other chunks (also checked below).
                         unsafe { output.get_mut_unchecked(offset) }.write(particle_idx);
                         offsets[subdomain] += 1;
                     }
@@ -991,6 +994,20 @@ fn local_to_global_point_ijk<I: Index>(
     ]
 }
 
+/// Panics if a level-set grid has fewer values than a subdomain grid with the given number of points per dimension
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+fn assert_levelset_grid_len(len: usize, points_per_dim: &[i64; 3]) {
+    let num_points = points_per_dim
+        .iter()
+        .map(|&n| usize::try_from(n).expect("number of grid points has to be non-negative"))
+        .try_fold(1_usize, usize::checked_mul)
+        .expect("number of grid points has to fit into usize");
+    assert!(
+        len >= num_points,
+        "level-set grid has {len} values but the subdomain grid has {num_points} points"
+    );
+}
+
 /// Auto-dispatching density grid loop for f32/i64: chooses AVX2+FMA on x86, NEON on aarch64, otherwise scalar fallback
 pub fn density_grid_loop_auto<K: SymmetricKernel3d<f32>>(
     levelset_grid: &mut [f32],
@@ -1126,7 +1143,17 @@ pub fn density_grid_loop_scalar<I: Index, R: Real, K: SymmetricKernel3d<R>>(
     }
 }
 
-#[cfg(all(target_arch = "aarch64"))]
+/// NEON implementation of the dense level-set evaluation of a subdomain (see [`density_grid_loop_auto`])
+///
+/// Always evaluates the cubic spline kernel with the compact support radius of the given kernel.
+///
+/// # Safety
+/// The CPU has to support NEON. Calling this function from code without the `neon` target feature is
+/// `unsafe`, use [`density_grid_loop_auto`] for a safe dispatch.
+///
+/// # Panics
+/// Panics if the level-set grid has fewer values than the subdomain marching cubes grid has points.
+#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 pub fn density_grid_loop_neon<K: SymmetricKernel3d<f32>>(
     levelset_grid: &mut [f32],
@@ -1162,6 +1189,8 @@ pub fn density_grid_loop_neon<K: SymmetricKernel3d<f32>>(
     let mc_points = mc_grid.points_per_dim();
     let dim_y = mc_points[1] as usize;
     let dim_z = mc_points[2] as usize;
+    // The level-set values are accessed with unchecked vector loads and stores
+    assert_levelset_grid_len(levelset_grid.len(), mc_points);
 
     // Preload constants used inside the hot loops
     const K_OFFSETS_ARR: [u32; 4] = [0, 1, 2, 3];
@@ -1323,6 +1352,16 @@ pub fn density_grid_loop_neon<K: SymmetricKernel3d<f32>>(
     }
 }
 
+/// AVX2 and FMA implementation of the dense level-set evaluation of a subdomain (see [`density_grid_loop_auto`])
+///
+/// Always evaluates the cubic spline kernel with the compact support radius of the given kernel.
+///
+/// # Safety
+/// The CPU has to support AVX2 and FMA. Calling this function from code without the `avx2` and `fma`
+/// target features is `unsafe`, use [`density_grid_loop_auto`] for a safe dispatch.
+///
+/// # Panics
+/// Panics if the level-set grid has fewer values than the subdomain marching cubes grid has points.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 pub fn density_grid_loop_avx<K: SymmetricKernel3d<f32>>(
@@ -1363,6 +1402,8 @@ pub fn density_grid_loop_avx<K: SymmetricKernel3d<f32>>(
     let mc_points = mc_grid.points_per_dim();
     let dim_y = mc_points[1] as usize;
     let dim_z = mc_points[2] as usize;
+    // The level-set values are accessed with unchecked vector loads and stores
+    assert_levelset_grid_len(levelset_grid.len(), mc_points);
 
     // Preload constants used inside the hot loops
     let k_offsets_i32 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
@@ -2430,7 +2471,14 @@ pub(crate) mod subdomain_classification {
     use super::*;
 
     /// Trait for assignment of particles to their subdomains
-    pub trait ParticleToSubdomainClassifier<I: Index, R: Real> {
+    ///
+    /// # Safety
+    /// The classification has to be deterministic: classifying the same particle with the same subdomain
+    /// grid and margin has to result in the same subdomains (in the same order) on every call and for every
+    /// instance of the classifier. `decomposition_dense` counts the particles per subdomain in a first
+    /// pass and relies on this to write the particles of different chunks in parallel to disjoint ranges
+    /// in a second pass.
+    pub unsafe trait ParticleToSubdomainClassifier<I: Index, R: Real> {
         /// Constructs a new classifier of this type
         fn new() -> Self;
         /// Classifies a particle into all subdomains it belongs to
@@ -2451,7 +2499,8 @@ pub(crate) mod subdomain_classification {
         subdomains: Vec<I>,
     }
 
-    impl<I: Index, R: Real> ParticleToSubdomainClassifier<I, R> for GhostMarginClassifier<I> {
+    // SAFETY: The classification only depends on the particle position, the subdomain grid and the margin
+    unsafe impl<I: Index, R: Real> ParticleToSubdomainClassifier<I, R> for GhostMarginClassifier<I> {
         fn new() -> Self {
             GhostMarginClassifier {
                 subdomains: Vec::with_capacity(27),
