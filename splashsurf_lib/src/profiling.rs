@@ -159,11 +159,11 @@ impl Profiler {
 
     /// Leave the scope at the top of the stack and increment its scope by the given duration
     fn leave(&mut self, duration: Duration) {
-        if let Some(id) = self.scope_stack.pop() {
-            if let Some(scope) = self.scopes.get_mut(&id) {
-                scope.num_calls += 1;
-                scope.duration_sum += duration;
-            }
+        if let Some(id) = self.scope_stack.pop()
+            && let Some(scope) = self.scopes.get_mut(&id)
+        {
+            scope.num_calls += 1;
+            scope.duration_sum += duration;
         }
     }
 

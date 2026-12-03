@@ -301,10 +301,10 @@ pub mod test {
         assert_eq!(mesh.mesh.vertices.len(), 24);
         assert_eq!(mesh.mesh.triangles.len(), 12);
         let normals = mesh.point_attributes.iter().find(|a| a.name == "normals");
-        if let Some(OwnedMeshAttribute { data, .. }) = normals {
-            if let OwnedAttributeData::Vector3Real(normals) = data {
-                assert_eq!(normals.len(), 24)
-            }
+        if let Some(OwnedMeshAttribute { data, .. }) = normals
+            && let OwnedAttributeData::Vector3Real(normals) = data
+        {
+            assert_eq!(normals.len(), 24)
         }
 
         Ok(())

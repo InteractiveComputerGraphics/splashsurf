@@ -137,7 +137,7 @@ pub fn marching_cubes<R: Real, L: MarchingCubesLevelSet<R> + Send + Sync>(
     println!();
 
     info!("Merging thread local results...");
-    for (vertices, triangles) in vertices.into_iter().zip(triangles.into_iter()) {
+    for (vertices, triangles) in vertices.into_iter().zip(triangles) {
         let vertex_offset = mesh.vertices.len();
 
         let vertices = vertices.into_inner();
@@ -368,7 +368,7 @@ fn reconstruct() -> Result<(), anyhow::Error> {
     if args.output_levelset {
         profile!("output_levelset");
 
-        let [ni, nj, nk] = grid.points_per_dim().clone();
+        let [ni, nj, nk] = *grid.points_per_dim();
 
         let mut points_flat = Vec::with_capacity(3 * (ni * nj * nk) as usize);
         for i in 0..ni {
@@ -424,7 +424,7 @@ fn reconstruct() -> Result<(), anyhow::Error> {
 }
 
 fn main() -> Result<(), anyhow::Error> {
-    let _ = fern::Dispatch::new()
+    fern::Dispatch::new()
         .format(|out, message, record| {
             out.finish(format_args!(
                 "[{}][{}] {}",
@@ -443,7 +443,7 @@ fn main() -> Result<(), anyhow::Error> {
     splashsurf_lib::profiling::write_to_string()
         .unwrap()
         .split("\n")
-        .filter(|l| l.len() > 0)
+        .filter(|l| !l.is_empty())
         .for_each(|l| info!("  {}", l));
     Ok(())
 }

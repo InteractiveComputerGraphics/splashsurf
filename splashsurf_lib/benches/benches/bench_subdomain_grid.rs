@@ -25,7 +25,7 @@ fn parameters_canyon() -> Parameters<f32> {
 
 pub fn grid_canyon(c: &mut Criterion) {
     let particle_positions: Vec<Vector3<f32>> =
-        if let Some(particle_positions) = particles_from_file(CANYON_PATH).ok() {
+        if let Ok(particle_positions) = particles_from_file(CANYON_PATH) {
             particle_positions
         } else {
             eprintln!(
@@ -90,7 +90,7 @@ pub fn grid_canyon(c: &mut Criterion) {
 
 pub fn grid_optimal_num_cubes_canyon(c: &mut Criterion) {
     let particle_positions: Vec<Vector3<f32>> =
-        if let Some(particle_positions) = particles_from_file(CANYON_PATH).ok() {
+        if let Ok(particle_positions) = particles_from_file(CANYON_PATH) {
             particle_positions
         } else {
             eprintln!(

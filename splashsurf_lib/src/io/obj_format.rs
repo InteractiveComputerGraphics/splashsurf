@@ -39,11 +39,11 @@ pub fn mesh_to_obj<R: Real, M: Mesh3d<R>, P: AsRef<Path>>(
         .iter()
         .find(|attrib| attrib.name == "normals");
 
-    if let Some(normals) = normals {
-        if let OwnedAttributeData::Vector3Real(normals) = &normals.data {
-            for n in normals.iter() {
-                writeln!(&mut writer, "vn {} {} {}", n.x, n.y, n.z)?;
-            }
+    if let Some(normals) = normals
+        && let OwnedAttributeData::Vector3Real(normals) = &normals.data
+    {
+        for n in normals.iter() {
+            writeln!(&mut writer, "vn {} {} {}", n.x, n.y, n.z)?;
         }
     }
 
@@ -181,10 +181,10 @@ pub mod test {
         assert_eq!(mesh.vertices().len(), 42);
         assert_eq!(mesh.cells().len(), 80);
         let normals = mesh.point_attributes.iter().find(|a| a.name == "normals");
-        if let Some(OwnedMeshAttribute { data, .. }) = normals {
-            if let OwnedAttributeData::Vector3Real(normals) = data {
-                assert_eq!(normals.len(), 42)
-            }
+        if let Some(OwnedMeshAttribute { data, .. }) = normals
+            && let OwnedAttributeData::Vector3Real(normals) = data
+        {
+            assert_eq!(normals.len(), 42)
         }
 
         Ok(())

@@ -717,34 +717,34 @@ pub(crate) mod arguments {
             let output_base_path = output_base_path.map(|p| p.into());
             let output_file = output_file.into();
 
-            if let (Some(start), Some(end)) = sequence_range {
-                if start > end {
-                    return Err(anyhow!(
-                        "Invalid input sequence range: \"{} to {}\"",
-                        start,
-                        end
-                    ));
-                }
+            if let (Some(start), Some(end)) = sequence_range
+                && start > end
+            {
+                return Err(anyhow!(
+                    "Invalid input sequence range: \"{} to {}\"",
+                    start,
+                    end
+                ));
             }
 
             if let Some(output_base_path) = output_base_path {
                 let output_file = output_base_path.join(output_file);
 
                 // Ensure that output directory exists/create it
-                if let Some(output_dir) = output_file.parent() {
-                    if !output_dir.exists() {
-                        info!(
-                            "The output directory \"{}\" of the output file \"{}\" does not exist. Trying to create it now...",
-                            output_dir.display(),
-                            output_file.display()
-                        );
-                        fs::create_dir_all(output_dir).with_context(|| {
-                            format!(
-                                "Unable to create output directory \"{}\"",
-                                output_dir.display()
-                            )
-                        })?;
-                    }
+                if let Some(output_dir) = output_file.parent()
+                    && !output_dir.exists()
+                {
+                    info!(
+                        "The output directory \"{}\" of the output file \"{}\" does not exist. Trying to create it now...",
+                        output_dir.display(),
+                        output_file.display()
+                    );
+                    fs::create_dir_all(output_dir).with_context(|| {
+                        format!(
+                            "Unable to create output directory \"{}\"",
+                            output_dir.display()
+                        )
+                    })?;
                 }
 
                 Ok(Self {
@@ -819,16 +819,16 @@ pub(crate) mod arguments {
                         let index_usize =
                             usize::from_str(index).expect("index should be convertible to usize");
 
-                        if let Some(start) = self.sequence_range.0 {
-                            if index_usize < start {
-                                continue;
-                            }
+                        if let Some(start) = self.sequence_range.0
+                            && index_usize < start
+                        {
+                            continue;
                         }
 
-                        if let Some(end) = self.sequence_range.1 {
-                            if index_usize > end {
-                                continue;
-                            }
+                        if let Some(end) = self.sequence_range.1
+                            && index_usize > end
+                        {
+                            continue;
                         }
 
                         let input_filename_i = entry_name.as_ref();
@@ -886,14 +886,15 @@ pub(crate) mod arguments {
             };
 
             // Make sure that the parent directory of the input path exists
-            if let Some(input_dir) = args.input_file_or_sequence.parent() {
-                if !input_dir.is_dir() && input_dir != Path::new("") {
-                    return Err(anyhow!(
-                        "The parent directory \"{}\" of the input file path \"{}\" does not exist",
-                        input_dir.display(),
-                        args.input_file_or_sequence.display()
-                    ));
-                }
+            if let Some(input_dir) = args.input_file_or_sequence.parent()
+                && !input_dir.is_dir()
+                && input_dir != Path::new("")
+            {
+                return Err(anyhow!(
+                    "The parent directory \"{}\" of the input file path \"{}\" does not exist",
+                    input_dir.display(),
+                    args.input_file_or_sequence.display()
+                ));
             }
 
             let is_sequence: bool;
@@ -1015,10 +1016,10 @@ pub(crate) fn reconstruction_pipeline_from_args(
 /// post-processing steps.
 ///
 /// * `params`: Please note that, unlike the CLI, any distance parameters for the surface reconstruction are not relative
-/// to the particle radius but are **absolute distance values** (see [`Parameters`](splashsurf_lib::Parameters)).
+///   to the particle radius but are **absolute distance values** (see [`Parameters`](splashsurf_lib::Parameters)).
 /// * `attributes`: Note that the attributes are not required for the reconstruction itself but can be used for
-/// post-processing steps like attribute interpolation to the reconstructed surface. This has to be enabled explicitly
-/// in the post-processing parameters (see [`ReconstructionPostprocessingParameters`]).
+///   post-processing steps like attribute interpolation to the reconstructed surface. This has to be enabled explicitly
+///   in the post-processing parameters (see [`ReconstructionPostprocessingParameters`]).
 pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
     particle_positions: &[Vector3<R>],
     attributes: &[MeshAttribute<'a, R>],
@@ -1117,10 +1118,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             // TODO: Re-use filtered particles from reconstruction?
             filtered_quantity(
                 particle_positions,
-                reconstruction
-                    .particle_inside_aabb
-                    .as_ref()
-                    .map(Vec::as_slice),
+                reconstruction.particle_inside_aabb.as_deref(),
             )
         } else {
             Cow::Borrowed(particle_positions)
@@ -1152,7 +1150,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             );
 
             Some(SphInterpolator::new(
-                &filtered_particle_positions,
+                filtered_particle_positions,
                 particle_densities,
                 particle_rest_mass,
                 params.compact_support_radius,
@@ -1323,13 +1321,10 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             {
                 info!("Interpolating attribute \"{}\"...", attribute.name);
 
-                let particles_inside = reconstruction
-                    .particle_inside_aabb
-                    .as_ref()
-                    .map(Vec::as_slice);
+                let particles_inside = reconstruction.particle_inside_aabb.as_deref();
                 match &attribute.data {
                     AttributeData::ScalarReal(values) => {
-                        let filtered_values = filtered_quantity(&values, particles_inside);
+                        let filtered_values = filtered_quantity(values, particles_inside);
                         let interpolated_values = interpolator.interpolate_scalar_quantity(
                             &filtered_values,
                             mesh_with_data.vertices(),
@@ -1343,7 +1338,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
                             ));
                     }
                     AttributeData::Vector3Real(values) => {
-                        let filtered_values = filtered_quantity(&values, particles_inside);
+                        let filtered_values = filtered_quantity(values, particles_inside);
                         let interpolated_values = interpolator.interpolate_vector_quantity(
                             &filtered_values,
                             mesh_with_data.vertices(),
@@ -1466,8 +1461,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
                 let mut flipped_faces = HashMap::new();
                 for i in 0..vertex_normals.len() {
                     let n1 = vertex_normals[i];
-                    for j in 0..vertex_face_map[i].len() {
-                        let tri = vertex_face_map[i][j];
+                    for &tri in vertex_face_map[i].iter() {
                         let n2 = tri_normals[tri];
                         let angle = n1.angle(&n2).to_f64().unwrap();
                         if angle > std::f64::consts::PI * 0.99 {
@@ -1556,8 +1550,7 @@ pub(crate) fn reconstruction_pipeline_from_path<I: Index, R: Real>(
         &paths.input_file,
         postprocessing
             .interpolate_attributes
-            .as_ref()
-            .map(Vec::as_slice)
+            .as_deref()
             .unwrap_or(&[]),
         &io_params.input,
     )

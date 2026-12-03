@@ -919,7 +919,7 @@ pub fn sparse_density_map_to_hex_mesh<I: Index, R: Real>(
 
     // Add all cells to the mesh
     mesh.cells.reserve(cells.len());
-    for (_, cell_vertices) in cells.iter() {
+    for cell_vertices in cells.values() {
         mesh.cells.push([
             cell_vertices[0].unwrap(),
             cell_vertices[1].unwrap(),

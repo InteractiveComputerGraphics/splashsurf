@@ -26,6 +26,7 @@ The following changes are present in the `main` branch of the repository and are
  - Lib: Results of the `SphInterpolator` (used for SPH normals, attribute interpolation and the smoothing weights) may differ at floating point rounding level due to a different summation order of the new cell grid (see below)
  - Lib: The subdomain-grid reconstruction no longer keeps outdated neighborhood lists in `SurfaceReconstruction::particle_neighbors` when an output is reused for a reconstruction without `global_neighborhood_list`
  - Lib: Reading XYZ files reports read errors instead of silently ending the input
+ - Lib: Fix the log message of the automatic disabling of the subdomain grid, which always stated that the domain is larger than the subdomain size with margin
  - Lib: Document the determinism of the reconstruction approaches (library documentation, `SpatialDecomposition`, `GridDecompositionParameters::auto_disable`, CLI help and READMEs) and when the neighborhood lists and weighted neighbor counts are returned
  - CLI: Fix the inverted `--subdomain-grid-auto-disable` flag: the spatial decomposition was never disabled automatically with the default `on`, but was disabled for small domains with `off`. Now small domains (at most 20% larger than `--subdomain-cubes` along every axis) use the global approach by default as documented (like in the Python bindings). Note that the output of the global approach is not deterministic, use `--subdomain-grid-auto-disable=off` to always use the subdomain-grid approach
  - Py: `laplacian_smoothing_parallel` and `laplacian_smoothing_normals_parallel` raise a `ValueError` if the vertex connectivity (or the weights) do not have one entry per vertex. `VertexVertexConnectivity` stores the flat connectivity internally, `copy_connectivity` and `take_connectivity` convert it into lists as before
@@ -36,6 +37,7 @@ The following changes are present in the `main` branch of the repository and are
  - Lib: The new `mesh::VertexVertexConnectivity` stores the neighbor lists of all vertices in a single flat array (see the breaking changes above), with checked access (`get_neighbors`), access to the flat storage (`offsets`, `flat_neighbors`, `into_offsets_and_neighbors`)
  - Lib: `FlatNeighborhoodList` provides the same accessors as `VertexVertexConnectivity` (`is_empty`, `neighbors`, indexing, an exact-size iterator) and implements `Clone`, `Debug`, `PartialEq` and `Eq`. Its iterator no longer depends on an out-of-bounds lookup to end
  - Lib: Add `HalfEdgeTriMesh::half_edges` (iterator over all half-edges) and implement `PartialEq` and `Eq` for `HalfEdge`
+ - Lib: The trait `neighborhood_search::NeighborhoodList` has a provided `is_empty` method and `neighborhood_search::compute_neigborhood_stats` accepts a slice of neighbor lists instead of `&Vec`
  - Py: Add the `weighted_neighbor_counts` argument to `reconstruct_surface` and the `particle_weighted_neighbor_counts` property to `SurfaceReconstruction`, document the returned data of `reconstruction_pipeline` (regenerated type stubs)
 
 ### Performance improvements

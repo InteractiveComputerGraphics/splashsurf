@@ -310,7 +310,7 @@ impl ChunkSize {
         .max(16);
 
         // Compute the number of chunks needed
-        let num_chunks = if num_items % chunk_size == 0 {
+        let num_chunks = if num_items.is_multiple_of(chunk_size) {
             num_items / chunk_size
         } else {
             num_items / chunk_size + 1
@@ -400,5 +400,42 @@ pub(crate) fn try_cast_slice_mut<T: 'static, U: 'static>(slice: &mut [T]) -> Opt
         Some(unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<U>(), slice.len()) })
     } else {
         None
+    }
+}
+
+/// Simple deterministic pseudo-random number generator for tests (64-bit linear congruential generator)
+///
+/// The integration tests have a copy of this generator in `tests/integration_tests/mod.rs`, keep both in sync.
+#[cfg(test)]
+pub(crate) struct TestRng(u64);
+
+#[cfg(test)]
+impl TestRng {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Advances the generator and returns its new state (only the upper bits are of good quality)
+    pub(crate) fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+
+    /// Returns a value in `[0, 1)` from the upper 24 bits of the next state
+    pub(crate) fn next_f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Returns a value in `[0, 1)` from the upper 53 bits of the next state
+    pub(crate) fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Returns a value in `0..n` from the upper 31 bits of the next state (slightly biased if `n` is not a power of two)
+    pub(crate) fn next_below(&mut self, n: u64) -> u64 {
+        (self.next_u64() >> 33) % n
     }
 }

@@ -1125,10 +1125,9 @@ pub fn merge_double_barnacle_configurations_he<R: Real>(mesh: &mut HalfEdgeTriMe
         for (i, j) in candidate_pairs {
             let mut insert_replacement = |i: usize, j: usize, k: usize| {
                 if k != j {
-                    if mesh.vertex_one_ring(k).all(|l| l != j) {
-                        half_edge_collapses.insert(k, i);
-                    } else if (mesh.vertices[k] - mesh.vertices[i]).norm()
-                        <= (mesh.vertices[k] - mesh.vertices[j]).norm()
+                    if mesh.vertex_one_ring(k).all(|l| l != j)
+                        || (mesh.vertices[k] - mesh.vertices[i]).norm()
+                            <= (mesh.vertices[k] - mesh.vertices[j]).norm()
                     {
                         half_edge_collapses.insert(k, i);
                     } else {
@@ -1381,6 +1380,7 @@ pub fn convert_tris_to_quads<R: Real>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::TestRng;
     use crate::{Parameters, reconstruct_surface};
 
     /// Reconstructs a closed surface of two overlapping spheres of jittered particles
@@ -1391,13 +1391,8 @@ mod tests {
         let sphere_radius = 0.5;
 
         // Simple deterministic pseudo-random jitter
-        let mut state = 12345_u64;
-        let mut rand = move || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
-        };
+        let mut rng = TestRng::new(12345);
+        let mut rand = move || rng.next_f64() - 0.5;
 
         let n = 30;
         let mut particles = Vec::new();
@@ -1473,13 +1468,8 @@ mod tests {
 
     #[test]
     fn test_counting_sort_identical_to_comparison_sort() {
-        let mut state = 7_u64;
-        let mut rand = move |n: u64| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) % n
-        };
+        let mut rng = TestRng::new(7);
+        let mut rand = move |n: u64| rng.next_below(n);
         for (n, num_ranks) in [(0, 1), (1, 1), (100, 7), (100_000, 50), (200_000, 300_000)] {
             let mut candidates = (0..n).map(|_| rand(4 * n + 1) as usize).collect::<Vec<_>>();
             candidates.sort_unstable();
