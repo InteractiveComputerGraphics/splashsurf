@@ -107,6 +107,15 @@ use crate::utils::{IndexT, pyerr_unsupported_scalar};
 /// mesh_aabb_clamp_vertices
 ///     Flag to clamp the vertices of the mesh to the AABB in addition to removing triangles outside the AABB.
 ///
+/// Returns
+/// -------
+/// tuple[MeshWithData, SurfaceReconstruction]
+///     The post-processed mesh with its attributes, and the raw reconstruction before any post-processing.
+///     The mesh of the raw reconstruction is empty unless `output_raw_mesh` is enabled. The particle data of the raw
+///     reconstruction is filled depending on the settings: `particle_weighted_neighbor_counts` is only set if
+///     `mesh_smoothing_weights` is enabled, and `particle_neighbors` is only set if the global approach without
+///     subdomain grid was used (also when it is selected automatically by `subdomain_grid_auto_disable`).
+///
 #[gen_stub_pyfunction]
 #[pyfunction]
 #[pyo3(name = "reconstruction_pipeline")]
@@ -189,20 +198,18 @@ pub fn reconstruction_pipeline<'py>(
         SpatialDecomposition::None
     };
 
-    let parameters = splashsurf_lib::Parameters {
+    let mut parameters = splashsurf_lib::Parameters::new(
         particle_radius,
-        rest_density,
-        compact_support_radius: 2.0 * smoothing_length * particle_radius,
-        cube_size: cube_size * particle_radius,
-        iso_surface_threshold,
-        particle_aabb,
-        enable_multi_threading: multi_threading,
-        enable_simd: simd,
-        spatial_decomposition,
-        global_neighborhood_list: false,
-        // Set automatically by the pipeline if required for post-processing
-        compute_weighted_neighbor_counts: false,
-    };
+        2.0 * smoothing_length * particle_radius,
+        cube_size * particle_radius,
+    );
+    parameters.rest_density = rest_density;
+    parameters.iso_surface_threshold = iso_surface_threshold;
+    parameters.particle_aabb = particle_aabb;
+    parameters.enable_multi_threading = multi_threading;
+    parameters.enable_simd = simd;
+    parameters.spatial_decomposition = spatial_decomposition;
+    // The weighted neighbor counts are enabled by the pipeline if required for post-processing
 
     let postprocessing_args = splashsurf::reconstruct::ReconstructionPostprocessingParameters {
         check_mesh_closed,

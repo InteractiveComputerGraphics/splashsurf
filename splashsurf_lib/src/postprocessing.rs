@@ -18,6 +18,9 @@ use rayon::prelude::*;
 /// Move each vertex towards the mean position of its neighbors.
 /// Factor beta in \[0;1] proportional to the amount of smoothing (for beta=1 each vertex is placed at the mean position).
 /// Additionally, feature weights can be specified to apply a varying amount of smoothing over the mesh.
+///
+/// The vertex connectivity (e.g. from [`Mesh3d::vertex_vertex_connectivity`] or returned by [`marching_cubes_cleanup`])
+/// and the weights need one entry per vertex of the mesh, panics otherwise.
 pub fn par_laplacian_smoothing_inplace<R: Real>(
     mesh: &mut TriMesh3d<R>,
     vertex_connectivity: &VertexVertexConnectivity,
@@ -26,6 +29,16 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
     weights: &[R],
 ) {
     profile!("laplacian_smoothing");
+    assert_eq!(
+        vertex_connectivity.len(),
+        mesh.vertices.len(),
+        "the vertex connectivity has to contain one entry per vertex of the mesh"
+    );
+    assert_eq!(
+        weights.len(),
+        mesh.vertices.len(),
+        "there has to be one smoothing weight per vertex of the mesh"
+    );
 
     let mut vertex_buffer = mesh.vertices.clone();
 
@@ -57,12 +70,19 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
 }
 
 /// Laplacian smoothing of a normal field
+///
+/// The vertex connectivity needs one entry per normal (i.e. per vertex of the mesh), panics otherwise.
 pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
     normals: &mut [Vector3<R>],
     vertex_connectivity: &VertexVertexConnectivity,
     iterations: usize,
 ) {
     profile!("par_laplacian_smoothing_normals_inplace");
+    assert_eq!(
+        vertex_connectivity.len(),
+        normals.len(),
+        "the vertex connectivity has to contain one entry per normal"
+    );
 
     let mut normals_buffer_vec = vec![Vector3::zeros(); normals.len()];
     let mut normals_old = normals_buffer_vec.as_mut_slice();
@@ -102,8 +122,12 @@ pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
 /// See Moore and Warren: ["Mesh Displacement: An Improved Contouring Method for Trivariate Data"](https://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.49.5214&rep=rep1&type=pdf) (1991)
 /// or Moore and Warren: "Compact Isocontours from Sampled Data" in "Graphics Gems III" (1992).
 ///
-/// The collapses of large meshes are performed in parallel in spatial blocks of the grid. The result
-/// is deterministic and does not depend on the number of threads.
+/// Returns the vertex-vertex connectivity of the simplified mesh.
+///
+/// Iterations with many collapse candidates perform their collapses in parallel in spatial blocks of the grid,
+/// smaller ones sequentially in index order. The result is deterministic and does not depend on the number of
+/// threads, but the parallel collapses are performed in a different order than the sequential ones, so for large
+/// meshes the result differs slightly from a purely sequential cleanup.
 pub fn marching_cubes_cleanup<I: Index, R: Real>(
     mesh: &mut TriMesh3d<R>,
     grid: &UniformCartesianCubeGrid3d<I, R>,

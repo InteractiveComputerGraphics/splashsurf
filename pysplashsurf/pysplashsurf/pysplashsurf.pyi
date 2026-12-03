@@ -263,12 +263,20 @@ class SurfaceReconstruction:
     @property
     def particle_neighbors(self) -> typing.Optional[NeighborhoodLists]:
         r"""
-        The global neighborhood lists per particle (`None` if they were only computed locally)
+        The global neighborhood lists per particle, if requested with `global_neighborhood_list`
+        
+        Contains the indices of all other particles within the compact support radius. The global approach without
+        subdomain grid always returns them, otherwise they are `None` if not requested. If an AABB was set, the lists
+        refer to the particles inside of it.
         """
     @property
     def particle_weighted_neighbor_counts(self) -> typing.Optional[numpy.typing.NDArray[typing.Any]]:
         r"""
-        The global array of per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (`None` if they were not requested)
+        The global array of per particle weighted neighbor counts (`None` if they were not requested)
+        
+        The weighted neighbor count of particle `i` is `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j`
+        within the compact support radius `h` of the SPH kernel (twice the smoothing length). If an AABB was set,
+        the values refer to the particles inside of it (see `particle_inside_aabb`), like the densities.
         """
     @property
     def mesh(self) -> TriMesh3d:
@@ -567,7 +575,7 @@ def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle
     global_neighborhood_list
         Flag to return the global neighborhood lists of all particles.
     weighted_neighbor_counts
-        Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (computed during the density computation).
+        Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j` within the compact support radius `h = 2 * smoothing_length` of the SPH kernel. They are computed together with the densities.
     subdomain_grid
         Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
         The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
@@ -666,4 +674,13 @@ def reconstruction_pipeline(particles: numpy.typing.NDArray[typing.Any], *, attr
         Upper corner [x,y,z] of the axis-aligned bounding box for the mesh, triangles fully outside this box will be removed.
     mesh_aabb_clamp_vertices
         Flag to clamp the vertices of the mesh to the AABB in addition to removing triangles outside the AABB.
+    
+    Returns
+    -------
+    tuple[MeshWithData, SurfaceReconstruction]
+        The post-processed mesh with its attributes, and the raw reconstruction before any post-processing.
+        The mesh of the raw reconstruction is empty unless `output_raw_mesh` is enabled. The particle data of the raw
+        reconstruction is filled depending on the settings: `particle_weighted_neighbor_counts` is only set if
+        `mesh_smoothing_weights` is enabled, and `particle_neighbors` is only set if the global approach without
+        subdomain grid was used (also when it is selected automatically by `subdomain_grid_auto_disable`).
     """

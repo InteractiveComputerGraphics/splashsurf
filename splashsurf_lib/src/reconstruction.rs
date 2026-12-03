@@ -58,10 +58,11 @@ pub(crate) fn reconstruct_surface_subdomain_grid<I: Index, R: Real>(
     output_surface.mesh = global_mesh;
     output_surface.particle_densities = Some(particle_densities);
     output_surface.particle_weighted_neighbor_counts = particle_weighted_neighbor_counts;
-    if parameters.global_neighborhood_list {
-        // The global neighborhood list is only non-empty if requested from the user (requires merging)
-        output_surface.particle_neighbors = Some(particle_neighbors);
-    }
+    // The global neighborhood lists are only returned if requested (requires merging). Reset them otherwise,
+    // so that a reused output does not keep the lists of a previous reconstruction.
+    output_surface.particle_neighbors = parameters
+        .global_neighborhood_list
+        .then_some(particle_neighbors);
     Ok(())
 }
 
@@ -113,26 +114,25 @@ pub(crate) fn reconstruct_surface_global<I: Index, R: Real>(
         Some(std::mem::take(&mut workspace.particle_neighbor_lists));
 
     // Weighted neighbor counts from the (global) neighborhood lists
-    output_surface.particle_weighted_neighbor_counts =
-        if parameters.compute_weighted_neighbor_counts {
-            let mut weighted_neighbor_counts = output_surface
-                .particle_weighted_neighbor_counts
-                .take()
-                .unwrap_or_default();
-            compute_weighted_neighbor_counts(
-                particle_positions,
-                output_surface
-                    .particle_neighbors
-                    .as_deref()
-                    .unwrap_or_default(),
-                parameters.compact_support_radius,
-                parameters.enable_multi_threading,
-                &mut weighted_neighbor_counts,
-            );
-            Some(weighted_neighbor_counts)
-        } else {
-            None
-        };
+    output_surface.particle_weighted_neighbor_counts = if parameters.weighted_neighbor_counts {
+        let mut weighted_neighbor_counts = output_surface
+            .particle_weighted_neighbor_counts
+            .take()
+            .unwrap_or_default();
+        compute_weighted_neighbor_counts(
+            particle_positions,
+            output_surface
+                .particle_neighbors
+                .as_deref()
+                .unwrap_or_default(),
+            parameters.compact_support_radius,
+            parameters.enable_multi_threading,
+            &mut weighted_neighbor_counts,
+        );
+        Some(weighted_neighbor_counts)
+    } else {
+        None
+    };
 
     Ok(())
 }

@@ -18,6 +18,17 @@ fn test_halfedge_ico() -> Result<(), anyhow::Error> {
 
     he_mesh.try_half_edge_collapse(he_mesh.half_edge(0, 16).unwrap())?;
 
+    // The iterator over all half-edges (including removed ones) has to match the indexed access
+    let half_edges = he_mesh.half_edges().collect::<Vec<_>>();
+    assert_eq!(half_edges.len(), he_mesh.num_half_edges());
+    for (idx, half_edge) in half_edges.iter().enumerate() {
+        assert_eq!(*half_edge, he_mesh.half_edge_at(idx));
+    }
+    assert!(
+        (0..he_mesh.num_half_edges()).any(|idx| !he_mesh.is_valid_half_edge(idx)),
+        "the collapses have to remove half-edges"
+    );
+
     let (tri_mesh, vertex_map) = he_mesh.into_parts(true);
     let tri_vertex_map = tri_mesh.vertex_vertex_connectivity();
 
@@ -96,6 +107,47 @@ fn test_vertex_vertex_connectivity() {
     let empty = VertexVertexConnectivity::default();
     assert!(empty.is_empty());
     assert_eq!(empty.offsets(), &[0]);
+}
+
+/// The conversions and accessors that let code written for `Vec<Vec<usize>>` work with the flat connectivity
+#[test]
+fn test_vertex_vertex_connectivity_conversions() {
+    let lists = vec![vec![1, 2], vec![], vec![0]];
+    let connectivity = VertexVertexConnectivity::from(lists.clone());
+    assert_eq!(
+        connectivity,
+        VertexVertexConnectivity::from(lists.as_slice())
+    );
+    assert_eq!(
+        connectivity,
+        lists.iter().collect::<VertexVertexConnectivity>()
+    );
+
+    // Indexing and iteration like a `Vec<Vec<usize>>`
+    assert_eq!(&connectivity[0], &[1, 2]);
+    assert!(connectivity[1].is_empty());
+    let mut collected = Vec::new();
+    for neighbors in &connectivity {
+        collected.push(neighbors.to_vec());
+    }
+    assert_eq!(collected, lists);
+    assert_eq!(
+        connectivity
+            .iter()
+            .rev()
+            .map(<[usize]>::len)
+            .collect::<Vec<_>>(),
+        vec![1, 0, 2]
+    );
+
+    // Checked access
+    assert_eq!(connectivity.get_neighbors(2), Some(&[0][..]));
+    assert_eq!(connectivity.get_neighbors(3), None);
+
+    // Taking the storage without copying
+    let (offsets, neighbors) = connectivity.into_offsets_and_neighbors();
+    assert_eq!(offsets, vec![0, 2, 2, 3]);
+    assert_eq!(neighbors, vec![1, 2, 0]);
 }
 
 #[test]

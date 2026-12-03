@@ -640,19 +640,18 @@ pub(crate) mod arguments {
             };
 
             // Assemble all parameters for the surface reconstruction
-            let params = splashsurf_lib::Parameters {
-                particle_radius: args.particle_radius,
-                rest_density: args.rest_density,
+            let mut params = splashsurf_lib::Parameters::new(
+                args.particle_radius,
                 compact_support_radius,
                 cube_size,
-                iso_surface_threshold: args.surface_threshold,
-                particle_aabb,
-                enable_multi_threading: args.parallelize_over_particles.into_bool(),
-                enable_simd: args.simd.into_bool(),
-                spatial_decomposition,
-                global_neighborhood_list: false,
-                compute_weighted_neighbor_counts: args.mesh_smoothing_weights.into_bool(),
-            };
+            );
+            params.rest_density = args.rest_density;
+            params.iso_surface_threshold = args.surface_threshold;
+            params.particle_aabb = particle_aabb;
+            params.enable_multi_threading = args.parallelize_over_particles.into_bool();
+            params.enable_simd = args.simd.into_bool();
+            params.spatial_decomposition = spatial_decomposition;
+            params.weighted_neighbor_counts = args.mesh_smoothing_weights.into_bool();
 
             // Optionally initialize thread pool
             if let Some(num_threads) = args.num_threads {
@@ -1028,8 +1027,8 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
 ) -> Result<ReconstructionResult<I, R>, anyhow::Error> {
     // Ensure that we get the weighted neighbor counts if required for post-processing
     let mut params = params.clone();
-    params.compute_weighted_neighbor_counts =
-        params.compute_weighted_neighbor_counts || postprocessing.mesh_smoothing_weights;
+    params.weighted_neighbor_counts =
+        params.weighted_neighbor_counts || postprocessing.mesh_smoothing_weights;
 
     // Perform the surface reconstruction
     let reconstruction = splashsurf_lib::reconstruct_surface::<I, R>(particle_positions, &params)?;

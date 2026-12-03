@@ -172,7 +172,13 @@ impl Default for GridDecompositionParameters {
 }
 
 /// Parameters for the surface reconstruction
+///
+/// Create the parameters with [`Parameters::new`] or [`Parameters::new_relative`] and adjust the public
+/// fields afterwards. The struct is marked as `#[non_exhaustive]`, so that new parameters can be added
+/// without breaking existing code, which means that it cannot be created with a struct expression
+/// outside of this crate.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Parameters<R: Scalar> {
     /// Radius per particle (used to calculate the particle volume)
     pub particle_radius: R,
@@ -207,7 +213,7 @@ pub struct Parameters<R: Scalar> {
     /// Whether to compute and return per particle weighted neighbor counts from the reconstruction
     /// (see [`SurfaceReconstruction::particle_weighted_neighbor_counts`]).
     /// They are computed during the density computation which adds a small overhead.
-    pub compute_weighted_neighbor_counts: bool,
+    pub weighted_neighbor_counts: bool,
 }
 
 impl<R: Real> Parameters<R> {
@@ -228,7 +234,7 @@ impl<R: Real> Parameters<R> {
             enable_simd: true,
             spatial_decomposition: Default::default(),
             global_neighborhood_list: false,
-            compute_weighted_neighbor_counts: false,
+            weighted_neighbor_counts: false,
         }
     }
 
@@ -261,7 +267,7 @@ impl<R: Real> Parameters<R> {
             enable_simd: self.enable_simd,
             spatial_decomposition: self.spatial_decomposition.clone(),
             global_neighborhood_list: self.global_neighborhood_list,
-            compute_weighted_neighbor_counts: self.compute_weighted_neighbor_counts,
+            weighted_neighbor_counts: self.weighted_neighbor_counts,
         })
     }
 }
@@ -277,11 +283,20 @@ pub struct SurfaceReconstruction<I: Scalar, R: Scalar + Send + Default> {
     pub particle_densities: Option<Vec<R>>,
     /// If an AABB was specified to restrict the reconstruction, this stores per input particle whether they were inside
     pub particle_inside_aabb: Option<Vec<bool>>,
-    /// Per particles neighbor lists
-    pub particle_neighbors: Option<Vec<Vec<usize>>>,
-    /// Per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all neighbors `j` within the compact support radius `h` (contains only data of particles inside the domain)
+    /// Per particle neighbor lists: indices of all other particles within the compact support radius
     ///
-    /// Only computed if requested with [`Parameters::compute_weighted_neighbor_counts`].
+    /// Returned if requested with [`Parameters::global_neighborhood_list`]. The global approach without spatial
+    /// decomposition (see [`SpatialDecomposition::None`]) computes them anyway and always returns them.
+    /// Like the densities, the lists and the indices in them refer to the particles inside the
+    /// [`Parameters::particle_aabb`] (see `particle_inside_aabb`) if an AABB was specified.
+    pub particle_neighbors: Option<Vec<Vec<usize>>>,
+    /// Per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all neighbors `j` within the
+    /// compact support radius `h` (the particle itself does not contribute)
+    ///
+    /// Only computed if requested with [`Parameters::weighted_neighbor_counts`]. Like the densities, the values
+    /// refer to the particles inside the [`Parameters::particle_aabb`] (in their original order, see
+    /// `particle_inside_aabb`) if an AABB was specified. See also
+    /// [`density_map::compute_weighted_neighbor_counts`] to compute them from neighborhood lists.
     ///
     /// Useful as a cheap measure of how "deep" a particle is inside the fluid, e.g. used for the feature
     /// preserving weighted smoothing of the reconstructed surface.
