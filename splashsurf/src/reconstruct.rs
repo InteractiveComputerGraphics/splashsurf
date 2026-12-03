@@ -1053,8 +1053,16 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         }
     }
 
+    // Unless the raw mesh is requested, the post-processing works directly on the mesh of the reconstruction
+    // instead of on a copy
+    let mut reconstruction = reconstruction;
+    let raw_mesh = if postprocessing.output_raw_mesh {
+        Cow::Borrowed(&reconstruction.mesh)
+    } else {
+        Cow::Owned(std::mem::take(&mut reconstruction.mesh))
+    };
     let grid = &reconstruction.grid;
-    let mut mesh_with_data = MeshWithData::new(Cow::Borrowed(&reconstruction.mesh));
+    let mut mesh_with_data = MeshWithData::new(raw_mesh);
 
     // Perform post-processing
     {
@@ -1065,7 +1073,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             info!("Post-processing: Performing mesh cleanup");
             let tris_before = mesh_with_data.mesh.triangles.len();
             let verts_before = mesh_with_data.mesh.vertices.len();
-            {
+            if postprocessing.output_raw_mesh {
                 // The raw mesh of the reconstruction is kept, so the cleanup works on a copy
                 profile!("copy mesh for cleanup");
                 mesh_with_data.mesh.to_mut();
@@ -1513,22 +1521,8 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
                 cell_attributes,
             } = mesh;
 
-            // Avoid copy if original mesh was not modified
-            let (mesh, take_mesh) = if std::ptr::eq(mesh.as_ref(), &reconstruction.mesh)
-                && !postprocessing.output_raw_mesh
-            {
-                // Ensure that borrow of reconstruction is dropped
-                (Default::default(), true)
-            } else {
-                (mesh.into_owned(), false)
-            };
-
-            let mut reconstruction = reconstruction;
-            let mesh = if take_mesh {
-                std::mem::take(&mut reconstruction.mesh)
-            } else {
-                mesh
-            };
+            // Only copies the mesh if the raw mesh was requested and not modified by the post-processing
+            let mesh = mesh.into_owned();
 
             Ok(ReconstructionResult {
                 tri_mesh: Some(MeshWithData {
