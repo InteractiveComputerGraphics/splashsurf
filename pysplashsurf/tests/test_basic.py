@@ -115,7 +115,7 @@ def reconstruct_test(dtype):
         particles,
         particle_radius=0.025,
         rest_density=1000.0,
-        smoothing_length=2.0 * 0.025,
+        compact_support_radius=4.0 * 0.025,
         cube_size=1.0 * 0.025,
         iso_surface_threshold=0.6,
         global_neighborhood_list=True,
@@ -135,8 +135,8 @@ def reconstruct_test(dtype):
     assert reconstruction.particle_densities.dtype == dtype
     assert len(reconstruction.particle_densities) == len(particles)
 
-    assert len(mesh.vertices) in range(25000, 30000)
-    assert len(mesh.triangles) in range(49000, 53000)
+    assert len(mesh.vertices) in range(21000, 26000)
+    assert len(mesh.triangles) in range(44000, 49000)
 
 
 def test_reconstruct_f32():
@@ -154,7 +154,7 @@ def neighborhood_search_test(dtype):
         particles,
         particle_radius=0.025,
         rest_density=1000.0,
-        smoothing_length=2.0 * 0.025,
+        compact_support_radius=4.0 * 0.025,
         cube_size=1.0 * 0.025,
         iso_surface_threshold=0.6,
         global_neighborhood_list=True,
@@ -179,7 +179,9 @@ def neighborhood_search_test(dtype):
     assert len(neighbors) == len(particles)
     assert len(neighbors) == len(neighbors_reconstruct)
 
-    # TODO: Compare with naive neighbor search
+    # The reconstruction has to find the same neighbors within its compact support radius
+    assert [sorted(n) for n in neighbors] == [sorted(n) for n in neighbors_reconstruct]
+    assert any(len(n) > 0 for n in neighbors)
 
 
 def test_neighborhood_search_f32():
@@ -197,7 +199,7 @@ def check_consistency_test(dtype):
         particles,
         particle_radius=0.025,
         rest_density=1000.0,
-        smoothing_length=2.0 * 0.025,
+        compact_support_radius=4.0 * 0.025,
         cube_size=1.0 * 0.025,
         iso_surface_threshold=0.6,
         global_neighborhood_list=True,

@@ -23,8 +23,8 @@ def marching_cubes_calls(dtype):
         particles,
         particle_radius=0.025,
         rest_density=1000.0,
-        smoothing_length=2.0,
-        cube_size=0.5,
+        compact_support_radius=4.0 * 0.025,
+        cube_size=0.5 * 0.025,
         iso_surface_threshold=0.6,
     )
     mesh = reconstruction.mesh

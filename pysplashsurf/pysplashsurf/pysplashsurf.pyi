@@ -544,11 +544,12 @@ def neighborhood_search_spatial_hashing_parallel(particle_positions: numpy.typin
         The radius per particle where other particles are considered neighbors.
     """
 
-def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle_radius: builtins.float, rest_density: builtins.float = 1000.0, smoothing_length: builtins.float, cube_size: builtins.float, iso_surface_threshold: builtins.float = 0.6, aabb_min: typing.Optional[typing.Sequence[builtins.float]] = None, aabb_max: typing.Optional[typing.Sequence[builtins.float]] = None, multi_threading: builtins.bool = True, simd: builtins.bool = True, global_neighborhood_list: builtins.bool = False, weighted_neighbor_counts: builtins.bool = False, subdomain_grid: builtins.bool = True, subdomain_grid_auto_disable: builtins.bool = True, subdomain_num_cubes_per_dim: builtins.int = 64) -> SurfaceReconstruction:
+def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle_radius: builtins.float, rest_density: builtins.float = 1000.0, compact_support_radius: builtins.float, cube_size: builtins.float, iso_surface_threshold: builtins.float = 0.6, aabb_min: typing.Optional[typing.Sequence[builtins.float]] = None, aabb_max: typing.Optional[typing.Sequence[builtins.float]] = None, multi_threading: builtins.bool = True, simd: builtins.bool = True, global_neighborhood_list: builtins.bool = False, weighted_neighbor_counts: builtins.bool = False, subdomain_grid: builtins.bool = True, subdomain_grid_auto_disable: builtins.bool = True, subdomain_num_cubes_per_dim: builtins.int = 64) -> SurfaceReconstruction:
     r"""
     Performs a surface reconstruction from the given particles without additional post-processing
     
-    Note that all parameters use absolute distance units and are not relative to the particle radius.
+    Note that all lengths use absolute distance units and are not relative to the particle radius (unlike the
+    parameters of `reconstruction_pipeline` and the CLI, which are given in multiples of the particle radius).
     
     Parameters
     ----------
@@ -558,8 +559,8 @@ def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle
         Particle radius.
     rest_density
         Rest density of the fluid.
-    smoothing_length
-        Smoothing length of the SPH kernel in absolute distance units (compact support radius of SPH kernel will be twice the smoothing length).
+    compact_support_radius
+        Compact support radius of the SPH kernel in absolute distance units (twice the smoothing length, e.g. `4.0 * particle_radius`).
     cube_size
         Size of the cubes (voxels) used for the marching cubes grid in absolute distance units.
     iso_surface_threshold
@@ -575,7 +576,7 @@ def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle
     global_neighborhood_list
         Flag to return the global neighborhood lists of all particles.
     weighted_neighbor_counts
-        Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j` within the compact support radius `h = 2 * smoothing_length` of the SPH kernel. They are computed together with the densities.
+        Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j` within the compact support radius `h` of the SPH kernel. They are computed together with the densities.
     subdomain_grid
         Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
         The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
