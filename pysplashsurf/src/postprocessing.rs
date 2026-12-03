@@ -122,21 +122,38 @@ pub fn laplacian_smoothing_parallel<'py>(
     // Try to extract the triangle mesh;
     let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
     let mut mesh = mesh.borrow_mut(py);
+    let connectivity = &vertex_connectivity.borrow().connectivity;
 
     if let Some(mesh) = mesh.as_f32_mut() {
         let weights = weights.cast::<PyArray1<f32>>()?.try_readonly()?;
+        let num_vertices = mesh.vertices.len();
+        check_len(
+            "vertex connectivity",
+            connectivity.len(),
+            num_vertices,
+            "vertex",
+        )?;
+        check_len("weights", weights.len(), num_vertices, "vertex")?;
         splashsurf_lib::postprocessing::par_laplacian_smoothing_inplace(
             mesh,
-            &vertex_connectivity.borrow().connectivity,
+            connectivity,
             iterations,
             beta as f32,
             weights.as_slice()?,
         );
     } else if let Some(mesh) = mesh.as_f64_mut() {
         let weights = weights.cast::<PyArray1<f64>>()?.try_readonly()?;
+        let num_vertices = mesh.vertices.len();
+        check_len(
+            "vertex connectivity",
+            connectivity.len(),
+            num_vertices,
+            "vertex",
+        )?;
+        check_len("weights", weights.len(), num_vertices, "vertex")?;
         splashsurf_lib::postprocessing::par_laplacian_smoothing_inplace(
             mesh,
-            &vertex_connectivity.borrow().connectivity,
+            connectivity,
             iterations,
             beta,
             weights.as_slice()?,
@@ -146,6 +163,19 @@ pub fn laplacian_smoothing_parallel<'py>(
     }
 
     Ok(())
+}
+
+/// Returns a `ValueError` if an input does not have the expected number of entries (one per vertex or normal)
+///
+/// The library functions panic in this case, which would surface as a `PanicException` in Python.
+fn check_len(name: &str, len: usize, expected: usize, per: &str) -> PyResult<()> {
+    if len == expected {
+        Ok(())
+    } else {
+        Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "the {name} has {len} entries but {expected} are required (one per {per})"
+        )))
+    }
 }
 
 /// Laplacian smoothing of a normal field
@@ -170,13 +200,22 @@ pub fn laplacian_smoothing_normals_parallel<'py>(
     iterations: usize,
 ) -> PyResult<()> {
     let py = normals.py();
+    let connectivity = &vertex_connectivity.borrow().connectivity;
+    let num_normals = normals.shape().first().copied().unwrap_or(0);
+    check_len(
+        "vertex connectivity",
+        connectivity.len(),
+        num_normals,
+        "normal",
+    )?;
+
     let element_type = normals.dtype();
     if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
         let mut normals = normals.cast::<PyArray2<f32>>()?.try_readwrite()?;
         let normals_vec3: &mut [Vector3<f32>] = bytemuck::cast_slice_mut(normals.as_slice_mut()?);
         splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
             normals_vec3,
-            &vertex_connectivity.borrow().connectivity,
+            connectivity,
             iterations,
         );
     } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
@@ -184,7 +223,7 @@ pub fn laplacian_smoothing_normals_parallel<'py>(
         let normals_vec3: &mut [Vector3<f64>] = bytemuck::cast_slice_mut(normals.as_slice_mut()?);
         splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
             normals_vec3,
-            &vertex_connectivity.borrow().connectivity,
+            connectivity,
             iterations,
         );
     } else {

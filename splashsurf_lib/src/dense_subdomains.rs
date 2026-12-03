@@ -63,7 +63,7 @@ pub(crate) struct ParametersSubdomainGrid<I: Index, R: Real> {
     /// Whether to return the global particle neighborhood list instead of only using per-domain lists internally
     pub global_neighborhood_list: bool,
     /// Whether to compute per particle weighted neighbor counts during the density computation
-    pub compute_weighted_neighbor_counts: bool,
+    pub weighted_neighbor_counts: bool,
 }
 
 impl<I: Index, R: Real> ParametersSubdomainGrid<I, R> {
@@ -265,7 +265,7 @@ pub(crate) fn initialize_parameters<I: Index, R: Real>(
         subdomain_grid,
         chunk_size,
         global_neighborhood_list: parameters.global_neighborhood_list,
-        compute_weighted_neighbor_counts: parameters.compute_weighted_neighbor_counts,
+        weighted_neighbor_counts: parameters.weighted_neighbor_counts,
     })
 }
 
@@ -749,7 +749,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     profile!(parent, "compute_global_density_vector");
     info!("Starting computation of global density vector.");
 
-    let compute_weighted_neighbor_counts = parameters.compute_weighted_neighbor_counts;
+    let compute_weighted_neighbor_counts = parameters.weighted_neighbor_counts;
     let global_particle_densities = Mutex::new(vec![R::zero(); global_particles.len()]);
     let global_weighted_neighbor_counts = Mutex::new(if compute_weighted_neighbor_counts {
         vec![R::zero(); global_particles.len()]
@@ -1522,7 +1522,7 @@ pub fn density_grid_loop_sparse<I: Index, R: Real, K: SymmetricKernel3d<R>>(
 /// [`density_grid_loop_auto`]: the same SIMD kernel, coordinate and distance computations and the same
 /// (fused or non-fused) accumulation. If no SIMD support is detected, this is equivalent to
 /// [`density_grid_loop_sparse`] (just like [`density_grid_loop_auto`] falls back to [`density_grid_loop_scalar`]).
-pub fn density_grid_loop_sparse_auto<K: SymmetricKernel3d<f32>>(
+pub(crate) fn density_grid_loop_sparse_auto<K: SymmetricKernel3d<f32>>(
     levelset_grid: &mut [f32],
     index_cache: &mut Vec<i64>,
     subdomain_particles: &[Vector3<f32>],

@@ -191,15 +191,25 @@ pub fn sequential_compute_particle_densities_filtered<
 /// neighbors `j` within the compact support radius `h`. It is used e.g. for the weights of the feature
 /// preserving weighted Laplacian smoothing of the reconstructed surface (see the `splashsurf` CLI).
 #[inline(always)]
-pub(crate) fn weighted_neighbor_count_contribution<R: Real>(
+pub fn weighted_neighbor_count_contribution<R: Real>(
     squared_distance: R,
     squared_compact_support_radius: R,
 ) -> R {
     R::one() - (squared_distance / squared_compact_support_radius).clamp(R::zero(), R::one())
 }
 
-/// Computes the weighted neighbor counts (see [`weighted_neighbor_count_contribution`]) of all particles from (global) neighborhood lists
-pub(crate) fn compute_weighted_neighbor_counts<R: Real>(
+/// Computes the weighted neighbor counts of all particles from (global) neighborhood lists
+///
+/// The weighted neighbor count of a particle `i` is `sum_j (1 - |x_i - x_j|^2 / h^2)` over all neighbors `j` in
+/// its neighborhood list, where `h` is the compact support radius (see [`weighted_neighbor_count_contribution`]).
+/// The neighborhood lists should contain all neighbors within the compact support radius (excluding the particle
+/// itself), e.g. as returned by [`crate::neighborhood_search::neighborhood_search_spatial_hashing_parallel`] or in
+/// [`SurfaceReconstruction::particle_neighbors`](crate::SurfaceReconstruction::particle_neighbors). The result is
+/// written to `weighted_neighbor_counts` (one value per particle, previous contents are discarded).
+///
+/// The reconstruction can compute the same values more efficiently as part of the density computation, see
+/// [`Parameters::weighted_neighbor_counts`](crate::Parameters::weighted_neighbor_counts).
+pub fn compute_weighted_neighbor_counts<R: Real>(
     particle_positions: &[Vector3<R>],
     particle_neighbor_lists: &[Vec<usize>],
     compact_support_radius: R,

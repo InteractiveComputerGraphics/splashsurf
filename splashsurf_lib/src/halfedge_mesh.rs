@@ -18,7 +18,7 @@ impl<R: Real> TriMesh3dExt<R> for HalfEdgeTriMesh<R> {
 }
 
 /// A half-edge in a [`HalfEdgeTriMesh`]
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct HalfEdge {
     /// Unique global index of this half-edge in the mesh
     pub idx: usize,
@@ -408,6 +408,16 @@ impl<R: Real> HalfEdgeTriMesh<R> {
     #[inline(always)]
     pub fn half_edge_at(&self, idx: usize) -> HalfEdge {
         self.half_edges[idx].unpack(idx)
+    }
+
+    /// Returns an iterator over all half-edges of the mesh in index order
+    ///
+    /// Includes removed half-edges, use [`Self::is_valid_half_edge`] to skip them.
+    pub fn half_edges(&self) -> impl ExactSizeIterator<Item = HalfEdge> + '_ {
+        self.half_edges
+            .iter()
+            .enumerate()
+            .map(|(idx, half_edge)| half_edge.unpack(idx))
     }
 
     /// Returns the number of half-edges in the mesh (including removed half-edges)

@@ -86,7 +86,11 @@ impl PySurfaceReconstruction {
         })
     }
 
-    /// The global neighborhood lists per particle (`None` if they were only computed locally)
+    /// The global neighborhood lists per particle, if requested with `global_neighborhood_list`
+    ///
+    /// Contains the indices of all other particles within the compact support radius. The global approach without
+    /// subdomain grid always returns them, otherwise they are `None` if not requested. If an AABB was set, the lists
+    /// refer to the particles inside of it.
     #[getter]
     fn particle_neighbors<'py>(this: Bound<'py, Self>) -> Option<Py<PyNeighborhoodLists>> {
         this.borrow()
@@ -95,7 +99,11 @@ impl PySurfaceReconstruction {
             .map(|p| p.clone_ref(this.py()))
     }
 
-    /// The global array of per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (`None` if they were not requested)
+    /// The global array of per particle weighted neighbor counts (`None` if they were not requested)
+    ///
+    /// The weighted neighbor count of particle `i` is `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j`
+    /// within the compact support radius `h` of the SPH kernel (twice the smoothing length). If an AABB was set,
+    /// the values refer to the particles inside of it (see `particle_inside_aabb`), like the densities.
     #[getter]
     fn particle_weighted_neighbor_counts<'py>(
         this: Bound<'py, Self>,
@@ -143,7 +151,7 @@ impl PySurfaceReconstruction {
 /// global_neighborhood_list
 ///     Flag to return the global neighborhood lists of all particles.
 /// weighted_neighbor_counts
-///     Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` (computed during the density computation).
+///     Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j` within the compact support radius `h = 2 * smoothing_length` of the SPH kernel. They are computed together with the densities.
 /// subdomain_grid
 ///     Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
 ///     The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
@@ -193,19 +201,19 @@ pub fn reconstruct_surface<'py>(
         SpatialDecomposition::None
     };
 
-    let parameters = splashsurf_lib::Parameters {
+    let mut parameters = splashsurf_lib::Parameters::new(
         particle_radius,
-        rest_density,
-        compact_support_radius: 2.0 * smoothing_length * particle_radius,
-        cube_size: cube_size * particle_radius,
-        iso_surface_threshold,
-        particle_aabb,
-        enable_multi_threading: multi_threading,
-        enable_simd: simd,
-        spatial_decomposition,
-        global_neighborhood_list,
-        compute_weighted_neighbor_counts: weighted_neighbor_counts,
-    };
+        2.0 * smoothing_length * particle_radius,
+        cube_size * particle_radius,
+    );
+    parameters.rest_density = rest_density;
+    parameters.iso_surface_threshold = iso_surface_threshold;
+    parameters.particle_aabb = particle_aabb;
+    parameters.enable_multi_threading = multi_threading;
+    parameters.enable_simd = simd;
+    parameters.spatial_decomposition = spatial_decomposition;
+    parameters.global_neighborhood_list = global_neighborhood_list;
+    parameters.weighted_neighbor_counts = weighted_neighbor_counts;
 
     let element_type = particles.dtype();
     if element_type.is_equiv_to(&np::dtype::<f32>(py)) {

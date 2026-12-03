@@ -317,9 +317,20 @@ impl VertexVertexConnectivity {
         &self.neighbors[self.offsets[vertex]..self.offsets[vertex + 1]]
     }
 
+    /// Returns the neighbor vertices of the given vertex or `None` if the vertex index is out of bounds
+    #[inline]
+    pub fn get_neighbors(&self, vertex: usize) -> Option<&[usize]> {
+        let start = *self.offsets.get(vertex)?;
+        let end = *self.offsets.get(vertex + 1)?;
+        Some(&self.neighbors[start..end])
+    }
+
     /// Iterator over the neighbor lists of all vertices
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[usize]> + '_ {
-        self.offsets.windows(2).map(|w| &self.neighbors[w[0]..w[1]])
+    pub fn iter(&self) -> VertexVertexConnectivityIter<'_> {
+        VertexVertexConnectivityIter {
+            offsets: self.offsets.windows(2),
+            neighbors: &self.neighbors,
+        }
     }
 
     /// Returns the offsets of the neighbor lists of all vertices (one more entry than the number of vertices)
@@ -335,6 +346,85 @@ impl VertexVertexConnectivity {
     /// Converts the connectivity into a separate `Vec` of neighbors per vertex
     pub fn to_vec_vec(&self) -> Vec<Vec<usize>> {
         self.iter().map(|n| n.to_vec()).collect()
+    }
+
+    /// Returns the offsets and the flat storage of the neighbor lists without copying (see [`Self::offsets`] and [`Self::flat_neighbors`])
+    pub fn into_offsets_and_neighbors(self) -> (Vec<usize>, Vec<usize>) {
+        (self.offsets, self.neighbors)
+    }
+}
+
+impl std::ops::Index<usize> for VertexVertexConnectivity {
+    type Output = [usize];
+
+    /// Returns the neighbor vertices of the given vertex (see [`VertexVertexConnectivity::neighbors`])
+    #[inline(always)]
+    fn index(&self, vertex: usize) -> &[usize] {
+        self.neighbors(vertex)
+    }
+}
+
+/// Iterator over the neighbor lists of all vertices of a [`VertexVertexConnectivity`]
+#[derive(Clone, Debug)]
+pub struct VertexVertexConnectivityIter<'a> {
+    offsets: std::slice::Windows<'a, usize>,
+    neighbors: &'a [usize],
+}
+
+impl<'a> Iterator for VertexVertexConnectivityIter<'a> {
+    type Item = &'a [usize];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.offsets.next().map(|w| &self.neighbors[w[0]..w[1]])
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.offsets.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for VertexVertexConnectivityIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.offsets
+            .next_back()
+            .map(|w| &self.neighbors[w[0]..w[1]])
+    }
+}
+
+impl ExactSizeIterator for VertexVertexConnectivityIter<'_> {}
+
+impl std::iter::FusedIterator for VertexVertexConnectivityIter<'_> {}
+
+impl<'a> IntoIterator for &'a VertexVertexConnectivity {
+    type Item = &'a [usize];
+    type IntoIter = VertexVertexConnectivityIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl From<Vec<Vec<usize>>> for VertexVertexConnectivity {
+    /// Converts separate neighbor lists per vertex into the flat representation (copies the lists)
+    fn from(lists: Vec<Vec<usize>>) -> Self {
+        Self::from(lists.as_slice())
+    }
+}
+
+impl<L: AsRef<[usize]>> FromIterator<L> for VertexVertexConnectivity {
+    /// Collects neighbor lists of consecutive vertices into the flat representation
+    fn from_iter<T: IntoIterator<Item = L>>(lists: T) -> Self {
+        let lists = lists.into_iter();
+        let mut connectivity = Self::default();
+        connectivity.offsets.reserve(lists.size_hint().0);
+        for list in lists {
+            connectivity.neighbors.extend_from_slice(list.as_ref());
+            connectivity.offsets.push(connectivity.neighbors.len());
+        }
+        connectivity
     }
 }
 
