@@ -772,8 +772,12 @@ pub(crate) trait CollapseAccess<R: Real> {
 
         // Mark faces and vertex for removal
         {
-            he.face.map(|f| self.remove_triangle(f));
-            he_o.face.map(|f| self.remove_triangle(f));
+            if let Some(f) = he.face {
+                self.remove_triangle(f);
+            }
+            if let Some(f) = he_o.face {
+                self.remove_triangle(f);
+            }
             self.remove_vertex(v_from);
         }
 

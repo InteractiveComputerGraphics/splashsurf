@@ -10,7 +10,7 @@ use crate::{Real, RealConvert};
 use nalgebra::Vector3;
 use numeric_literals::replace_float_literals;
 
-#[cfg(all(target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::float32x4_t;
 
 #[cfg(target_arch = "x86")]
@@ -595,7 +595,7 @@ fn test_discrete_kernel() {
         let diff = (discrete - continuous).abs();
         let rel_diff = diff / continuous;
         if rel_diff > 5e-2 && diff > 1e-1 {
-            eprintln!(
+            panic!(
                 "at r={}, r/h={}, discrete: {}, continuous: {}, diff: {}, rel_diff: {}",
                 r,
                 r / h,
@@ -604,7 +604,6 @@ fn test_discrete_kernel() {
                 diff,
                 rel_diff
             );
-            assert!(false);
         }
     }
 }

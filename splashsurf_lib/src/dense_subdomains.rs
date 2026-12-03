@@ -1223,7 +1223,7 @@ pub fn density_grid_loop_scalar<I: Index, R: Real, K: SymmetricKernel3d<R>>(
         .copied()
         .zip(subdomain_particle_densities.iter().copied())
     {
-        let (lower, upper) = particle_influence_aabb(&p_i, &mc_grid, cube_radius);
+        let (lower, upper) = particle_influence_aabb(&p_i, mc_grid, cube_radius);
 
         // Loop over all grid points around the enclosing cell
         for i in I::range(lower[0], upper[0]).iter() {
@@ -1365,7 +1365,7 @@ pub fn density_grid_loop_neon(
     {
         let v_i = particle_rest_mass / rho_i;
 
-        let (lower, upper) = particle_influence_aabb(&p_i, &mc_grid, cube_radius);
+        let (lower, upper) = particle_influence_aabb(&p_i, mc_grid, cube_radius);
         let lower = lower.map(|i| i as usize);
         let upper = upper.map(|i| i as usize);
 
@@ -1437,16 +1437,9 @@ pub fn density_grid_loop_neon(
                     let flat_point_idx = flat_index_base + k;
                     let w_ij = evaluate_contribution(k, dxy_sq_v);
 
-                    let prev_val = unsafe {
-                        vld1q_f32(levelset_grid.as_ptr().offset(flat_point_idx as isize))
-                    };
+                    let prev_val = unsafe { vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx)) };
                     let val = vmlaq_n_f32(prev_val, w_ij, v_i);
-                    unsafe {
-                        vst1q_f32(
-                            levelset_grid.as_mut_ptr().offset(flat_point_idx as isize),
-                            val,
-                        )
-                    };
+                    unsafe { vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val) };
                 }
 
                 // Handle remainder
@@ -1458,16 +1451,10 @@ pub fn density_grid_loop_neon(
                         // exactly zero to these grid points does not change their values
                         let lane_mask = vcltq_u32(k_offsets, vdupq_n_u32(remainder as u32));
                         let w_ij = vbslq_f32(lane_mask, w_ij, vdupq_n_f32(0.0));
-                        let prev_val = unsafe {
-                            vld1q_f32(levelset_grid.as_ptr().offset(flat_point_idx as isize))
-                        };
+                        let prev_val =
+                            unsafe { vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx)) };
                         let val = vmlaq_n_f32(prev_val, w_ij, v_i);
-                        unsafe {
-                            vst1q_f32(
-                                levelset_grid.as_mut_ptr().offset(flat_point_idx as isize),
-                                val,
-                            )
-                        };
+                        unsafe { vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val) };
                     } else {
                         // At the end of the grid, update the remaining grid points individually
                         let mut w_ij_v = [0.0_f32; LANES];
@@ -1558,7 +1545,7 @@ pub fn density_grid_loop_avx(
     {
         let v_i = particle_rest_mass / rho_i;
 
-        let (lower, upper) = particle_influence_aabb(&p_i, &mc_grid, cube_radius);
+        let (lower, upper) = particle_influence_aabb(&p_i, mc_grid, cube_radius);
         let lower = lower.map(|i| i as usize);
         let upper = upper.map(|i| i as usize);
 
@@ -1740,7 +1727,7 @@ pub(crate) fn density_grid_loop_sparse_auto(
                     let dist_sq = dxy_sq + dz * dz;
                     if dist_sq < support_sq {
                         let w_ij = unsafe { kernel_neon.evaluate_single(dist_sq.sqrt()) };
-                        *value = *value + w_ij * v_i;
+                        *value += w_ij * v_i;
                         true
                     } else {
                         false
@@ -1820,7 +1807,7 @@ fn density_grid_loop_sparse_impl<I: Index, R: Real>(
         .zip(subdomain_particle_densities.iter().copied())
     {
         let v_i = particle_rest_mass / rho_i;
-        let (lower, upper) = particle_influence_aabb(&p_i, &mc_grid, cube_radius);
+        let (lower, upper) = particle_influence_aabb(&p_i, mc_grid, cube_radius);
 
         // Loop over all grid points around the enclosing cell
         for i in I::range(lower[0], upper[0]).iter() {
@@ -2012,16 +1999,15 @@ fn triangulate_subdomain<I: Index, R: Real>(
 
         let mut vertices_inside = [true; 8];
         let mut any_inside = false;
-        for local_point_index in 0..8 {
+        for (local_point_index, vertex_inside) in vertices_inside.iter_mut().enumerate() {
             let point = cell.global_point_index_of(local_point_index).unwrap();
             let flat_point_idx = mc_grid.flatten_point_index(&point);
             let flat_point_idx = flat_point_idx.to_usize().unwrap();
             // Get value of density map
             let density_value = levelset_grid[flat_point_idx];
             // Update inside/outside surface flag
-            let vertex_inside = density_value > parameters.surface_threshold;
-            any_inside |= vertex_inside;
-            vertices_inside[local_point_index] = vertex_inside;
+            *vertex_inside = density_value > parameters.surface_threshold;
+            any_inside |= *vertex_inside;
         }
 
         if !any_inside {
@@ -2631,8 +2617,7 @@ pub(crate) mod subdomain_classification {
 
         // The number of subdomains that have to be checked in each direction
         let subdomain_radius = I::from((ghost_particle_margin / dx).ceil())
-            .map(|i| i.to_i32())
-            .flatten()
+            .and_then(|i| i.to_i32())
             .expect(
                 "ghost particle margin relative to subdomains has to fit in index type and i32",
             );
@@ -2719,13 +2704,12 @@ pub(crate) mod subdomain_classification {
                     // Check if the particle is in the ghost particle margin of the subdomain i,j,k
                     let in_ghost_margin = is_in_ghost_margin(i, j, k);
 
-                    if in_ghost_margin {
-                        if let Some(neighbor_subdomain_ijk) =
+                    if in_ghost_margin
+                        && let Some(neighbor_subdomain_ijk) =
                             checked_apply_step_ijk(subdomain_ijk, i, j, k)
-                            && let Some(cell) = subdomain_grid.get_cell(neighbor_subdomain_ijk)
-                        {
-                            subdomains.push(subdomain_grid.flatten_cell_index(&cell));
-                        }
+                        && let Some(cell) = subdomain_grid.get_cell(neighbor_subdomain_ijk)
+                    {
+                        subdomains.push(subdomain_grid.flatten_cell_index(&cell));
                     }
                 }
             }
@@ -2977,6 +2961,7 @@ fn gather_subdomain_data<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::TestRng;
 
     /// The decomposition with dense counters has to produce the same subdomains as the decomposition
     /// with hash maps (sorted by flat index, with the particles sorted by index), for any number of chunks
@@ -2984,13 +2969,8 @@ mod tests {
     fn test_decomposition_dense_identical_to_sparse() {
         let particle_radius = 0.025_f32;
         // Particles in random order
-        let mut state = 1234_u64;
-        let mut random = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 40) as f32 / (1u64 << 24) as f32
-        };
+        let mut rng = TestRng::new(1234);
+        let mut random = || rng.next_f32();
         let particles: Vec<Vector3<f32>> = (0..20000)
             .map(|_| Vector3::new(random(), random(), random()) * 1.5)
             .collect();
@@ -3059,13 +3039,8 @@ mod tests {
     /// mesh does not depend on which copy of the vertex is kept (see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries))
     fn check_boundary_vertices_identical<R: Real>(enable_simd: bool) {
         let particle_radius = R::from_f64(0.025).unwrap();
-        let mut state = 4321_u64;
-        let mut random = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            R::from_f64((state >> 40) as f64 / (1u64 << 24) as f64 * 1.5).unwrap()
-        };
+        let mut rng = TestRng::new(4321);
+        let mut random = || R::from_f64(rng.next_f32() as f64 * 1.5).unwrap();
         let particles: Vec<Vector3<R>> = (0..10000)
             .map(|_| Vector3::new(random(), random(), random()))
             .collect();
@@ -3189,13 +3164,8 @@ mod tests {
 
         // Jittered particles covering the subdomain and its margin
         let extent = cubes_per_subdomain as f32 * cube_size;
-        let mut state = 4242_u64;
-        let mut random = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 40) as f32 / (1u64 << 24) as f32
-        };
+        let mut rng = TestRng::new(4242);
+        let mut random = || rng.next_f32();
         let particles: Vec<Vector3<f32>> = (0..3000)
             .map(|_| {
                 subdomain_min

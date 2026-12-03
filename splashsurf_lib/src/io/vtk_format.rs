@@ -324,7 +324,7 @@ fn surface_mesh_from_unstructured_grid<R: Real>(
         }
 
         cell_verts
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .enumerate()
             .map(|(cell_idx, cell)| {
                 let is_triangle = cell[0] == 3;

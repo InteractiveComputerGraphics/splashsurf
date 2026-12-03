@@ -314,6 +314,10 @@ impl std::ops::Index<usize> for FlatNeighborhoodList {
 pub trait NeighborhoodList {
     /// Returns the total number of particles this list has neighborhood information about
     fn len(&self) -> usize;
+    /// Returns whether this list has neighborhood information about no particles
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// Returns the neighborhood list of the given particle
     fn neighbors(&self, particle_i: usize) -> &[usize];
 }
@@ -525,7 +529,7 @@ fn neighborhood_search_flat_filtered_impl<
             // Compute the total number of particles that are neighbor candidates
             let num_candidates: usize = cell_buffer
                 .iter()
-                .filter_map(|c| particles_per_cell.get(&c))
+                .filter_map(|c| particles_per_cell.get(c))
                 .map(|(indices, _)| indices.len())
                 .sum();
             candidate_buffer.resize(num_candidates, (0, R::zero()));
@@ -534,7 +538,7 @@ fn neighborhood_search_flat_filtered_impl<
             let mut counter = 0;
             cell_buffer
                 .iter()
-                .filter_map(|c| particles_per_cell.get(&c))
+                .filter_map(|c| particles_per_cell.get(c))
                 .for_each(|(indices, positions)| {
                     for (&particle_j, pos_j) in indices.iter().zip(positions.iter()) {
                         candidate_buffer[counter] = (particle_j, (pos_j - pos_i).norm_squared());
@@ -1124,7 +1128,7 @@ pub struct NeighborhoodStats {
 }
 
 /// Computes stats (avg. neighbors, histogram) of the given neighborhood list
-pub fn compute_neigborhood_stats(neighborhood_list: &Vec<Vec<usize>>) -> NeighborhoodStats {
+pub fn compute_neigborhood_stats(neighborhood_list: &[Vec<usize>]) -> NeighborhoodStats {
     let mut max_neighbors = 0;
     let mut total_neighbors = 0;
     let mut particles_with_neighbors = 0;
@@ -1226,7 +1230,7 @@ fn sequential_generate_cell_to_particle_map_with_positions<I: Index, R: Real>(
                 )
             });
         cell_indices.push(particle_i);
-        cell_positions.push(particle.clone());
+        cell_positions.push(*particle);
     }
 
     particles_per_cell
@@ -1261,16 +1265,12 @@ fn parallel_generate_cell_to_particle_map<I: Index, R: Real>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::TestRng;
 
     /// Random particles (with some duplicates) for comparisons of the neighborhood search variants
     fn test_particles<R: Real>(n: usize) -> Vec<Vector3<R>> {
-        let mut state = 12345u64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            R::from_f64((state >> 11) as f64 / (1u64 << 53) as f64).unwrap()
-        };
+        let mut rng = TestRng::new(12345);
+        let mut next = || R::from_f64(rng.next_f64()).unwrap();
         let mut particles: Vec<_> = (0..n)
             .map(|_| Vector3::new(next(), next(), next()))
             .collect();

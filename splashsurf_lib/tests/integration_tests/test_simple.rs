@@ -122,14 +122,9 @@ fn test_edge_above_threshold_to_outside_of_compact_support_subdomains() {
 /// Tests that the weighted neighbor counts are only returned if requested and match a brute-force reference for both strategies
 #[test]
 fn test_weighted_neighbor_counts() {
-    // Jittered lattice of particles spanning multiple subdomains (simple LCG for deterministic jitter)
-    let mut state = 12345u64;
-    let mut jitter = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((state >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 0.02
-    };
+    // Jittered lattice of particles spanning multiple subdomains (deterministic jitter)
+    let mut rng = super::TestRng::new(12345);
+    let mut jitter = || (rng.next_f64() - 0.5) * 0.02;
     let n = 10;
     let mut particle_positions: Vec<Vector3<f64>> = Vec::with_capacity(n * n * n);
     for i in 0..n {

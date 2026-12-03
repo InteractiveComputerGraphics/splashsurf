@@ -2,7 +2,7 @@ use nalgebra::Vector3;
 use splashsurf_lib::Aabb3d;
 use splashsurf_lib::neighborhood_search::*;
 
-fn sort_neighborhood_lists(neighborhood_list: &mut Vec<Vec<usize>>) {
+fn sort_neighborhood_lists(neighborhood_list: &mut [Vec<usize>]) {
     for neighbors in neighborhood_list.iter_mut() {
         neighbors.sort_unstable();
     }
