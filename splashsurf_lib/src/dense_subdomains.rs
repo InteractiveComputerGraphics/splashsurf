@@ -1321,6 +1321,9 @@ pub fn density_grid_loop_neon(
     );
 
     let kernel_neon = kernel::CubicSplineKernelNeonF32::new(kernel.compact_support_radius());
+    // Rows with at least this squared distance to the particle are in the outer branch of the kernel
+    // (equivalent to `kernel_neon.is_outer_branch(dxy_sq.sqrt())`, see below)
+    let outer_min_dxy_sq = kernel_neon.outer_branch_min_squared_distance();
 
     profile!("density grid loop (neon)");
     let mc_grid = subdomain_mc_grid;
@@ -1365,6 +1368,9 @@ pub fn density_grid_loop_neon(
         unsafe { vst1q_f32(grid_zs_table.as_mut_ptr().add(k), grid_zs) };
     }
 
+    // Squared distances in y-direction of the particle to the grid points (reused for all particles)
+    let mut dy_sq_table = Vec::<f32>::new();
+
     for (p_i, rho_i) in subdomain_particles
         .iter()
         .copied()
@@ -1375,6 +1381,15 @@ pub fn density_grid_loop_neon(
         let (lower, upper) = particle_influence_aabb(&p_i, mc_grid, cube_radius);
         let lower = lower.map(|i| i as usize);
         let upper = upper.map(|i| i as usize);
+
+        // The squared distances in y-direction are the same for all planes of grid points
+        dy_sq_table.clear();
+        dy_sq_table.extend((lower[1]..upper[1]).map(|j| {
+            let global_j = subdomain_ijk[1] * mc_cells[1] + j as u32;
+            let grid_y = global_j as f32 * cube_size + global_min[1];
+            let dy = p_i[1] - grid_y;
+            dy * dy
+        }));
 
         // Broadcast particle coordinate once per particle
         let particle_zs = vdupq_n_f32(p_i[2]);
@@ -1409,12 +1424,9 @@ pub fn density_grid_loop_neon(
                 continue;
             }
 
-            for j in lower[1]..upper[1] {
-                let global_j = subdomain_ijk[1] * mc_cells[1] + j as u32;
-                let grid_y = global_j as f32 * cube_size + global_min[1];
-                let dy = p_i[1] - grid_y;
+            for (j, &dy_sq) in (lower[1]..upper[1]).zip(dy_sq_table.iter()) {
                 // Same operations (and rounding) as a per-lane `dx * dx + dy * dy`
-                let dxy_sq = dx_sq + dy * dy;
+                let dxy_sq = dx_sq + dy_sq;
                 // Skip rows of grid points that are completely outside the kernel support
                 if dxy_sq >= support_sq_conservative {
                     continue;
@@ -1424,7 +1436,7 @@ pub fn density_grid_loop_neon(
                 // on the row: if that distance is in the outer branch of the kernel, the outer
                 // polynomial gives exactly the same values (the squared distances of the points are
                 // `dxy_sq` plus a non-negative value, and the rounded square root is monotonic)
-                let outer = kernel_neon.is_outer_branch(dxy_sq.sqrt());
+                let outer = dxy_sq >= outer_min_dxy_sq;
 
                 // Restrict the row to the grid points that may be inside the kernel support.
                 // The range is computed only from global quantities, so neighboring subdomains
@@ -1466,8 +1478,11 @@ pub fn density_grid_loop_neon(
                             };
                         }
 
-                        // Handle remainder
-                        if remainder > 0 {
+                        // Handle the remainder of the row with a masked vector. This is done for every
+                        // row, even without a remainder (then all lanes are masked): a data-dependent
+                        // branch per row is mispredicted often (most rows are short), which costs more
+                        // than the additional vector.
+                        {
                             let flat_point_idx = flat_index_base + k_end_aligned;
                             let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v, $outer);
                             if flat_point_idx + LANES <= levelset_grid.len() {
