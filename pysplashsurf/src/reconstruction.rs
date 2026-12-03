@@ -124,7 +124,8 @@ impl PySurfaceReconstruction {
 
 /// Performs a surface reconstruction from the given particles without additional post-processing
 ///
-/// Note that all parameters use absolute distance units and are not relative to the particle radius.
+/// Note that all lengths use absolute distance units and are not relative to the particle radius (unlike the
+/// parameters of `reconstruction_pipeline` and the CLI, which are given in multiples of the particle radius).
 ///
 /// Parameters
 /// ----------
@@ -134,8 +135,8 @@ impl PySurfaceReconstruction {
 ///     Particle radius.
 /// rest_density
 ///     Rest density of the fluid.
-/// smoothing_length
-///     Smoothing length of the SPH kernel in absolute distance units (compact support radius of SPH kernel will be twice the smoothing length).
+/// compact_support_radius
+///     Compact support radius of the SPH kernel in absolute distance units (twice the smoothing length, e.g. `4.0 * particle_radius`).
 /// cube_size
 ///     Size of the cubes (voxels) used for the marching cubes grid in absolute distance units.
 /// iso_surface_threshold
@@ -151,7 +152,7 @@ impl PySurfaceReconstruction {
 /// global_neighborhood_list
 ///     Flag to return the global neighborhood lists of all particles.
 /// weighted_neighbor_counts
-///     Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j` within the compact support radius `h = 2 * smoothing_length` of the SPH kernel. They are computed together with the densities.
+///     Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j` within the compact support radius `h` of the SPH kernel. They are computed together with the densities.
 /// subdomain_grid
 ///     Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
 ///     The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
@@ -164,7 +165,7 @@ impl PySurfaceReconstruction {
 #[pyfunction]
 #[pyo3(name = "reconstruct_surface")]
 #[pyo3(signature = (particles, *,
-    particle_radius, rest_density = 1000.0, smoothing_length, cube_size, iso_surface_threshold = 0.6,
+    particle_radius, rest_density = 1000.0, compact_support_radius, cube_size, iso_surface_threshold = 0.6,
     aabb_min = None, aabb_max = None,
     multi_threading = true, simd = true, global_neighborhood_list = false, weighted_neighbor_counts = false,
     subdomain_grid = true, subdomain_grid_auto_disable = true, subdomain_num_cubes_per_dim = 64
@@ -173,7 +174,7 @@ pub fn reconstruct_surface<'py>(
     particles: &Bound<'py, PyUntypedArray>,
     particle_radius: f64,
     rest_density: f64,
-    smoothing_length: f64,
+    compact_support_radius: f64,
     cube_size: f64,
     iso_surface_threshold: f64,
     aabb_min: Option<[f64; 3]>,
@@ -201,11 +202,8 @@ pub fn reconstruct_surface<'py>(
         SpatialDecomposition::None
     };
 
-    let mut parameters = splashsurf_lib::Parameters::new(
-        particle_radius,
-        2.0 * smoothing_length * particle_radius,
-        cube_size * particle_radius,
-    );
+    let mut parameters =
+        splashsurf_lib::Parameters::new(particle_radius, compact_support_radius, cube_size);
     parameters.rest_density = rest_density;
     parameters.iso_surface_threshold = iso_surface_threshold;
     parameters.particle_aabb = particle_aabb;
