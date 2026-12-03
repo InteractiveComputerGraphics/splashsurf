@@ -6,6 +6,8 @@
 
 use crate::uniform_grid::UniformGrid;
 use crate::utils::UnsafeSlice;
+#[cfg(target_arch = "aarch64")]
+use crate::utils::{try_cast_mut, try_cast_ref, try_cast_slice};
 use crate::{Aabb3d, HashState, Index, MapType, ParallelMapType, Real, new_map, profile};
 use nalgebra::Vector3;
 use rayon::prelude::*;
@@ -635,24 +637,22 @@ fn collect_neighbors_dense_grid_flat_filtered<
     if !STORE_INDICES
         && STORE_DISTANCES
         && enable_simd
-        && std::any::TypeId::of::<R>() == std::any::TypeId::of::<f32>()
-        && std::arch::is_aarch64_feature_detected!("neon")
+        && crate::utils::detect_simd_support() == Some(crate::utils::SimdFeatures::Neon)
+        && let Some(sorted_positions) = try_cast_slice::<_, Vector3<f32>>(&sorted_positions)
+        && let Some(particle_positions) = try_cast_slice::<_, Vector3<f32>>(particle_positions)
+        && let Some(squared_distances) = try_cast_mut::<Vec<R>, Vec<f32>>(squared_distances)
+        && let Some(&search_radius_squared) = try_cast_ref::<R, f32>(&search_radius_squared)
     {
         profile!("collect particle neighbors");
-        // SAFETY: `R` is `f32` (checked above)
+        // SAFETY: NEON is supported (checked above) and the cell ranges were computed above for the sorted positions
         unsafe {
-            let as_f32 = |v: &[Vector3<R>]| {
-                std::slice::from_raw_parts(v.as_ptr() as *const Vector3<f32>, v.len())
-            };
-            let squared_distances = &mut *(squared_distances as *mut Vec<R> as *mut Vec<f32>);
-            let search_radius_squared = *(&search_radius_squared as *const R as *const f32);
             collect_squared_distances_dense_grid_neon(
                 [nx, ny, nz],
                 &cell_start,
                 &particle_cells,
                 &particle_slots,
-                as_f32(&sorted_positions),
-                as_f32(particle_positions),
+                sorted_positions,
+                particle_positions,
                 search_radius_squared,
                 &mut neighborhood_list.offsets,
                 squared_distances,
@@ -835,6 +835,10 @@ const COMPRESS_LANES_LUT: [[u8; 16]; 16] = {
 /// candidates are tested at once, the squared distances of the neighbors among them are compacted with a
 /// table lookup and stored as a full vector at the end of the output (the buffer has space for this).
 /// Instead of comparing particle indices, the particle itself is excluded by skipping its slot in its own cell.
+///
+/// # Safety
+/// The CPU has to support NEON and the ranges in `cell_start` have to be valid ranges of `sorted_positions`
+/// (as computed by the caller). The lengths of the inputs are checked by assertions.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]

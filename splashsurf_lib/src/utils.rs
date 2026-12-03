@@ -347,3 +347,36 @@ pub(crate) fn detect_simd_support() -> Option<SimdFeatures> {
 
     None
 }
+
+/// Returns the reference as a reference to `U` if `T` and `U` are the same type
+///
+/// Together with the other `try_cast` functions, this allows to use specialized implementations
+/// (e.g. SIMD for `f32`) in generic code.
+pub(crate) fn try_cast_ref<T: 'static, U: 'static>(value: &T) -> Option<&U> {
+    (value as &dyn std::any::Any).downcast_ref()
+}
+
+/// Returns the mutable reference as a mutable reference to `U` if `T` and `U` are the same type
+pub(crate) fn try_cast_mut<T: 'static, U: 'static>(value: &mut T) -> Option<&mut U> {
+    (value as &mut dyn std::any::Any).downcast_mut()
+}
+
+/// Returns the slice as a slice of `U` if `T` and `U` are the same type
+pub(crate) fn try_cast_slice<T: 'static, U: 'static>(slice: &[T]) -> Option<&[U]> {
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<U>() {
+        // SAFETY: `T` and `U` are the same type
+        Some(unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<U>(), slice.len()) })
+    } else {
+        None
+    }
+}
+
+/// Returns the mutable slice as a mutable slice of `U` if `T` and `U` are the same type
+pub(crate) fn try_cast_slice_mut<T: 'static, U: 'static>(slice: &mut [T]) -> Option<&mut [U]> {
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<U>() {
+        // SAFETY: `T` and `U` are the same type
+        Some(unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<U>(), slice.len()) })
+    } else {
+        None
+    }
+}
