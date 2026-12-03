@@ -58,11 +58,9 @@ pub(crate) fn reconstruct_surface_subdomain_grid<I: Index, R: Real>(
     output_surface.mesh = global_mesh;
     output_surface.particle_densities = Some(particle_densities);
     output_surface.particle_weighted_neighbor_counts = particle_weighted_neighbor_counts;
-    // The global neighborhood lists are only returned if requested (requires merging). Reset them otherwise,
+    // The global neighborhood lists are only computed if requested (requires merging). Reset them otherwise,
     // so that a reused output does not keep the lists of a previous reconstruction.
-    output_surface.particle_neighbors = parameters
-        .global_neighborhood_list
-        .then_some(particle_neighbors);
+    output_surface.particle_neighbors = particle_neighbors;
     Ok(())
 }
 

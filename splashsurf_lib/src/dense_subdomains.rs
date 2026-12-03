@@ -779,7 +779,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     global_particles: &[Vector3<R>],
     subdomains: &Subdomains<I>,
     enable_simd: bool,
-) -> (Vec<R>, Option<Vec<R>>, Vec<Vec<usize>>) {
+) -> (Vec<R>, Option<Vec<R>>, Option<Vec<Vec<usize>>>) {
     profile!(parent, "compute_global_density_vector");
     info!("Starting computation of global density vector.");
 
@@ -790,7 +790,12 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     } else {
         Vec::new()
     });
-    let global_neighbors = Mutex::new(vec![Vec::new(); global_particles.len()]);
+    // Only allocated if requested (one empty `Vec` per particle is already 24 bytes per particle)
+    let global_neighbors = Mutex::new(if parameters.global_neighborhood_list {
+        vec![Vec::new(); global_particles.len()]
+    } else {
+        Vec::new()
+    });
 
     /// Thread local buffers for the density computation of a subdomain
     #[derive(Default)]
@@ -951,7 +956,9 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     let global_particle_densities = global_particle_densities.into_inner();
     let global_weighted_neighbor_counts =
         compute_weighted_neighbor_counts.then(|| global_weighted_neighbor_counts.into_inner());
-    let global_neighbors = global_neighbors.into_inner();
+    let global_neighbors = parameters
+        .global_neighborhood_list
+        .then(|| global_neighbors.into_inner());
 
     (
         global_particle_densities,
