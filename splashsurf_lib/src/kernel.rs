@@ -245,6 +245,28 @@ impl CubicSplineKernelNeonF32 {
         r_min * self.compact_support_inv > 0.5
     }
 
+    /// Returns the smallest squared distance `d` with `is_outer_branch(d.sqrt())`
+    ///
+    /// For non-negative squared distances `d`, `d >= outer_branch_min_squared_distance()` is equivalent to
+    /// `is_outer_branch(d.sqrt())` (without a square root per check): the correctly rounded square root and
+    /// the check are monotonic, so the threshold is found by a binary search over the bits of the
+    /// non-negative floats (which are ordered like the integers).
+    pub fn outer_branch_min_squared_distance(&self) -> f32 {
+        // Invariant: the check is false for `lo` and true for `hi`
+        let (mut lo, mut hi) = (0.0_f32.to_bits(), f32::INFINITY.to_bits());
+        assert!(!self.is_outer_branch(f32::from_bits(lo).sqrt()));
+        assert!(self.is_outer_branch(f32::from_bits(hi).sqrt()));
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.is_outer_branch(f32::from_bits(mid).sqrt()) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        f32::from_bits(hi)
+    }
+
     /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
     ///
     /// Returns exactly the same values as [`Self::evaluate`] if all distances are in the outer branch (see
@@ -391,6 +413,19 @@ fn test_cubic_spline_kernel_neon_outer_branch() {
         let rs = (0..64)
             .map(|i| f32::from_bits(r_min.to_bits() + i))
             .chain((0..=1100).map(|i| r_min + (1.1 * h - r_min) * i as f32 / 1100.0));
+        // The threshold for squared distances is equivalent to the check of their square root
+        let d_min = neon.outer_branch_min_squared_distance();
+        for d in (0..64)
+            .map(|i| f32::from_bits(d_min.to_bits() - 32 + i))
+            .chain((0..=1000).map(|i| 1.2 * h * h * i as f32 / 1000.0))
+        {
+            assert_eq!(
+                d >= d_min,
+                neon.is_outer_branch(d.sqrt()),
+                "threshold differs at d={d} (h={h})"
+            );
+        }
+
         for r in rs {
             assert!(
                 neon.is_outer_branch(r),
