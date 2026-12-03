@@ -31,6 +31,7 @@ The following changes are present in the `main` branch of the repository and are
  - Lib: Faster parallel construction of `HalfEdgeTriMesh` from closed, manifold meshes (used by the mesh cleanup and the barnacle decimation) with less temporary memory: the half-edge index of each directed edge is computed in place of the numbering of the half-edge pairs (4 instead of 8 bytes per directed edge), the vertex connectivity reuses the storage of the opposite edges, the prefix sum of the vertex buckets is computed in parallel and a redundant check for duplicate directed edges was removed (identical results)
  - Lib: Faster level-set evaluation of sparse subdomains in the subdomain-grid reconstruction (about half the time): the cells adjacent to a grid point are collected only once, when the point crosses the surface threshold, instead of after every update of a point above the threshold (identical results)
  - Lib: About 2x faster reading of XYZ files: the file is read in parallel chunks directly into the memory of the returned particles instead of into a separate buffer that is converted afterwards (identical results)
+ - CLI: The `reconstruction_pipeline` no longer copies the mesh for the post-processing unless the raw mesh is requested (`output_raw_mesh`), the post-processing works on the mesh of the reconstruction directly (identical results). As documented, the mesh of the returned raw reconstruction is now only set if the raw mesh was requested (previously it was also kept when the mesh was modified by the post-processing)
 
 ## Version 0.14.2
 
