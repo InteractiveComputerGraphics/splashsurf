@@ -230,17 +230,25 @@ pub fn neighborhood_search_spatial_hashing_filtered<I: Index, R: Real>(
 }
 
 /// Stores particle neighborhood lists contiguously in memory using a second offset array
+///
+/// The neighbors of particle `i` are `neighbors[offsets[i]..offsets[i + 1]]`. This is the output buffer
+/// of the flat neighborhood searches (e.g. [`neighborhood_search_spatial_hashing_flat`]), which fill it in
+/// place and reuse its allocations. Therefore, its fields are public and their consistency is not enforced.
+/// The accessors have the same names and semantics as the ones of [`VertexVertexConnectivity`](crate::mesh::VertexVertexConnectivity),
+/// which can be created from the two arrays without copying with
+/// [`VertexVertexConnectivity::from_offsets_and_neighbors`](crate::mesh::VertexVertexConnectivity::from_offsets_and_neighbors).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlatNeighborhoodList {
-    /// Offsets to the start of the neighborhood list of the given particle (very last entry contains total number of neighbor particles)
-    pub neighbor_ptr: Vec<usize>,
-    /// Flat particle neighborhood list storage
+    /// Offsets of the neighborhood lists of all particles (one more entry than the number of particles, the last entry is the total number of neighbors)
+    pub offsets: Vec<usize>,
+    /// Neighborhood lists of all particles
     pub neighbors: Vec<usize>,
 }
 
 impl Default for FlatNeighborhoodList {
     fn default() -> Self {
         Self {
-            neighbor_ptr: vec![0],
+            offsets: vec![0],
             neighbors: vec![],
         }
     }
@@ -249,42 +257,54 @@ impl Default for FlatNeighborhoodList {
 impl FlatNeighborhoodList {
     /// Returns the total number of particles this list has neighborhood information about
     pub fn len(&self) -> usize {
-        self.neighbor_ptr.len() - 1
+        self.offsets.len() - 1
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &[usize]> + '_ {
-        (0..self.neighbor_ptr.len()).flat_map(|i| self.get_neighbors(i))
+    /// Returns whether this list has neighborhood information about no particle
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
-    /// Returns a slice containing the neighborhood list of the given particle
+    /// Returns the neighborhood list of the given particle, panics if the particle index is out of bounds
+    #[inline(always)]
+    pub fn neighbors(&self, particle_i: usize) -> &[usize] {
+        &self.neighbors[self.offsets[particle_i]..self.offsets[particle_i + 1]]
+    }
+
+    /// Returns the neighborhood list of the given particle or `None` if the particle index is out of bounds
     pub fn get_neighbors(&self, particle_i: usize) -> Option<&[usize]> {
-        let range = self
-            .neighbor_ptr
-            .get(particle_i)
-            .copied()
-            .zip(self.neighbor_ptr.get(particle_i + 1).copied());
-        range.and_then(|(start, end)| self.neighbors.get(start..end))
+        let start = *self.offsets.get(particle_i)?;
+        let end = *self.offsets.get(particle_i + 1)?;
+        self.neighbors.get(start..end)
     }
 
-    /// Returns a mutable slice containing the neighborhood list of the given particle
+    /// Returns the mutable neighborhood list of the given particle or `None` if the particle index is out of bounds
     pub fn get_neighbors_mut(&mut self, particle_i: usize) -> Option<&mut [usize]> {
-        let range = self
-            .neighbor_ptr
-            .get(particle_i)
-            .copied()
-            .zip(self.neighbor_ptr.get(particle_i + 1).copied());
-        range.and_then(|(start, end)| self.neighbors.get_mut(start..end))
+        let start = *self.offsets.get(particle_i)?;
+        let end = *self.offsets.get(particle_i + 1)?;
+        self.neighbors.get_mut(start..end)
+    }
+
+    /// Returns an iterator over the neighborhood lists of all particles
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[usize]> + '_ {
+        self.offsets
+            .windows(2)
+            .map(|range| &self.neighbors[range[0]..range[1]])
     }
 
     /// Converts this flat neighbor list to its nested `Vec` representation
-    pub fn to_vec_vec(self) -> Vec<Vec<usize>> {
-        let num_particles = self.len();
-        let mut neighbor_list = vec![Vec::new(); num_particles];
-        neighbor_list
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, nl)| nl.extend(self.get_neighbors(i).unwrap().iter().copied()));
-        neighbor_list
+    pub fn to_vec_vec(&self) -> Vec<Vec<usize>> {
+        self.iter().map(<[usize]>::to_vec).collect()
+    }
+}
+
+impl std::ops::Index<usize> for FlatNeighborhoodList {
+    type Output = [usize];
+
+    /// Returns the neighborhood list of the given particle (see [`FlatNeighborhoodList::neighbors`])
+    #[inline(always)]
+    fn index(&self, particle_i: usize) -> &[usize] {
+        self.neighbors(particle_i)
     }
 }
 
@@ -302,7 +322,7 @@ impl NeighborhoodList for FlatNeighborhoodList {
     }
 
     fn neighbors(&self, particle_i: usize) -> &[usize] {
-        self.get_neighbors(particle_i).unwrap()
+        self.neighbors(particle_i)
     }
 }
 
@@ -363,10 +383,10 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
 /// Performs a neighborhood search like [`neighborhood_search_spatial_hashing_flat_filtered`] and additionally stores the squared distance of every neighbor
 ///
 /// The squared distances are stored in the same order as `neighborhood_list.neighbors`, i.e. the squared
-/// distances of the neighbors of particle `i` are `squared_distances[neighbor_ptr[i]..neighbor_ptr[i + 1]]`.
+/// distances of the neighbors of particle `i` are `squared_distances[offsets[i]..offsets[i + 1]]`.
 /// They are bitwise identical to `(x_j - x_i).norm_squared()` of the neighbor at `x_j` of the particle at `x_i`.
 ///
-/// If `store_indices` is `false`, only the offsets `neighborhood_list.neighbor_ptr` and the squared distances
+/// If `store_indices` is `false`, only the offsets `neighborhood_list.offsets` and the squared distances
 /// are computed and `neighborhood_list.neighbors` is left empty.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances<
@@ -442,9 +462,9 @@ fn neighborhood_search_flat_filtered_impl<
         .expect("Failed to construct grid for neighborhood search!");
 
     {
-        neighborhood_list.neighbor_ptr.clear();
+        neighborhood_list.offsets.clear();
         neighborhood_list
-            .neighbor_ptr
+            .offsets
             .resize(particle_positions.len() + 1, 0);
         neighborhood_list.neighbors.clear();
         squared_distances.clear();
@@ -483,7 +503,7 @@ fn neighborhood_search_flat_filtered_impl<
         let mut n = 0;
         for (particle_i, pos_i) in particle_positions.iter().enumerate() {
             // Store start index of the current particle neighbor list
-            neighborhood_list.neighbor_ptr[particle_i] = n;
+            neighborhood_list.offsets[particle_i] = n;
 
             if !filter(particle_i) {
                 continue;
@@ -535,7 +555,7 @@ fn neighborhood_search_flat_filtered_impl<
             }
         }
         // Store end of the last neighbor list
-        *neighborhood_list.neighbor_ptr.last_mut().unwrap() = n;
+        *neighborhood_list.offsets.last_mut().unwrap() = n;
     }
 }
 
@@ -634,7 +654,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
                 as_f32(&sorted_positions),
                 as_f32(particle_positions),
                 search_radius_squared,
-                &mut neighborhood_list.neighbor_ptr,
+                &mut neighborhood_list.offsets,
                 squared_distances,
                 filter,
             );
@@ -647,10 +667,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
     {
         profile!("collect particle neighbors");
 
-        let FlatNeighborhoodList {
-            neighbor_ptr,
-            neighbors,
-        } = neighborhood_list;
+        let FlatNeighborhoodList { offsets, neighbors } = neighborhood_list;
 
         // The neighbors are written without branching: every candidate is written to the next free
         // slot of the buffer, but the number of neighbors `n` is only incremented if the candidate
@@ -687,7 +704,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
 
         for (particle_i, pos_i) in particle_positions.iter().enumerate() {
             // Store start index of the current particle neighbor list
-            neighbor_ptr[particle_i] = n;
+            offsets[particle_i] = n;
 
             if !filter(particle_i) {
                 continue;
@@ -780,7 +797,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
         if STORE_DISTANCES {
             squared_distances.truncate(n);
         }
-        *neighbor_ptr.last_mut().unwrap() = n;
+        *offsets.last_mut().unwrap() = n;
     }
 }
 
@@ -829,7 +846,7 @@ unsafe fn collect_squared_distances_dense_grid_neon(
     sorted_positions: &[Vector3<f32>],
     particle_positions: &[Vector3<f32>],
     search_radius_squared: f32,
-    neighbor_ptr: &mut [usize],
+    offsets: &mut [usize],
     squared_distances: &mut Vec<f32>,
     filter: impl Fn(usize) -> bool,
 ) {
@@ -876,7 +893,7 @@ unsafe fn collect_squared_distances_dense_grid_neon(
     squared_distances.clear();
     let mut n = 0;
     for (particle_i, pos_i) in particle_positions.iter().enumerate() {
-        neighbor_ptr[particle_i] = n;
+        offsets[particle_i] = n;
 
         if !filter(particle_i) {
             continue;
@@ -936,7 +953,7 @@ unsafe fn collect_squared_distances_dense_grid_neon(
         collect_range(out, &mut n, slot + 1, cell_start[c + 1], pos_i);
     }
     squared_distances.truncate(n);
-    *neighbor_ptr.last_mut().unwrap() = n;
+    *offsets.last_mut().unwrap() = n;
 }
 
 /// Performs a neighborhood search (multithreaded implementation)
@@ -1305,9 +1322,9 @@ mod tests {
             filter,
         );
 
-        assert_eq!(with_indices.neighbor_ptr, reference.neighbor_ptr);
+        assert_eq!(with_indices.offsets, reference.offsets);
         assert_eq!(with_indices.neighbors, reference.neighbors);
-        assert_eq!(without_indices.neighbor_ptr, reference.neighbor_ptr);
+        assert_eq!(without_indices.offsets, reference.offsets);
         assert!(without_indices.neighbors.is_empty());
         assert_eq!(distances_with_indices.len(), reference.neighbors.len());
 
@@ -1316,7 +1333,7 @@ mod tests {
             if !filter(i) {
                 assert!(reference.neighbors(i).is_empty());
             }
-            let range = reference.neighbor_ptr[i]..reference.neighbor_ptr[i + 1];
+            let range = reference.offsets[i]..reference.offsets[i + 1];
             for (k, &j) in range.zip(reference.neighbors(i)) {
                 let (d1, d2) = (distances_with_indices[k], distances_without_indices[k]);
                 let expected = (particles[j] - particles[i]).norm_squared();

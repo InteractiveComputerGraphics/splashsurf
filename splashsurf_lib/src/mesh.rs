@@ -264,7 +264,8 @@ impl<R: Real> PointCloud3d<R> {
 ///
 /// The neighbor lists of all vertices are stored contiguously in a single flat array (instead of a
 /// separate `Vec` per vertex, which is costly to create and to free for large meshes). The neighbors
-/// of vertex `i` are `neighbors[offsets[i]..offsets[i + 1]]`.
+/// of vertex `i` are `neighbors[offsets[i]..offsets[i + 1]]`. The particle neighborhood lists
+/// [`FlatNeighborhoodList`](crate::neighborhood_search::FlatNeighborhoodList) use the same layout and accessors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VertexVertexConnectivity {
     /// Offsets of the neighbor lists of all vertices (one more entry than the number of vertices)

@@ -854,7 +854,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
             );
 
             sequential_compute_particle_densities_from_squared_distances_filtered(
-                &neighborhood_lists.neighbor_ptr,
+                &neighborhood_lists.offsets,
                 squared_distances,
                 parameters.compact_support_radius,
                 parameters.particle_rest_mass,
