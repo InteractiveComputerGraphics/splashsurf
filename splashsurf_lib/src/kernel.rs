@@ -183,73 +183,199 @@ fn test_cubic_kernel_r_integral() {
     }
 }
 
-/// Returns whether a radial distance `r_min` is in the outer branch (`q > 1/2`) of a SIMD cubic spline kernel
+/// Constants of the SIMD cubic spline kernels for `f32` and checks of their exactness properties
 ///
-/// Uses the same rounded operation as the SIMD kernels to compute `q`. The rounded multiplication is
-/// monotonic, so every `r >= r_min` is in the outer branch as well.
+/// Both [`CubicSplineKernelNeonF32`] and [`CubicSplineKernelAvxF32`] compute `q = r * (1 / h)` and
+/// `v = max(1 - q, 0)` and select the inner polynomial for `q <= 1/2`, otherwise the outer polynomial.
+/// The checks use the same rounded operations, so they hold exactly for the values computed by the kernels.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
-fn simd_is_outer_branch(compact_support_inv: f32, r_min: f32) -> bool {
-    r_min * compact_support_inv > 0.5
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CubicSplineKernelSimdParams {
+    /// Inverse of the compact support radius `h`
+    compact_support_inv: f32,
+    /// Normalization factor of the kernel
+    sigma: f32,
+    /// See [`Self::outer_branch_min_squared_distance`]
+    outer_branch_min_squared_distance: f32,
 }
 
-/// Returns whether `v = 1 - q` of a SIMD cubic spline kernel is non-negative for all radial distances
-/// `r = d.sqrt()` of squared distances `0 <= d < squared_distance_bound`
-///
-/// Then clamping `v` to zero has no effect for these distances. Uses the same rounded operations as the
-/// SIMD kernels to compute `q`. The correctly rounded square root and multiplication are monotonic, so it
-/// is enough to check the largest squared distance below the bound.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
-fn simd_is_clamp_redundant_below(compact_support_inv: f32, squared_distance_bound: f32) -> bool {
-    if !(squared_distance_bound > 0.0 && squared_distance_bound.is_finite()) {
-        return false;
+impl CubicSplineKernelSimdParams {
+    /// Computes the constants of the kernel with the given compact support radius
+    pub(crate) fn new(compact_support_radius: f32) -> Self {
+        let r = compact_support_radius;
+        let compact_support_inv = 1.0 / r;
+        let rrr = r * r * r;
+        let sigma = 8.0 / (std::f32::consts::PI * rrr);
+        let mut params = Self {
+            compact_support_inv,
+            sigma,
+            outer_branch_min_squared_distance: f32::NAN,
+        };
+        params.outer_branch_min_squared_distance = params.find_outer_branch_min_squared_distance();
+        params
     }
-    let d_max = f32::from_bits(squared_distance_bound.to_bits() - 1);
-    d_max.sqrt() * compact_support_inv <= 1.0
+
+    /// Returns whether the radial distance `r_min` and all larger distances are in the outer branch of the kernel (`q > 1/2`)
+    ///
+    /// Then evaluating only the outer polynomial (`evaluate_outer_generic` of the kernels) returns exactly the
+    /// same values as the full kernel for all distances `r >= r_min`, e.g. for the correctly rounded square
+    /// roots of all squared distances that are at least as large as the one `r_min` was computed from. This
+    /// holds because the rounded multiplication for `q` is monotonic.
+    pub(crate) fn is_outer_branch(&self, r_min: f32) -> bool {
+        r_min * self.compact_support_inv > 0.5
+    }
+
+    /// Returns the smallest squared distance `d` with `is_outer_branch(d.sqrt())`
+    ///
+    /// For non-negative squared distances `d`, `d >= outer_branch_min_squared_distance()` is equivalent to
+    /// `is_outer_branch(d.sqrt())`, without a square root per check.
+    pub(crate) fn outer_branch_min_squared_distance(&self) -> f32 {
+        self.outer_branch_min_squared_distance
+    }
+
+    /// Finds the threshold of [`Self::outer_branch_min_squared_distance`]
+    ///
+    /// The correctly rounded square root and the check are monotonic, so the threshold is found by a binary
+    /// search over the bits of the non-negative floats (which are ordered like the integers).
+    fn find_outer_branch_min_squared_distance(&self) -> f32 {
+        let is_outer = |d: u32| self.is_outer_branch(f32::from_bits(d).sqrt());
+        // Invariant: the check is false for `lo` and true for `hi`
+        let (mut lo, mut hi) = (0.0_f32.to_bits(), f32::INFINITY.to_bits());
+        assert!(!is_outer(lo));
+        assert!(is_outer(hi));
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if is_outer(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        f32::from_bits(hi)
+    }
+
+    /// Returns whether clamping `v = 1 - q` to zero has no effect for all radial distances `r = d.sqrt()` of squared distances `0 <= d < squared_distance_bound`
+    ///
+    /// Then `evaluate_generic` and `evaluate_outer_generic` of the kernels return exactly the same values
+    /// without the clamp for these distances (with one instruction less per vector). The correctly rounded
+    /// square root and multiplication are monotonic, so it is enough to check the largest squared distance
+    /// below the bound.
+    pub(crate) fn is_clamp_redundant_below(&self, squared_distance_bound: f32) -> bool {
+        if !(squared_distance_bound > 0.0 && squared_distance_bound.is_finite()) {
+            return false;
+        }
+        let d_max = f32::from_bits(squared_distance_bound.to_bits() - 1);
+        d_max.sqrt() * self.compact_support_inv <= 1.0
+    }
 }
 
-/// Returns the smallest squared distance `d` with `simd_is_outer_branch(compact_support_inv, d.sqrt())`
-///
-/// For non-negative squared distances `d`, `d >= threshold` is equivalent to the check of `d.sqrt()`
-/// (without a square root per check): the correctly rounded square root and the check are monotonic,
-/// so the threshold is found by a binary search over the bits of the non-negative floats (which are
-/// ordered like the integers).
+/// Compact support radii for the tests of the SIMD kernels
+#[cfg(test)]
+const SIMD_KERNEL_TEST_SUPPORT_RADII: [f32; 5] = [0.025, 0.044, 0.1, 1.0, 3.7];
+
+/// Tests the threshold of the outer branch and the clamp check of the SIMD kernels
+#[test]
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
-fn simd_outer_branch_min_squared_distance(compact_support_inv: f32) -> f32 {
-    let is_outer = |d: u32| simd_is_outer_branch(compact_support_inv, f32::from_bits(d).sqrt());
-    // Invariant: the check is false for `lo` and true for `hi`
-    let (mut lo, mut hi) = (0.0_f32.to_bits(), f32::INFINITY.to_bits());
-    assert!(!is_outer(lo));
-    assert!(is_outer(hi));
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if is_outer(mid) {
-            hi = mid;
-        } else {
-            lo = mid;
+fn test_cubic_spline_kernel_simd_params() {
+    for h in SIMD_KERNEL_TEST_SUPPORT_RADII {
+        let params = CubicSplineKernelSimdParams::new(h);
+
+        // The threshold for squared distances is equivalent to the check of their square root
+        let d_min = params.outer_branch_min_squared_distance();
+        for d in (0..64)
+            .map(|i| f32::from_bits(d_min.to_bits() - 32 + i))
+            .chain((0..=1000).map(|i| 1.2 * h * h * i as f32 / 1000.0))
+        {
+            assert_eq!(
+                d >= d_min,
+                params.is_outer_branch(d.sqrt()),
+                "threshold differs at d={d} (h={h})"
+            );
+        }
+
+        // The clamp has no effect inside the support
+        assert!(
+            params.is_clamp_redundant_below(h * h),
+            "clamp is not redundant inside the support (h={h})"
+        );
+    }
+
+    // Beyond the support radius, the clamp is required
+    assert!(!CubicSplineKernelSimdParams::new(1.0).is_clamp_redundant_below(1.1));
+}
+
+/// Checks that the variants of a SIMD kernel return bit-identical values where they are documented to be exact
+///
+/// `evaluate(h, r, outer, clamp)` evaluates the kernel with the compact support radius `h` at the radial
+/// distance `r` (in all lanes) with `evaluate_generic::<clamp>` or `evaluate_outer_generic::<clamp>` (if
+/// `outer`) and returns the first lane.
+#[cfg(all(
+    test,
+    any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")
+))]
+fn check_simd_kernel_variants(evaluate: impl Fn(f32, f32, bool, bool) -> f32) {
+    for h in SIMD_KERNEL_TEST_SUPPORT_RADII {
+        let params = CubicSplineKernelSimdParams::new(h);
+
+        // The outer branch is identical to the full kernel from the smallest radial distance in the outer branch on,
+        // also beyond the support radius: adjacent floats above it and an even sampling up to 1.1 h
+        let mut r_min = params.outer_branch_min_squared_distance().sqrt();
+        assert!(params.is_outer_branch(r_min));
+        while params.is_outer_branch(f32::from_bits(r_min.to_bits() - 1)) {
+            r_min = f32::from_bits(r_min.to_bits() - 1);
+        }
+        let rs = (0..64)
+            .map(|i| f32::from_bits(r_min.to_bits() + i))
+            .chain((0..=1100).map(|i| r_min + (1.1 * h - r_min) * i as f32 / 1100.0));
+        for r in rs {
+            let (full, outer) = (evaluate(h, r, false, true), evaluate(h, r, true, true));
+            assert_eq!(
+                full.to_bits(),
+                outer.to_bits(),
+                "outer branch differs at r={r} (h={h}): full {full}, outer {outer}"
+            );
+        }
+
+        // Without the clamp, both variants are identical inside the support: adjacent floats below the
+        // squared support radius and an even sampling of the support
+        let support_sq = h * h;
+        let ds = (1..=64)
+            .map(|i| f32::from_bits(support_sq.to_bits() - i))
+            .chain((0..1000).map(|i| support_sq * i as f32 / 1000.0));
+        for d in ds {
+            let r = d.sqrt();
+            for outer in [false, true] {
+                let (clamped, unclamped) =
+                    (evaluate(h, r, outer, true), evaluate(h, r, outer, false));
+                assert_eq!(
+                    clamped.to_bits(),
+                    unclamped.to_bits(),
+                    "kernel without clamp differs at r={r} (h={h}, outer branch: {outer})"
+                );
+            }
         }
     }
-    f32::from_bits(hi)
 }
 
 /// Vectorized implementation of the cubic spline kernel using NEON instructions. Only available on `aarch64` targets.
 #[cfg(target_arch = "aarch64")]
 pub struct CubicSplineKernelNeonF32 {
-    compact_support_inv: f32,
-    sigma: f32,
+    params: CubicSplineKernelSimdParams,
 }
 
 #[cfg(target_arch = "aarch64")]
 impl CubicSplineKernelNeonF32 {
     /// Initializes a cubic spline kernel with the given compact support radius
     pub fn new(compact_support_radius: f32) -> Self {
-        let r = compact_support_radius;
-        let compact_support_inv = 1.0 / r;
-        let rrr = r * r * r;
-        let sigma = 8.0 / (std::f32::consts::PI * rrr);
         Self {
-            compact_support_inv,
-            sigma,
+            params: CubicSplineKernelSimdParams::new(compact_support_radius),
         }
+    }
+
+    /// Returns the constants of the kernel and the checks of its exactness properties
+    pub(crate) fn params(&self) -> &CubicSplineKernelSimdParams {
+        &self.params
     }
 
     /// Evaluates the cubic spline kernel at a single radial distance with exactly the same operations (and rounding) as [`Self::evaluate`]
@@ -257,14 +383,14 @@ impl CubicSplineKernelNeonF32 {
     /// # Safety
     /// The CPU has to support NEON (calling this function from code without these target features is `unsafe`).
     #[target_feature(enable = "neon")]
-    pub fn evaluate_single(&self, r: f32) -> f32 {
+    pub(crate) fn evaluate_single(&self, r: f32) -> f32 {
         use core::arch::aarch64::*;
         vgetq_lane_f32::<0>(self.evaluate(vdupq_n_f32(r)))
     }
 
     /// Returns `q = r / h` and the powers `v`, `v^2` and `v^3` of `v = max(1 - q, 0)` used by both branches of the kernel
     ///
-    /// Without `CLAMP`, `v = 1 - q` is not clamped to zero (see [`Self::is_clamp_redundant_below`]).
+    /// Without `CLAMP`, `v = 1 - q` is not clamped to zero (see [`CubicSplineKernelSimdParams::is_clamp_redundant_below`]).
     #[target_feature(enable = "neon")]
     fn normalized_distance_powers<const CLAMP: bool>(
         &self,
@@ -273,7 +399,7 @@ impl CubicSplineKernelNeonF32 {
         use core::arch::aarch64::*;
 
         // q = r / h, v = 1 - q
-        let q = vmulq_n_f32(r, self.compact_support_inv);
+        let q = vmulq_n_f32(r, self.params.compact_support_inv);
         let v = vsubq_f32(vdupq_n_f32(1.0), q);
         // Clamp v to [0, 1] to implicitly zero-out contributions with q > 1
         let v = if CLAMP {
@@ -288,53 +414,11 @@ impl CubicSplineKernelNeonF32 {
         (q, v, v2, v3)
     }
 
-    /// Returns whether [`Self::evaluate_outer`] returns exactly the same values as [`Self::evaluate`] for all radial distances of at least `r_min`
-    ///
-    /// This is the case if `r_min` is in the outer branch of the kernel (`q > 1/2`, where `evaluate` selects
-    /// the outer polynomial). The check uses the same rounded operations as `evaluate` to compute `q`, and the
-    /// rounded multiplication is monotonic. Therefore, every `r >= r_min` (e.g. a correctly rounded square
-    /// root of a squared distance that is at least as large as the one `r_min` was computed from) is in the
-    /// outer branch as well.
-    pub fn is_outer_branch(&self, r_min: f32) -> bool {
-        simd_is_outer_branch(self.compact_support_inv, r_min)
-    }
-
-    /// Returns the smallest squared distance `d` with `is_outer_branch(d.sqrt())`
-    ///
-    /// For non-negative squared distances `d`, `d >= outer_branch_min_squared_distance()` is equivalent to
-    /// `is_outer_branch(d.sqrt())`, without a square root per check.
-    pub fn outer_branch_min_squared_distance(&self) -> f32 {
-        simd_outer_branch_min_squared_distance(self.compact_support_inv)
-    }
-
-    /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
-    ///
-    /// Returns exactly the same values as [`Self::evaluate`] if all distances are in the outer branch (see
-    /// [`Self::is_outer_branch`]), but with fewer instructions.
-    ///
-    /// # Safety
-    /// The CPU has to support NEON (calling this function from code without these target features is `unsafe`).
+    /// Outer polynomial of the kernel (`0.5 < q <= 1`): `2*sigma*(1 - q)^3 = 2*sigma*v^3`
     #[target_feature(enable = "neon")]
-    pub fn evaluate_outer(&self, r: float32x4_t) -> float32x4_t {
-        self.evaluate_outer_generic::<true>(r)
-    }
-
-    /// Like [`Self::evaluate_outer`], but without `CLAMP` only for distances where the clamp has no effect (see [`Self::is_clamp_redundant_below`])
-    #[target_feature(enable = "neon")]
-    pub(crate) fn evaluate_outer_generic<const CLAMP: bool>(&self, r: float32x4_t) -> float32x4_t {
+    fn outer_polynomial(&self, v3: float32x4_t) -> float32x4_t {
         use core::arch::aarch64::*;
-        let (_, _, _, v3) = self.normalized_distance_powers::<CLAMP>(r);
-        // 2*sigma*(1 - q)^3 = 2*sigma*v^3
-        vmulq_n_f32(v3, 2.0 * self.sigma)
-    }
-
-    /// Returns whether clamping `v = 1 - q` to zero has no effect for all radial distances `r = d.sqrt()` of squared distances `0 <= d < squared_distance_bound`
-    ///
-    /// Then [`Self::evaluate_generic`] and [`Self::evaluate_outer_generic`] return exactly the same values
-    /// without the clamp for these distances (with one instruction less per vector). The check uses the
-    /// same rounded operations as the kernel evaluation.
-    pub(crate) fn is_clamp_redundant_below(&self, squared_distance_bound: f32) -> bool {
-        simd_is_clamp_redundant_below(self.compact_support_inv, squared_distance_bound)
+        vmulq_n_f32(v3, 2.0 * self.params.sigma)
     }
 
     /// Evaluates the cubic spline kernel at the specified radial distances
@@ -346,27 +430,40 @@ impl CubicSplineKernelNeonF32 {
         self.evaluate_generic::<true>(r)
     }
 
-    /// Like [`Self::evaluate`], but without `CLAMP` only for distances where the clamp has no effect (see [`Self::is_clamp_redundant_below`])
+    /// Evaluates the cubic spline kernel at the specified radial distances, without `CLAMP` only exact where the clamp has no effect
+    ///
+    /// With `CLAMP`, this is [`Self::evaluate`]. Without it, the results are exactly the same for distances
+    /// where the clamp has no effect (see [`CubicSplineKernelSimdParams::is_clamp_redundant_below`]).
     #[target_feature(enable = "neon")]
     pub(crate) fn evaluate_generic<const CLAMP: bool>(&self, r: float32x4_t) -> float32x4_t {
         use core::arch::aarch64::*;
 
         let half = vdupq_n_f32(0.5);
         let (q, v, v2, v3) = self.normalized_distance_powers::<CLAMP>(r);
+        let sigma = self.params.sigma;
 
-        // Outer branch (0.5 < q <= 1.0): 2*sigma*(1 - q)^3 = 2*sigma*v^3
-        let res_outer = vmulq_n_f32(v3, 2.0 * self.sigma);
+        let res_outer = self.outer_polynomial(v3);
 
         // Inner branch (q <= 0.5) rewritten in terms of v to avoid computing q^2:
         // sigma * (1 - 6q^2 + 6q^3) == sigma * (1 - 6v + 12v^2 - 6v^3)
-        let mut res_inner = vdupq_n_f32(self.sigma);
-        res_inner = vmlsq_n_f32(res_inner, v, 6.0 * self.sigma); // -6*sigma*v
-        res_inner = vmlaq_n_f32(res_inner, v2, 12.0 * self.sigma); // +12*sigma*v^2
-        res_inner = vmlsq_n_f32(res_inner, v3, 6.0 * self.sigma); // -6*sigma*v^3
+        let mut res_inner = vdupq_n_f32(sigma);
+        res_inner = vmlsq_n_f32(res_inner, v, 6.0 * sigma); // -6*sigma*v
+        res_inner = vmlaq_n_f32(res_inner, v2, 12.0 * sigma); // +12*sigma*v^2
+        res_inner = vmlsq_n_f32(res_inner, v3, 6.0 * sigma); // -6*sigma*v^3
 
         // Select inner for q <= 0.5, else outer; with the clamp, q > 1 yields 0 automatically
         let leq_than_half = vcleq_f32(q, half);
         vbslq_f32(leq_than_half, res_inner, res_outer)
+    }
+
+    /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
+    ///
+    /// Returns exactly the same values as [`Self::evaluate_generic`] if all distances are in the outer branch
+    /// (see [`CubicSplineKernelSimdParams::is_outer_branch`]), but with fewer instructions.
+    #[target_feature(enable = "neon")]
+    pub(crate) fn evaluate_outer_generic<const CLAMP: bool>(&self, r: float32x4_t) -> float32x4_t {
+        let (_, _, _, v3) = self.normalized_distance_powers::<CLAMP>(r);
+        self.outer_polynomial(v3)
     }
 }
 
@@ -452,128 +549,46 @@ fn test_cubic_spline_kernel_neon() {
     }
 }
 
-/// Tests that the outer branch of the NEON kernel is bit-identical to the full kernel for all distances
-/// that are at least as large as one that passes `is_outer_branch`
+/// Tests that the variants of the NEON kernel are bit-identical where they are documented to be exact
 #[test]
 #[cfg(target_arch = "aarch64")]
-fn test_cubic_spline_kernel_neon_outer_branch() {
+fn test_cubic_spline_kernel_neon_variants() {
     use core::arch::aarch64::*;
 
-    for h in [0.025_f32, 0.044, 0.1, 1.0, 3.7] {
+    check_simd_kernel_variants(|h, r, outer, clamp| {
         let neon = CubicSplineKernelNeonF32::new(h);
-        // The smallest distance passing the check (searched by stepping over adjacent floats around h/2)
-        let mut r_min = 0.5 * h;
-        while neon.is_outer_branch(r_min) {
-            r_min = f32::from_bits(r_min.to_bits() - 1);
-        }
-        while !neon.is_outer_branch(r_min) {
-            r_min = f32::from_bits(r_min.to_bits() + 1);
-        }
-
-        // Adjacent floats above `r_min` and an even sampling up to beyond the support radius
-        let rs = (0..64)
-            .map(|i| f32::from_bits(r_min.to_bits() + i))
-            .chain((0..=1100).map(|i| r_min + (1.1 * h - r_min) * i as f32 / 1100.0));
-        // The threshold for squared distances is equivalent to the check of their square root
-        let d_min = neon.outer_branch_min_squared_distance();
-        for d in (0..64)
-            .map(|i| f32::from_bits(d_min.to_bits() - 32 + i))
-            .chain((0..=1000).map(|i| 1.2 * h * h * i as f32 / 1000.0))
-        {
-            assert_eq!(
-                d >= d_min,
-                neon.is_outer_branch(d.sqrt()),
-                "threshold differs at d={d} (h={h})"
-            );
-        }
-
-        for r in rs {
-            assert!(
-                neon.is_outer_branch(r),
-                "check is not monotonic at r={r} (h={h})"
-            );
-            let (full, outer) = unsafe {
-                let v = vdupq_n_f32(r);
-                (
-                    vgetq_lane_f32::<0>(neon.evaluate(v)),
-                    vgetq_lane_f32::<0>(neon.evaluate_outer(v)),
-                )
+        // SAFETY: NEON is always available on aarch64
+        unsafe {
+            let v = vdupq_n_f32(r);
+            let w = match (outer, clamp) {
+                (false, true) => neon.evaluate_generic::<true>(v),
+                (false, false) => neon.evaluate_generic::<false>(v),
+                (true, true) => neon.evaluate_outer_generic::<true>(v),
+                (true, false) => neon.evaluate_outer_generic::<false>(v),
             };
-            assert_eq!(
-                full.to_bits(),
-                outer.to_bits(),
-                "outer branch differs at r={r} (h={h}): full {full}, outer {outer}"
-            );
+            vgetq_lane_f32::<0>(w)
         }
-    }
-}
-
-/// Without the clamp to the support, the kernel has to return bit-identical values for all distances
-/// inside the support if `is_clamp_redundant_below` holds for the squared support radius
-#[test]
-#[cfg(target_arch = "aarch64")]
-fn test_cubic_spline_kernel_neon_without_clamp() {
-    use core::arch::aarch64::*;
-
-    for h in [0.025_f32, 0.044, 0.1, 1.0, 3.7] {
-        let neon = CubicSplineKernelNeonF32::new(h);
-        let support_sq = h * h;
-        assert!(
-            neon.is_clamp_redundant_below(support_sq),
-            "clamp is not redundant inside the support (h={h})"
-        );
-
-        // Adjacent floats below the squared support radius and an even sampling of the support
-        let ds = (1..=64)
-            .map(|i| f32::from_bits(support_sq.to_bits() - i))
-            .chain((0..1000).map(|i| support_sq * i as f32 / 1000.0));
-        for d in ds {
-            let r = d.sqrt();
-            let (clamped, unclamped, outer_clamped, outer_unclamped) = unsafe {
-                let v = vdupq_n_f32(r);
-                (
-                    vgetq_lane_f32::<0>(neon.evaluate_generic::<true>(v)),
-                    vgetq_lane_f32::<0>(neon.evaluate_generic::<false>(v)),
-                    vgetq_lane_f32::<0>(neon.evaluate_outer_generic::<true>(v)),
-                    vgetq_lane_f32::<0>(neon.evaluate_outer_generic::<false>(v)),
-                )
-            };
-            assert_eq!(
-                clamped.to_bits(),
-                unclamped.to_bits(),
-                "kernel without clamp differs at r={r} (h={h})"
-            );
-            assert_eq!(
-                outer_clamped.to_bits(),
-                outer_unclamped.to_bits(),
-                "outer branch without clamp differs at r={r} (h={h})"
-            );
-        }
-    }
-
-    // Beyond the support radius, the clamp is required
-    assert!(!CubicSplineKernelNeonF32::new(1.0).is_clamp_redundant_below(1.1));
+    });
 }
 
 /// Vectorized implementation of the cubic spline kernel using AVX2 and FMA instructions. Only available on `x86` and `x86_64` targets.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub struct CubicSplineKernelAvxF32 {
-    compact_support_inv: f32,
-    sigma: f32,
+    params: CubicSplineKernelSimdParams,
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 impl CubicSplineKernelAvxF32 {
     /// Initializes a cubic spline kernel with the given compact support radius
     pub fn new(compact_support_radius: f32) -> Self {
-        let r = compact_support_radius;
-        let compact_support_inv = 1.0 / r;
-        let rrr = r * r * r;
-        let sigma = 8.0 / (std::f32::consts::PI * rrr);
         Self {
-            compact_support_inv,
-            sigma,
+            params: CubicSplineKernelSimdParams::new(compact_support_radius),
         }
+    }
+
+    /// Returns the constants of the kernel and the checks of its exactness properties
+    pub(crate) fn params(&self) -> &CubicSplineKernelSimdParams {
+        &self.params
     }
 
     /// Evaluates the cubic spline kernel at a single radial distance with exactly the same operations (and rounding) as [`Self::evaluate`]
@@ -581,7 +596,7 @@ impl CubicSplineKernelAvxF32 {
     /// # Safety
     /// The CPU has to support AVX2 and FMA (calling this function from code without these target features is `unsafe`).
     #[target_feature(enable = "avx2,fma")]
-    pub fn evaluate_single(&self, r: f32) -> f32 {
+    pub(crate) fn evaluate_single(&self, r: f32) -> f32 {
         #[cfg(target_arch = "x86")]
         use core::arch::x86::*;
         #[cfg(target_arch = "x86_64")]
@@ -591,7 +606,7 @@ impl CubicSplineKernelAvxF32 {
 
     /// Returns `q = r / h` and the powers `v`, `v^2` and `v^3` of `v = max(1 - q, 0)` used by both branches of the kernel
     ///
-    /// Without `CLAMP`, `v = 1 - q` is not clamped to zero (see [`Self::is_clamp_redundant_below`]).
+    /// Without `CLAMP`, `v = 1 - q` is not clamped to zero (see [`CubicSplineKernelSimdParams::is_clamp_redundant_below`]).
     #[target_feature(enable = "avx2,fma")]
     fn normalized_distance_powers<const CLAMP: bool>(
         &self,
@@ -603,7 +618,7 @@ impl CubicSplineKernelAvxF32 {
         use core::arch::x86_64::*;
 
         // q = r / h, v = 1 - q
-        let q = _mm256_mul_ps(r, _mm256_set1_ps(self.compact_support_inv));
+        let q = _mm256_mul_ps(r, _mm256_set1_ps(self.params.compact_support_inv));
         let v = _mm256_sub_ps(_mm256_set1_ps(1.0), q);
         // Clamp v to [0, 1] to implicitly zero-out contributions with q > 1
         let v = if CLAMP {
@@ -618,56 +633,14 @@ impl CubicSplineKernelAvxF32 {
         (q, v, v2, v3)
     }
 
-    /// Returns whether [`Self::evaluate_outer`] returns exactly the same values as [`Self::evaluate`] for all radial distances of at least `r_min`
-    ///
-    /// This is the case if `r_min` is in the outer branch of the kernel (`q > 1/2`, where `evaluate` selects
-    /// the outer polynomial). The check uses the same rounded operations as `evaluate` to compute `q`, and the
-    /// rounded multiplication is monotonic. Therefore, every `r >= r_min` (e.g. a correctly rounded square
-    /// root of a squared distance that is at least as large as the one `r_min` was computed from) is in the
-    /// outer branch as well.
-    pub fn is_outer_branch(&self, r_min: f32) -> bool {
-        simd_is_outer_branch(self.compact_support_inv, r_min)
-    }
-
-    /// Returns the smallest squared distance `d` with `is_outer_branch(d.sqrt())`
-    ///
-    /// For non-negative squared distances `d`, `d >= outer_branch_min_squared_distance()` is equivalent to
-    /// `is_outer_branch(d.sqrt())`, without a square root per check.
-    pub fn outer_branch_min_squared_distance(&self) -> f32 {
-        simd_outer_branch_min_squared_distance(self.compact_support_inv)
-    }
-
-    /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
-    ///
-    /// Returns exactly the same values as [`Self::evaluate`] if all distances are in the outer branch (see
-    /// [`Self::is_outer_branch`]), but with fewer instructions.
-    ///
-    /// # Safety
-    /// The CPU has to support AVX2 and FMA (calling this function from code without these target features is `unsafe`).
+    /// Outer polynomial of the kernel (`0.5 < q <= 1`): `2*sigma*(1 - q)^3 = 2*sigma*v^3`
     #[target_feature(enable = "avx2,fma")]
-    pub fn evaluate_outer(&self, r: __m256) -> __m256 {
-        self.evaluate_outer_generic::<true>(r)
-    }
-
-    /// Like [`Self::evaluate_outer`], but without `CLAMP` only for distances where the clamp has no effect (see [`Self::is_clamp_redundant_below`])
-    #[target_feature(enable = "avx2,fma")]
-    pub(crate) fn evaluate_outer_generic<const CLAMP: bool>(&self, r: __m256) -> __m256 {
+    fn outer_polynomial(&self, v3: __m256) -> __m256 {
         #[cfg(target_arch = "x86")]
         use core::arch::x86::*;
         #[cfg(target_arch = "x86_64")]
         use core::arch::x86_64::*;
-        let (_, _, _, v3) = self.normalized_distance_powers::<CLAMP>(r);
-        // 2*sigma*(1 - q)^3 = 2*sigma*v^3
-        _mm256_mul_ps(v3, _mm256_set1_ps(2.0 * self.sigma))
-    }
-
-    /// Returns whether clamping `v = 1 - q` to zero has no effect for all radial distances `r = d.sqrt()` of squared distances `0 <= d < squared_distance_bound`
-    ///
-    /// Then [`Self::evaluate_generic`] and [`Self::evaluate_outer_generic`] return exactly the same values
-    /// without the clamp for these distances (with one instruction less per vector). The check uses the
-    /// same rounded operations as the kernel evaluation.
-    pub(crate) fn is_clamp_redundant_below(&self, squared_distance_bound: f32) -> bool {
-        simd_is_clamp_redundant_below(self.compact_support_inv, squared_distance_bound)
+        _mm256_mul_ps(v3, _mm256_set1_ps(2.0 * self.params.sigma))
     }
 
     /// Evaluates the cubic spline kernel at the specified radial distances
@@ -679,7 +652,10 @@ impl CubicSplineKernelAvxF32 {
         self.evaluate_generic::<true>(r)
     }
 
-    /// Like [`Self::evaluate`], but without `CLAMP` only for distances where the clamp has no effect (see [`Self::is_clamp_redundant_below`])
+    /// Evaluates the cubic spline kernel at the specified radial distances, without `CLAMP` only exact where the clamp has no effect
+    ///
+    /// With `CLAMP`, this is [`Self::evaluate`]. Without it, the results are exactly the same for distances
+    /// where the clamp has no effect (see [`CubicSplineKernelSimdParams::is_clamp_redundant_below`]).
     #[target_feature(enable = "avx2,fma")]
     pub(crate) fn evaluate_generic<const CLAMP: bool>(&self, r: __m256) -> __m256 {
         #[cfg(target_arch = "x86")]
@@ -689,22 +665,32 @@ impl CubicSplineKernelAvxF32 {
 
         let half = _mm256_set1_ps(0.5);
         let (q, v, v2, v3) = self.normalized_distance_powers::<CLAMP>(r);
+        let sigma = self.params.sigma;
 
-        // Outer: 2*sigma*v^3
-        let res_outer = _mm256_mul_ps(v3, _mm256_set1_ps(2.0 * self.sigma));
+        let res_outer = self.outer_polynomial(v3);
 
         // Inner: sigma * (1 - 6v + 12v^2 - 6v^3)
-        let mut res_inner = _mm256_set1_ps(self.sigma);
+        let mut res_inner = _mm256_set1_ps(sigma);
         // res_inner = res_inner - 6*sigma*v
-        res_inner = _mm256_fnmadd_ps(v, _mm256_set1_ps(6.0 * self.sigma), res_inner);
+        res_inner = _mm256_fnmadd_ps(v, _mm256_set1_ps(6.0 * sigma), res_inner);
         // res_inner = res_inner + 12*sigma*v^2
-        res_inner = _mm256_fmadd_ps(v2, _mm256_set1_ps(12.0 * self.sigma), res_inner);
+        res_inner = _mm256_fmadd_ps(v2, _mm256_set1_ps(12.0 * sigma), res_inner);
         // res_inner = res_inner - 6*sigma*v^3
-        res_inner = _mm256_fnmadd_ps(v3, _mm256_set1_ps(6.0 * self.sigma), res_inner);
+        res_inner = _mm256_fnmadd_ps(v3, _mm256_set1_ps(6.0 * sigma), res_inner);
 
         // Select inner for q <= 0.5, else outer
         let leq_than_half = _mm256_cmp_ps::<_CMP_LE_OQ>(q, half);
         _mm256_blendv_ps(res_outer, res_inner, leq_than_half)
+    }
+
+    /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
+    ///
+    /// Returns exactly the same values as [`Self::evaluate_generic`] if all distances are in the outer branch
+    /// (see [`CubicSplineKernelSimdParams::is_outer_branch`]), but with fewer instructions.
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) fn evaluate_outer_generic<const CLAMP: bool>(&self, r: __m256) -> __m256 {
+        let (_, _, _, v3) = self.normalized_distance_powers::<CLAMP>(r);
+        self.outer_polynomial(v3)
     }
 }
 
@@ -809,127 +795,36 @@ fn test_cubic_spline_kernel_avx() {
     }
 }
 
-/// Tests that the outer branch of the AVX kernel is bit-identical to the full kernel for all distances
-/// that are at least as large as one that passes `is_outer_branch`
+/// Tests that the variants of the AVX kernel are bit-identical where they are documented to be exact
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-fn test_cubic_spline_kernel_avx_outer_branch() {
+fn test_cubic_spline_kernel_avx_variants() {
     #[cfg(target_arch = "x86")]
     use core::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
 
     // Detect at runtime so that the test also runs for builds without `-C target-cpu=native`
-    if crate::utils::simd_support_for_tests("test_cubic_spline_kernel_avx_outer_branch")
+    if crate::utils::simd_support_for_tests("test_cubic_spline_kernel_avx_variants")
         != Some(crate::utils::SimdFeatures::Avx2Fma)
     {
         return;
     }
 
-    for h in [0.025_f32, 0.044, 0.1, 1.0, 3.7] {
+    check_simd_kernel_variants(|h, r, outer, clamp| {
         let avx = CubicSplineKernelAvxF32::new(h);
-        // The smallest distance passing the check (searched by stepping over adjacent floats around h/2)
-        let mut r_min = 0.5 * h;
-        while avx.is_outer_branch(r_min) {
-            r_min = f32::from_bits(r_min.to_bits() - 1);
-        }
-        while !avx.is_outer_branch(r_min) {
-            r_min = f32::from_bits(r_min.to_bits() + 1);
-        }
-
-        // Adjacent floats above `r_min` and an even sampling up to beyond the support radius
-        let rs = (0..64)
-            .map(|i| f32::from_bits(r_min.to_bits() + i))
-            .chain((0..=1100).map(|i| r_min + (1.1 * h - r_min) * i as f32 / 1100.0));
-        // The threshold for squared distances is equivalent to the check of their square root
-        let d_min = avx.outer_branch_min_squared_distance();
-        for d in (0..64)
-            .map(|i| f32::from_bits(d_min.to_bits() - 32 + i))
-            .chain((0..=1000).map(|i| 1.2 * h * h * i as f32 / 1000.0))
-        {
-            assert_eq!(
-                d >= d_min,
-                avx.is_outer_branch(d.sqrt()),
-                "threshold differs at d={d} (h={h})"
-            );
-        }
-
-        for r in rs {
-            assert!(
-                avx.is_outer_branch(r),
-                "check is not monotonic at r={r} (h={h})"
-            );
-            // SAFETY: AVX2 and FMA support was checked above
-            let (full, outer) = unsafe {
-                let v = _mm256_set1_ps(r);
-                (
-                    _mm256_cvtss_f32(avx.evaluate(v)),
-                    _mm256_cvtss_f32(avx.evaluate_outer(v)),
-                )
+        // SAFETY: AVX2 and FMA support was checked above
+        unsafe {
+            let v = _mm256_set1_ps(r);
+            let w = match (outer, clamp) {
+                (false, true) => avx.evaluate_generic::<true>(v),
+                (false, false) => avx.evaluate_generic::<false>(v),
+                (true, true) => avx.evaluate_outer_generic::<true>(v),
+                (true, false) => avx.evaluate_outer_generic::<false>(v),
             };
-            assert_eq!(
-                full.to_bits(),
-                outer.to_bits(),
-                "outer branch differs at r={r} (h={h}): full {full}, outer {outer}"
-            );
+            _mm256_cvtss_f32(w)
         }
-    }
-}
-
-/// Without the clamp to the support, the kernel has to return bit-identical values for all distances
-/// inside the support if `is_clamp_redundant_below` holds for the squared support radius
-#[test]
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-fn test_cubic_spline_kernel_avx_without_clamp() {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-
-    if crate::utils::simd_support_for_tests("test_cubic_spline_kernel_avx_without_clamp")
-        != Some(crate::utils::SimdFeatures::Avx2Fma)
-    {
-        return;
-    }
-
-    for h in [0.025_f32, 0.044, 0.1, 1.0, 3.7] {
-        let avx = CubicSplineKernelAvxF32::new(h);
-        let support_sq = h * h;
-        assert!(
-            avx.is_clamp_redundant_below(support_sq),
-            "clamp is not redundant inside the support (h={h})"
-        );
-
-        // Adjacent floats below the squared support radius and an even sampling of the support
-        let ds = (1..=64)
-            .map(|i| f32::from_bits(support_sq.to_bits() - i))
-            .chain((0..1000).map(|i| support_sq * i as f32 / 1000.0));
-        for d in ds {
-            let r = d.sqrt();
-            let (clamped, unclamped, outer_clamped, outer_unclamped) = unsafe {
-                let v = _mm256_set1_ps(r);
-                (
-                    _mm256_cvtss_f32(avx.evaluate_generic::<true>(v)),
-                    _mm256_cvtss_f32(avx.evaluate_generic::<false>(v)),
-                    _mm256_cvtss_f32(avx.evaluate_outer_generic::<true>(v)),
-                    _mm256_cvtss_f32(avx.evaluate_outer_generic::<false>(v)),
-                )
-            };
-            assert_eq!(
-                clamped.to_bits(),
-                unclamped.to_bits(),
-                "kernel without clamp differs at r={r} (h={h})"
-            );
-            assert_eq!(
-                outer_clamped.to_bits(),
-                outer_unclamped.to_bits(),
-                "outer branch without clamp differs at r={r} (h={h})"
-            );
-        }
-    }
-
-    // Beyond the support radius, the clamp is required
-    assert!(!CubicSplineKernelAvxF32::new(1.0).is_clamp_redundant_below(1.1));
+    });
 }
 
 /// Accelerator for efficient evaluation of a precomputed cubic kernel
