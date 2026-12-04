@@ -60,20 +60,25 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
         };
 
         output.par_iter_mut().enumerate().for_each(|(i, vertex_i)| {
-            let beta_eff = beta * weights[i];
+            // Position of the vertex after the previous iteration
+            let vertex_old = vertex_buffer[i];
+
+            // Vertices without neighbors are not moved
+            let neighbors = vertex_connectivity.neighbors(i);
+            if neighbors.is_empty() {
+                *vertex_i = vertex_old;
+                return;
+            }
 
             // Compute mean position of neighboring vertices
-            let neighbors = vertex_connectivity.neighbors(i);
             let mut vertex_sum = Vector3::zeros();
             for &j in neighbors {
                 vertex_sum += vertex_buffer[j as usize];
             }
-            if !neighbors.is_empty() {
-                let n = R::from_usize(neighbors.len()).unwrap();
-                vertex_sum /= n;
-            }
+            vertex_sum /= R::from_usize(neighbors.len()).unwrap();
 
-            *vertex_i = vertex_i.scale(R::one() - beta_eff) + vertex_sum.scale(beta_eff);
+            let beta_eff = beta * weights[i];
+            *vertex_i = vertex_old.scale(R::one() - beta_eff) + vertex_sum.scale(beta_eff);
         });
     }
 }
@@ -1478,6 +1483,65 @@ mod tests {
                 "{iterations} iterations"
             );
             assert_eq!(smoothed.vertices, expected, "{iterations} iterations");
+        }
+    }
+
+    /// Every iteration blends the positions of the previous iteration with the mean of their neighbors
+    #[test]
+    fn test_laplacian_smoothing_matches_reference() {
+        // Tetrahedron with an additional isolated vertex
+        let vertices = vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.1, 0.0),
+            Vector3::new(0.2, 1.0, 0.1),
+            Vector3::new(0.1, 0.3, 1.2),
+            Vector3::new(2.0, 2.0, 2.0),
+        ];
+        let triangles = vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]];
+        let mesh = TriMesh3d::<f64> {
+            vertices,
+            triangles,
+        };
+        let connectivity = mesh.vertex_vertex_connectivity();
+        let weights = [0.5, 0.3, 1.0, 0.0, 0.7];
+        let beta = 0.9;
+
+        for iterations in 0..5 {
+            // Reference: every iteration blends the previous positions with the mean of their neighbors
+            let mut expected = mesh.vertices.clone();
+            for _ in 0..iterations {
+                let previous = expected.clone();
+                for (i, v) in expected.iter_mut().enumerate() {
+                    let neighbors = connectivity.neighbors(i);
+                    if !neighbors.is_empty() {
+                        let mean = neighbors
+                            .iter()
+                            .map(|&j| previous[j as usize])
+                            .sum::<Vector3<f64>>()
+                            / neighbors.len() as f64;
+                        let beta_eff = beta * weights[i];
+                        *v = previous[i] * (1.0 - beta_eff) + mean * beta_eff;
+                    }
+                }
+            }
+
+            let mut smoothed = mesh.clone();
+            par_laplacian_smoothing_inplace(
+                &mut smoothed,
+                &connectivity,
+                iterations,
+                beta,
+                &weights,
+            );
+
+            for (v, e) in smoothed.vertices.iter().zip(&expected) {
+                assert!(
+                    (v - e).norm() < 1e-12,
+                    "{iterations} iterations: {v:?} != {e:?}"
+                );
+            }
+            // Isolated vertices are not moved
+            assert_eq!(smoothed.vertices[4], Vector3::new(2.0, 2.0, 2.0));
         }
     }
 
