@@ -54,6 +54,7 @@ Surface reconstruction (subdomain grid):
 
 Post-processing:
  - Lib: Faster mesh cleanup (`marching_cubes_cleanup`), which also benefits the barnacle decimation and other users of `HalfEdgeTriMesh`:
+   - only the first iteration checks all vertices for collapse candidates, later iterations only re-check the candidates of the previous iteration (vertices cannot become candidates through collapses)
    - vertices that cannot be collapsed are skipped, removed elements are tracked in flag arrays instead of hash sets, and checks of edge collapses are cheaper
    - the half-edge mesh of closed, manifold meshes is constructed in parallel with little temporary memory (falls back to the sequential construction otherwise), and removed elements are dropped in parallel when converting back to a triangle mesh
    - half-edges are stored compactly with 32-bit indices (16 instead of 56 bytes per half-edge, about 70% less memory for the half-edges) and the outgoing half-edges of all vertices are stored in a single flat array

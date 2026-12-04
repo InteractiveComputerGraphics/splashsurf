@@ -237,6 +237,9 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
             max_snap_distance_sq,
         };
 
+        // Collapse candidates of the previous iteration
+        let mut candidates: Option<Vec<usize>> = None;
+
         for _ in 0..max_iter {
             profile!("mesh displacement iteration");
 
@@ -244,18 +247,30 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
             // This property cannot be gained during an iteration: a collapse of `w` into `u` only replaces
             // a neighbor `w` by `u` which has the same nearest grid point as `w`. Therefore, visiting only
             // these candidates (in the same order) gives exactly the same result as visiting all vertices.
+            // For the same reason, the candidates of an iteration are a subset of the candidates of the
+            // previous iteration, so only the first iteration has to check all vertices.
             let candidates = {
                 profile!("find collapse candidates");
-                let is_candidate = (0..mesh.vertices.len())
-                    .into_par_iter()
-                    .map(|v0| {
-                        mesh.is_valid_vertex(v0)
-                            && mesh
-                                .vertex_one_ring(v0)
-                                .any(|v1| nearest_grid_point[v0] == nearest_grid_point[v1])
-                    })
-                    .collect::<Vec<_>>();
-                par_true_indices(&is_candidate)
+                let is_candidate = |v0: usize| {
+                    mesh.is_valid_vertex(v0)
+                        && mesh
+                            .vertex_one_ring(v0)
+                            .any(|v1| nearest_grid_point[v0] == nearest_grid_point[v1])
+                };
+                let new_candidates = match candidates.take() {
+                    None => {
+                        let flags = (0..mesh.vertices.len())
+                            .into_par_iter()
+                            .map(is_candidate)
+                            .collect::<Vec<_>>();
+                        par_true_indices(&flags)
+                    }
+                    Some(previous) => previous
+                        .into_par_iter()
+                        .filter(|&v0| is_candidate(v0))
+                        .collect(),
+                };
+                candidates.insert(new_candidates)
             };
 
             let mut collapse_count = 0;
