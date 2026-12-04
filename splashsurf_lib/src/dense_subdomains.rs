@@ -1998,73 +1998,33 @@ pub(crate) fn density_grid_loop_sparse_auto(
     surface_threshold: f32,
     kernel: &CubicSplineKernel<f32>,
 ) {
-    // Local copy of the grid (see `DensityGridLoopParameters`)
-    let global_mc_grid = &params.global_mc_grid.clone();
-    let global_min = *global_mc_grid.aabb().min();
-    let cube_size = global_mc_grid.cell_size();
-    let support = kernel.compact_support_radius();
-    let support_sq = support * support;
-
     match utils::detect_simd_support() {
         #[cfg(target_arch = "aarch64")]
-        Some(utils::SimdFeatures::Neon) => {
-            let kernel_neon = kernel::CubicSplineKernelNeonF32::new(support);
-            density_grid_loop_sparse_impl(
+        // SAFETY: NEON is supported
+        Some(utils::SimdFeatures::Neon) => unsafe {
+            density_grid_loop_sparse_neon(
                 levelset_grid,
                 index_cache,
                 subdomain_particles,
                 subdomain_particle_densities,
                 params,
                 surface_threshold,
-                |value, p_i, global_point_ijk, v_i| {
-                    // Same operations as in `density_grid_loop_neon` (no fused multiply-add)
-                    let grid_x = global_point_ijk[0] as f32 * cube_size + global_min[0];
-                    let grid_y = global_point_ijk[1] as f32 * cube_size + global_min[1];
-                    let grid_z = global_min[2] + global_point_ijk[2] as f32 * cube_size;
-                    let dx = p_i[0] - grid_x;
-                    let dy = p_i[1] - grid_y;
-                    let dz = p_i[2] - grid_z;
-                    let dxy_sq = dx * dx + dy * dy;
-                    let dist_sq = dxy_sq + dz * dz;
-                    if dist_sq < support_sq {
-                        let w_ij = unsafe { kernel_neon.evaluate_single(dist_sq.sqrt()) };
-                        *value += w_ij * v_i;
-                        true
-                    } else {
-                        false
-                    }
-                },
+                kernel,
             )
-        }
+        },
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        Some(utils::SimdFeatures::Avx2Fma) => {
-            let kernel_avx = kernel::CubicSplineKernelAvxF32::new(support);
-            density_grid_loop_sparse_impl(
+        // SAFETY: AVX2 and FMA are supported
+        Some(utils::SimdFeatures::Avx2Fma) => unsafe {
+            density_grid_loop_sparse_avx(
                 levelset_grid,
                 index_cache,
                 subdomain_particles,
                 subdomain_particle_densities,
                 params,
                 surface_threshold,
-                |value, p_i, global_point_ijk, v_i| {
-                    // Same operations as in `density_grid_loop_avx` (fused multiply-add where used there)
-                    let grid_x = global_point_ijk[0] as f32 * cube_size + global_min[0];
-                    let grid_y = global_point_ijk[1] as f32 * cube_size + global_min[1];
-                    let grid_z = (global_point_ijk[2] as f32).mul_add(cube_size, global_min[2]);
-                    let dx = p_i[0] - grid_x;
-                    let dy = p_i[1] - grid_y;
-                    let dz = p_i[2] - grid_z;
-                    let dist_sq = dz.mul_add(dz, dx.mul_add(dx, dy * dy));
-                    if dist_sq < support_sq {
-                        let w_ij = unsafe { kernel_avx.evaluate_single(dist_sq.sqrt()) };
-                        *value = w_ij.mul_add(v_i, *value);
-                        true
-                    } else {
-                        false
-                    }
-                },
+                kernel,
             )
-        }
+        },
         _ => density_grid_loop_sparse(
             levelset_grid,
             index_cache,
@@ -2077,9 +2037,117 @@ pub(crate) fn density_grid_loop_sparse_auto(
     }
 }
 
+/// [`density_grid_loop_sparse_auto`] with the NEON kernel
+///
+/// # Safety
+/// The CPU has to support NEON (calling this function from code without this target feature is `unsafe`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn density_grid_loop_sparse_neon(
+    levelset_grid: &mut [f32],
+    index_cache: &mut Vec<i64>,
+    subdomain_particles: &[Vector3<f32>],
+    subdomain_particle_densities: &[f32],
+    params: &DensityGridLoopParameters<i64, f32>,
+    surface_threshold: f32,
+    kernel: &CubicSplineKernel<f32>,
+) {
+    // Local copy of the grid (see `DensityGridLoopParameters`)
+    let global_mc_grid = &params.global_mc_grid.clone();
+    let global_min = *global_mc_grid.aabb().min();
+    let cube_size = global_mc_grid.cell_size();
+    let support = kernel.compact_support_radius();
+    let support_sq = support * support;
+
+    let kernel_neon = kernel::CubicSplineKernelNeonF32::new(support);
+    density_grid_loop_sparse_impl(
+        levelset_grid,
+        index_cache,
+        subdomain_particles,
+        subdomain_particle_densities,
+        params,
+        surface_threshold,
+        |value, p_i, global_point_ijk, v_i| {
+            // Same operations as in `density_grid_loop_neon` (no fused multiply-add)
+            let grid_x = global_point_ijk[0] as f32 * cube_size + global_min[0];
+            let grid_y = global_point_ijk[1] as f32 * cube_size + global_min[1];
+            let grid_z = global_min[2] + global_point_ijk[2] as f32 * cube_size;
+            let dx = p_i[0] - grid_x;
+            let dy = p_i[1] - grid_y;
+            let dz = p_i[2] - grid_z;
+            let dxy_sq = dx * dx + dy * dy;
+            let dist_sq = dxy_sq + dz * dz;
+            if dist_sq < support_sq {
+                let w_ij = kernel_neon.evaluate_single(dist_sq.sqrt());
+                *value += w_ij * v_i;
+                true
+            } else {
+                false
+            }
+        },
+    )
+}
+
+/// [`density_grid_loop_sparse_auto`] with the AVX2 kernel and fused multiply-adds
+///
+/// Compiled with the AVX2 and FMA target features, so that the kernel evaluation and the fused multiply-adds
+/// are inlined into the loop. Otherwise, every grid point calls the kernel (which cannot be inlined into code
+/// without these target features) and `fmaf` of the C library for each `f32::mul_add`.
+///
+/// # Safety
+/// The CPU has to support AVX2 and FMA (calling this function from code without these target features is `unsafe`).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "avx2,fma")]
+fn density_grid_loop_sparse_avx(
+    levelset_grid: &mut [f32],
+    index_cache: &mut Vec<i64>,
+    subdomain_particles: &[Vector3<f32>],
+    subdomain_particle_densities: &[f32],
+    params: &DensityGridLoopParameters<i64, f32>,
+    surface_threshold: f32,
+    kernel: &CubicSplineKernel<f32>,
+) {
+    // Local copy of the grid (see `DensityGridLoopParameters`)
+    let global_mc_grid = &params.global_mc_grid.clone();
+    let global_min = *global_mc_grid.aabb().min();
+    let cube_size = global_mc_grid.cell_size();
+    let support = kernel.compact_support_radius();
+    let support_sq = support * support;
+
+    let kernel_avx = kernel::CubicSplineKernelAvxF32::new(support);
+    density_grid_loop_sparse_impl(
+        levelset_grid,
+        index_cache,
+        subdomain_particles,
+        subdomain_particle_densities,
+        params,
+        surface_threshold,
+        |value, p_i, global_point_ijk, v_i| {
+            // Same operations as in `density_grid_loop_avx` (fused multiply-add where used there)
+            let grid_x = global_point_ijk[0] as f32 * cube_size + global_min[0];
+            let grid_y = global_point_ijk[1] as f32 * cube_size + global_min[1];
+            let grid_z = (global_point_ijk[2] as f32).mul_add(cube_size, global_min[2]);
+            let dx = p_i[0] - grid_x;
+            let dy = p_i[1] - grid_y;
+            let dz = p_i[2] - grid_z;
+            let dist_sq = dz.mul_add(dz, dx.mul_add(dx, dy * dy));
+            if dist_sq < support_sq {
+                let w_ij = kernel_avx.evaluate_single(dist_sq.sqrt());
+                *value = w_ij.mul_add(v_i, *value);
+                true
+            } else {
+                false
+            }
+        },
+    )
+}
+
 /// Loops over the grid points around each particle and calls `update(value, particle, global_point_ijk, particle_volume)`
 /// for each of them, the function returns whether it changed the value. The cells adjacent to grid points
 /// above the surface threshold are collected in the index cache.
+///
+/// Always inlined, so that `update` is compiled with the target features of the caller.
+#[inline(always)]
 fn density_grid_loop_sparse_impl<I: Index, R: Real>(
     levelset_grid: &mut [R],
     index_cache: &mut Vec<I>,
