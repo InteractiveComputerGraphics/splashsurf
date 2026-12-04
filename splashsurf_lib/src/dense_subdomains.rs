@@ -1287,6 +1287,9 @@ const SUPPORT_SQ_RELATIVE_SLACK: f32 = 1e-4;
 
 /// Slack (in units of cells) of the range of grid points of a row that may be inside the kernel support,
 /// covers the rounding errors of the range computation in [`SupportRows::for_each_row`]
+///
+/// The rounding errors grow with the magnitude of the global grid indices (about `1e-3` cells for `10^4`
+/// cells per dimension of the global grid).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
 const ROW_RANGE_SLACK_CELLS: f32 = 0.05;
 
@@ -1376,9 +1379,11 @@ impl SupportRows {
     /// `fma(dx, dx, dy * dy)`, so that it has the same rounding as the per-lane computation of the
     /// SIMD loop (in the AVX loop, the function has to be inlined into code with the `fma` target feature).
     ///
-    /// The range of a row is conservative: it contains every grid point inside the kernel support, but
-    /// may contain some points outside of it. The range is computed only from global quantities, so
-    /// neighboring subdomains always agree on it. The slack [`ROW_RANGE_SLACK_CELLS`] covers rounding errors.
+    /// The range of a row is conservative: it contains every grid point inside the kernel support (the
+    /// slack [`ROW_RANGE_SLACK_CELLS`] covers rounding errors), but may contain some points outside of
+    /// it. The range does not have to be exact or identical in neighboring subdomains: the SIMD loops
+    /// mask the lanes of grid points outside the support with the per-lane squared distance, so these
+    /// points receive exactly zero contributions and the values do not depend on the range.
     #[inline(always)]
     fn for_each_row<const FUSED: bool>(
         &mut self,
@@ -1398,7 +1403,13 @@ impl SupportRows {
             dy * dy
         }));
 
-        let z_rel = p_i[2] - points.global_min[2];
+        // Position of the particle in z-direction (in units of cells, relative to the first grid point of
+        // the subdomain), with the slack of the range and the exclusive end of the range
+        let z_cells =
+            (p_i[2] - points.global_min[2]) * cube_size_inv - points.global_offset[2] as f32;
+        let z_cells_lo = z_cells - ROW_RANGE_SLACK_CELLS;
+        let z_cells_hi = z_cells + (ROW_RANGE_SLACK_CELLS + 1.0);
+
         for i in lower[0]..upper[0] {
             let dx = p_i[0] - points.coordinate(0, i);
             let dx_sq = dx * dx;
@@ -1420,13 +1431,9 @@ impl SupportRows {
                 }
 
                 // Restrict the row to the grid points that may be inside the kernel support
-                let dz_max = (support_sq_conservative - dxy_sq).sqrt();
-                let k_lo_f = (z_rel - dz_max) * cube_size_inv - ROW_RANGE_SLACK_CELLS;
-                let k_hi_f = (z_rel + dz_max) * cube_size_inv + ROW_RANGE_SLACK_CELLS;
-                let global_k_lo = k_lo_f.ceil() as i64;
-                let global_k_hi = k_hi_f.floor() as i64 + 1;
-                let k_begin = (global_k_lo - points.global_offset[2]).max(lower[2] as i64);
-                let k_end = (global_k_hi - points.global_offset[2]).min(upper[2] as i64);
+                let dz_cells = (support_sq_conservative - dxy_sq).sqrt() * cube_size_inv;
+                let k_begin = ((z_cells_lo - dz_cells).ceil() as i64).max(lower[2] as i64);
+                let k_end = ((z_cells_hi + dz_cells).floor() as i64).min(upper[2] as i64);
                 if k_begin < k_end {
                     update_row(SupportRow {
                         i,
