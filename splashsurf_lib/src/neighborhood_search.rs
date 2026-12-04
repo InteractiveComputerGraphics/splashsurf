@@ -6,7 +6,7 @@
 
 use crate::uniform_grid::UniformGrid;
 use crate::utils::UnsafeSlice;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
 use crate::utils::{try_cast_mut, try_cast_ref, try_cast_slice};
 use crate::{Aabb3d, HashState, Index, MapType, ParallelMapType, Real, new_map, profile};
 use nalgebra::Vector3;
@@ -665,7 +665,36 @@ fn collect_neighbors_dense_grid_flat_filtered<
         }
         return;
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if !STORE_INDICES
+        && STORE_DISTANCES
+        && enable_simd
+        && crate::utils::detect_simd_support() == Some(crate::utils::SimdFeatures::Avx2Fma)
+        && is_x86_feature_detected!("popcnt")
+        && let Some(sorted_positions) = try_cast_slice::<_, Vector3<f32>>(&sorted_positions)
+        && let Some(particle_positions) = try_cast_slice::<_, Vector3<f32>>(particle_positions)
+        && let Some(squared_distances) = try_cast_mut::<Vec<R>, Vec<f32>>(squared_distances)
+        && let Some(&search_radius_squared) = try_cast_ref::<R, f32>(&search_radius_squared)
+    {
+        profile!("collect particle neighbors");
+        // SAFETY: AVX2 and POPCNT are supported (checked above) and the cell ranges were computed above for the sorted positions
+        unsafe {
+            collect_squared_distances_dense_grid_avx2(
+                [nx, ny, nz],
+                &cell_start,
+                &particle_cells,
+                &particle_slots,
+                sorted_positions,
+                particle_positions,
+                search_radius_squared,
+                &mut neighborhood_list.offsets,
+                squared_distances,
+                filter,
+            );
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")))]
     let _ = (enable_simd, particle_slots);
 
     {
@@ -806,7 +835,8 @@ fn collect_neighbors_dense_grid_flat_filtered<
 }
 
 /// Number of additional entries of the sorted positions of [`collect_neighbors_dense_grid_flat_filtered`]
-const SORTED_POSITIONS_PADDING: usize = 4;
+/// (one full vector of the widest SIMD implementation)
+const SORTED_POSITIONS_PADDING: usize = 8;
 
 /// For every 4 bit lane mask: byte shuffle that moves the selected `f32` lanes to the front (in ascending order)
 #[cfg(target_arch = "aarch64")]
@@ -932,6 +962,182 @@ unsafe fn collect_squared_distances_dense_grid_neon(
             vdupq_n_f32(pos_i.x),
             vdupq_n_f32(pos_i.y),
             vdupq_n_f32(pos_i.z),
+        ];
+
+        // Same order of the cells as in `collect_neighbors_dense_grid_flat_filtered`
+        for i in i_range.clone() {
+            for j in j_range.clone() {
+                if i == ci && j == cj {
+                    if ck > 0 {
+                        let c = flat_cell([i, j, ck - 1]);
+                        collect_range(out, &mut n, cell_start[c], cell_start[c + 1], pos_i);
+                    }
+                    if ck + 1 < nz {
+                        let c = flat_cell([i, j, ck + 1]);
+                        collect_range(out, &mut n, cell_start[c], cell_start[c + 1], pos_i);
+                    }
+                } else {
+                    let begin = cell_start[flat_cell([i, j, k_lo])];
+                    let end = cell_start[flat_cell([i, j, k_hi]) + 1];
+                    collect_range(out, &mut n, begin, end, pos_i);
+                }
+            }
+        }
+
+        // The particle's own cell without the particle itself
+        let c = flat_cell([ci, cj, ck]);
+        let slot = particle_slots[particle_i];
+        collect_range(out, &mut n, cell_start[c], slot, pos_i);
+        collect_range(out, &mut n, slot + 1, cell_start[c + 1], pos_i);
+    }
+    squared_distances.truncate(n);
+    *offsets.last_mut().unwrap() = n;
+}
+
+/// For every 8 bit lane mask: the indices of the selected `f32` lanes in ascending order, one byte per lane
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+const COMPRESS_LANES_LUT_8: [u64; 256] = {
+    let mut lut = [0u64; 256];
+    let mut mask = 0;
+    while mask < 256 {
+        let mut entry = 0u64;
+        let mut out = 0;
+        let mut lane = 0;
+        while lane < 8 {
+            if mask & (1 << lane) != 0 {
+                entry |= (lane as u64) << (8 * out);
+                out += 1;
+            }
+            lane += 1;
+        }
+        lut[mask] = entry;
+        mask += 1;
+    }
+    lut
+};
+
+/// AVX2 implementation of [`collect_neighbors_dense_grid_flat_filtered`] that only stores the squared distances
+///
+/// Same approach as [`collect_squared_distances_dense_grid_neon`] with eight candidates at once: the
+/// positions are deinterleaved with shuffles, the squared distances are computed with the same operations
+/// as in the scalar implementation (no fused multiply-add) and the distances of the neighbors are compacted
+/// with a lane permutation from a lookup table, so the results are identical.
+///
+/// # Safety
+/// The CPU has to support AVX2 and POPCNT and the ranges in `cell_start` have to be valid ranges of
+/// `sorted_positions` (as computed by the caller). The lengths of the inputs are checked by assertions.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "avx2,popcnt")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn collect_squared_distances_dense_grid_avx2(
+    [nx, ny, nz]: [usize; 3],
+    cell_start: &[usize],
+    particle_cells: &[[usize; 3]],
+    particle_slots: &[usize],
+    sorted_positions: &[Vector3<f32>],
+    particle_positions: &[Vector3<f32>],
+    search_radius_squared: f32,
+    offsets: &mut [usize],
+    squared_distances: &mut Vec<f32>,
+    filter: impl Fn(usize) -> bool,
+) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    const LANES: usize = 8;
+    let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
+    const { assert!(SORTED_POSITIONS_PADDING >= LANES) };
+    assert!(sorted_positions.len() >= particle_positions.len() + SORTED_POSITIONS_PADDING);
+    assert_eq!(cell_start.len(), nx * ny * nz + 1);
+
+    let positions_ptr = sorted_positions.as_ptr() as *const f32;
+    let radius_sq = _mm256_set1_ps(search_radius_squared);
+    let lut_ptr = COMPRESS_LANES_LUT_8.as_ptr();
+
+    // Appends the squared distances of all particles in the sorted range `[begin, end)` within the search radius
+    let collect_range =
+        |out: *mut f32, n: &mut usize, begin: usize, end: usize, pos_i: [__m256; 3]| {
+            let mut count = *n;
+            let mut s = begin;
+            while s < end {
+                // SAFETY: `s < end <= particle_positions.len()`, so the eight loaded positions are within the padding
+                let (m03, m14, m25) = unsafe {
+                    let p = positions_ptr.add(3 * s);
+                    // Points 0-3 in the lower and 4-7 in the upper 128 bit lane:
+                    // m03 = [x0 y0 z0 x1], m14 = [y1 z1 x2 y2], m25 = [z2 x3 y3 z3] (per lane)
+                    (
+                        _mm256_loadu2_m128(p.add(12), p),
+                        _mm256_loadu2_m128(p.add(16), p.add(4)),
+                        _mm256_loadu2_m128(p.add(20), p.add(8)),
+                    )
+                };
+                let xy = _mm256_shuffle_ps::<0b10_01_11_10>(m14, m25); // [x2 y2 x3 y3]
+                let yz = _mm256_shuffle_ps::<0b01_00_10_01>(m03, m14); // [y0 z0 y1 z1]
+                let x = _mm256_shuffle_ps::<0b10_00_11_00>(m03, xy); // [x0 x1 x2 x3]
+                let y = _mm256_shuffle_ps::<0b11_01_10_00>(yz, xy); // [y0 y1 y2 y3]
+                let z = _mm256_shuffle_ps::<0b11_00_11_01>(yz, m25); // [z0 z1 z2 z3]
+
+                let dx = _mm256_sub_ps(x, pos_i[0]);
+                let dy = _mm256_sub_ps(y, pos_i[1]);
+                let dz = _mm256_sub_ps(z, pos_i[2]);
+                // Same operations as `norm_squared` of nalgebra: (dx * dx + dy * dy) + dz * dz
+                let dist_sq = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                    _mm256_mul_ps(dz, dz),
+                );
+                let lanes_in_range = (end - s).min(LANES) as u32;
+                let mask = (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(dist_sq, radius_sq))
+                    as u32)
+                    & ((1u32 << lanes_in_range) - 1);
+                // SAFETY: `mask < 256` is a valid index of the lookup table
+                let lane_indices = _mm256_cvtepu8_epi32(unsafe {
+                    _mm_loadl_epi64(lut_ptr.add(mask as usize) as *const __m128i)
+                });
+                let compacted = _mm256_permutevar8x32_ps(dist_sq, lane_indices);
+                // SAFETY: the buffer is large enough for all candidates of the particle plus one vector
+                unsafe { _mm256_storeu_ps(out.add(count), compacted) };
+                count += mask.count_ones() as usize;
+                s += LANES;
+            }
+            *n = count;
+        };
+
+    squared_distances.clear();
+    let mut n = 0;
+    for (particle_i, pos_i) in particle_positions.iter().enumerate() {
+        offsets[particle_i] = n;
+
+        if !filter(particle_i) {
+            continue;
+        }
+
+        let [ci, cj, ck] = particle_cells[particle_i];
+        let i_range = ci.saturating_sub(1)..=(ci + 1).min(nx - 1);
+        let j_range = cj.saturating_sub(1)..=(cj + 1).min(ny - 1);
+        let k_lo = ck.saturating_sub(1);
+        let k_hi = (ck + 1).min(nz - 1);
+
+        // Make sure that the buffer can hold all candidates of the adjacent cells plus one vector
+        let mut num_candidates = 0;
+        for i in i_range.clone() {
+            for j in j_range.clone() {
+                num_candidates +=
+                    cell_start[flat_cell([i, j, k_hi]) + 1] - cell_start[flat_cell([i, j, k_lo])];
+            }
+        }
+        let required_len = n + num_candidates + LANES;
+        if squared_distances.len() < required_len {
+            let new_len = required_len.max(2 * squared_distances.len());
+            squared_distances.resize(new_len, 0.0);
+        }
+        let out = squared_distances.as_mut_ptr();
+
+        let pos_i = [
+            _mm256_set1_ps(pos_i.x),
+            _mm256_set1_ps(pos_i.y),
+            _mm256_set1_ps(pos_i.z),
         ];
 
         // Same order of the cells as in `collect_neighbors_dense_grid_flat_filtered`
