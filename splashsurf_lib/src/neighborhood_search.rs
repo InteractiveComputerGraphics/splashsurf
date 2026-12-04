@@ -565,12 +565,56 @@ fn neighborhood_search_flat_filtered_impl<
     }
 }
 
+/// Calls `visit(begin, end)` for the ranges of the sorted particle storage of the dense cell grid that contain the neighbor candidates of a particle
+///
+/// The candidates are all particles in the cell `[ci, cj, ck]` of the particle and its adjacent cells, except
+/// the particle itself (at `slot` of the sorted storage). The cells are visited in the order of
+/// [`UniformGrid::cells_adjacent_to_cell`] followed by the particle's own cell (z is the fastest varying
+/// index, so the cells k-1, k, k+1 of a column are one contiguous range). Together with the stable sort
+/// of the particles by cell, this makes the neighbor lists identical (including the order of the
+/// neighbors) to the spatial hashing implementation.
+#[inline(always)]
+fn for_each_candidate_range(
+    [nx, ny, nz]: [usize; 3],
+    cell_start: &[usize],
+    [ci, cj, ck]: [usize; 3],
+    slot: usize,
+    mut visit: impl FnMut(usize, usize),
+) {
+    let flat_cell = |i: usize, j: usize, k: usize| (i * ny + j) * nz + k;
+    let k_lo = ck.saturating_sub(1);
+    let k_hi = (ck + 1).min(nz - 1);
+    for i in ci.saturating_sub(1)..=(ci + 1).min(nx - 1) {
+        for j in cj.saturating_sub(1)..=(cj + 1).min(ny - 1) {
+            if i == ci && j == cj {
+                // Own column: cells k-1 and k+1, the particle's own cell is visited last
+                if ck > 0 {
+                    let c = flat_cell(i, j, ck - 1);
+                    visit(cell_start[c], cell_start[c + 1]);
+                }
+                if ck + 1 < nz {
+                    let c = flat_cell(i, j, ck + 1);
+                    visit(cell_start[c], cell_start[c + 1]);
+                }
+            } else {
+                visit(
+                    cell_start[flat_cell(i, j, k_lo)],
+                    cell_start[flat_cell(i, j, k_hi) + 1],
+                );
+            }
+        }
+    }
+
+    // The particle's own cell without the particle itself
+    let c = flat_cell(ci, cj, ck);
+    visit(cell_start[c], slot);
+    visit(slot + 1, cell_start[c + 1]);
+}
+
 /// Collects neighbors using a dense cell grid, the particles are sorted by cell using a (stable) counting sort
 ///
 /// The resulting neighbor lists are identical (including the order of the neighbors) to the
-/// spatial hashing based implementation: cells are visited in the same order as
-/// [`UniformGrid::cells_adjacent_to_cell`] followed by the particle's own cell, and particles in each
-/// cell are visited in ascending index order.
+/// spatial hashing based implementation (see [`for_each_candidate_range`]).
 #[allow(clippy::too_many_arguments)]
 fn collect_neighbors_dense_grid_flat_filtered<
     I: Index,
@@ -695,7 +739,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
         return;
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")))]
-    let _ = (enable_simd, particle_slots);
+    let _ = enable_simd;
 
     {
         profile!("collect particle neighbors");
@@ -709,19 +753,17 @@ fn collect_neighbors_dense_grid_flat_filtered<
         // Current size of the buffers
         let mut buffer_len = 0;
 
-        // Appends all particles of the sorted range of cells `[cell_begin, cell_end)` within the search radius
+        // Appends all particles of the sorted range `[begin, end)` within the search radius
         let collect_range = |neighbors: &mut [usize],
                              squared_distances: &mut [R],
                              n: &mut usize,
-                             cell_begin: usize,
-                             cell_end: usize,
-                             particle_i: usize,
+                             begin: usize,
+                             end: usize,
                              pos_i: &Vector3<R>| {
-            let range = cell_start[cell_begin]..cell_start[cell_end];
             let mut count = *n;
-            for (&particle_j, pos_j) in sorted_indices[range.clone()]
+            for (&particle_j, pos_j) in sorted_indices[begin..end]
                 .iter()
-                .zip(sorted_positions[range].iter())
+                .zip(sorted_positions[begin..end].iter())
             {
                 let dist_sq = (pos_j - pos_i).norm_squared();
                 if STORE_INDICES {
@@ -730,7 +772,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
                 if STORE_DISTANCES {
                     squared_distances[count] = dist_sq;
                 }
-                count += (particle_j != particle_i && dist_sq < search_radius_squared) as usize;
+                count += (dist_sq < search_radius_squared) as usize;
             }
             *n = count;
         };
@@ -767,60 +809,12 @@ fn collect_neighbors_dense_grid_flat_filtered<
                 }
             }
 
-            // Adjacent cells in the order of `cells_adjacent_to_cell` (z is the fastest varying
-            // index, so the cells k-1, k, k+1 of a column are contiguous in the sorted storage)
-            for i in i_range.clone() {
-                for j in j_range.clone() {
-                    if i == ci && j == cj {
-                        // Own column: cells k-1 and k+1, the particle's own cell is visited last
-                        if ck > 0 {
-                            let c = flat_cell([i, j, ck - 1]);
-                            collect_range(
-                                neighbors,
-                                squared_distances,
-                                &mut n,
-                                c,
-                                c + 1,
-                                particle_i,
-                                pos_i,
-                            );
-                        }
-                        if ck + 1 < nz {
-                            let c = flat_cell([i, j, ck + 1]);
-                            collect_range(
-                                neighbors,
-                                squared_distances,
-                                &mut n,
-                                c,
-                                c + 1,
-                                particle_i,
-                                pos_i,
-                            );
-                        }
-                    } else {
-                        collect_range(
-                            neighbors,
-                            squared_distances,
-                            &mut n,
-                            flat_cell([i, j, k_lo]),
-                            flat_cell([i, j, k_hi]) + 1,
-                            particle_i,
-                            pos_i,
-                        );
-                    }
-                }
-            }
-
-            // The particle's own cell
-            let c = flat_cell([ci, cj, ck]);
-            collect_range(
-                neighbors,
-                squared_distances,
-                &mut n,
-                c,
-                c + 1,
-                particle_i,
-                pos_i,
+            for_each_candidate_range(
+                [nx, ny, nz],
+                &cell_start,
+                particle_cells[particle_i],
+                particle_slots[particle_i],
+                |begin, end| collect_range(neighbors, squared_distances, &mut n, begin, end, pos_i),
             );
         }
         // Store end of the last neighbor list
@@ -968,31 +962,13 @@ unsafe fn collect_squared_distances_dense_grid_neon(
             vdupq_n_f32(pos_i.z),
         ];
 
-        // Same order of the cells as in `collect_neighbors_dense_grid_flat_filtered`
-        for i in i_range.clone() {
-            for j in j_range.clone() {
-                if i == ci && j == cj {
-                    if ck > 0 {
-                        let c = flat_cell([i, j, ck - 1]);
-                        collect_range(out, &mut n, cell_start[c], cell_start[c + 1], pos_i);
-                    }
-                    if ck + 1 < nz {
-                        let c = flat_cell([i, j, ck + 1]);
-                        collect_range(out, &mut n, cell_start[c], cell_start[c + 1], pos_i);
-                    }
-                } else {
-                    let begin = cell_start[flat_cell([i, j, k_lo])];
-                    let end = cell_start[flat_cell([i, j, k_hi]) + 1];
-                    collect_range(out, &mut n, begin, end, pos_i);
-                }
-            }
-        }
-
-        // The particle's own cell without the particle itself
-        let c = flat_cell([ci, cj, ck]);
-        let slot = particle_slots[particle_i];
-        collect_range(out, &mut n, cell_start[c], slot, pos_i);
-        collect_range(out, &mut n, slot + 1, cell_start[c + 1], pos_i);
+        for_each_candidate_range(
+            [nx, ny, nz],
+            cell_start,
+            particle_cells[particle_i],
+            particle_slots[particle_i],
+            |begin, end| collect_range(out, &mut n, begin, end, pos_i),
+        );
     }
     // SAFETY: the capacity is at least `n` and the first `n` entries were written by the vector stores
     unsafe { squared_distances.set_len(n) };
@@ -1149,31 +1125,13 @@ unsafe fn collect_squared_distances_dense_grid_avx2(
             _mm256_set1_ps(pos_i.z),
         ];
 
-        // Same order of the cells as in `collect_neighbors_dense_grid_flat_filtered`
-        for i in i_range.clone() {
-            for j in j_range.clone() {
-                if i == ci && j == cj {
-                    if ck > 0 {
-                        let c = flat_cell([i, j, ck - 1]);
-                        collect_range(out, &mut n, cell_start[c], cell_start[c + 1], pos_i);
-                    }
-                    if ck + 1 < nz {
-                        let c = flat_cell([i, j, ck + 1]);
-                        collect_range(out, &mut n, cell_start[c], cell_start[c + 1], pos_i);
-                    }
-                } else {
-                    let begin = cell_start[flat_cell([i, j, k_lo])];
-                    let end = cell_start[flat_cell([i, j, k_hi]) + 1];
-                    collect_range(out, &mut n, begin, end, pos_i);
-                }
-            }
-        }
-
-        // The particle's own cell without the particle itself
-        let c = flat_cell([ci, cj, ck]);
-        let slot = particle_slots[particle_i];
-        collect_range(out, &mut n, cell_start[c], slot, pos_i);
-        collect_range(out, &mut n, slot + 1, cell_start[c + 1], pos_i);
+        for_each_candidate_range(
+            [nx, ny, nz],
+            cell_start,
+            particle_cells[particle_i],
+            particle_slots[particle_i],
+            |begin, end| collect_range(out, &mut n, begin, end, pos_i),
+        );
     }
     // SAFETY: the capacity is at least `n` and the first `n` entries were written by the vector stores
     unsafe { squared_distances.set_len(n) };
