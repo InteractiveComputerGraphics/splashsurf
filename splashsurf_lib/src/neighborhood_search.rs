@@ -7,7 +7,7 @@
 use crate::uniform_grid::UniformGrid;
 use crate::utils::UnsafeSlice;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
-use crate::utils::{try_cast_mut, try_cast_ref, try_cast_slice};
+use crate::utils::{SimdFeatures, detect_simd_support, try_cast_mut, try_cast_ref, try_cast_slice};
 use crate::{Aabb3d, HashState, Index, MapType, ParallelMapType, Real, new_map, profile};
 use nalgebra::Vector3;
 use rayon::prelude::*;
@@ -607,6 +607,10 @@ fn for_each_candidate_range(
 
     // The particle's own cell without the particle itself
     let c = flat_cell(ci, cj, ck);
+    assert!(
+        cell_start[c] <= slot && slot < cell_start[c + 1],
+        "slot of the particle has to be in its cell"
+    );
     visit(cell_start[c], slot);
     visit(slot + 1, cell_start[c + 1]);
 }
@@ -681,62 +685,61 @@ fn collect_neighbors_dense_grid_flat_filtered<
         )
     };
 
-    #[cfg(target_arch = "aarch64")]
+    // SIMD implementations of the search that only stores the squared distances
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
     if !STORE_INDICES
         && STORE_DISTANCES
         && enable_simd
-        && crate::utils::detect_simd_support() == Some(crate::utils::SimdFeatures::Neon)
         && let Some(sorted_positions) = try_cast_slice::<_, Vector3<f32>>(&sorted_positions)
         && let Some(particle_positions) = try_cast_slice::<_, Vector3<f32>>(particle_positions)
         && let Some(squared_distances) = try_cast_mut::<Vec<R>, Vec<f32>>(squared_distances)
         && let Some(&search_radius_squared) = try_cast_ref::<R, f32>(&search_radius_squared)
     {
-        profile!("collect particle neighbors");
-        // SAFETY: NEON is supported (checked above) and the cell ranges were computed above for the sorted positions
-        unsafe {
-            collect_squared_distances_dense_grid_neon(
-                [nx, ny, nz],
-                &cell_start,
-                &particle_cells,
-                &particle_slots,
-                sorted_positions,
-                particle_positions,
-                search_radius_squared,
-                &mut neighborhood_list.offsets,
-                squared_distances,
-                filter,
-            );
+        let offsets = &mut neighborhood_list.offsets;
+        match detect_simd_support() {
+            #[cfg(target_arch = "aarch64")]
+            Some(SimdFeatures::Neon) => {
+                profile!("collect particle neighbors");
+                // SAFETY: NEON is supported
+                unsafe {
+                    collect_squared_distances_dense_grid_neon(
+                        [nx, ny, nz],
+                        &cell_start,
+                        &particle_cells,
+                        &particle_slots,
+                        sorted_positions,
+                        particle_positions,
+                        search_radius_squared,
+                        offsets,
+                        squared_distances,
+                        filter,
+                    )
+                };
+                return;
+            }
+            // Every CPU with AVX2 supports POPCNT, it is only checked for completeness
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            Some(SimdFeatures::Avx2Fma) if is_x86_feature_detected!("popcnt") => {
+                profile!("collect particle neighbors");
+                // SAFETY: AVX2 and POPCNT are supported
+                unsafe {
+                    collect_squared_distances_dense_grid_avx2(
+                        [nx, ny, nz],
+                        &cell_start,
+                        &particle_cells,
+                        &particle_slots,
+                        sorted_positions,
+                        particle_positions,
+                        search_radius_squared,
+                        offsets,
+                        squared_distances,
+                        filter,
+                    )
+                };
+                return;
+            }
+            _ => {}
         }
-        return;
-    }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    if !STORE_INDICES
-        && STORE_DISTANCES
-        && enable_simd
-        && crate::utils::detect_simd_support() == Some(crate::utils::SimdFeatures::Avx2Fma)
-        && is_x86_feature_detected!("popcnt")
-        && let Some(sorted_positions) = try_cast_slice::<_, Vector3<f32>>(&sorted_positions)
-        && let Some(particle_positions) = try_cast_slice::<_, Vector3<f32>>(particle_positions)
-        && let Some(squared_distances) = try_cast_mut::<Vec<R>, Vec<f32>>(squared_distances)
-        && let Some(&search_radius_squared) = try_cast_ref::<R, f32>(&search_radius_squared)
-    {
-        profile!("collect particle neighbors");
-        // SAFETY: AVX2 and POPCNT are supported (checked above) and the cell ranges were computed above for the sorted positions
-        unsafe {
-            collect_squared_distances_dense_grid_avx2(
-                [nx, ny, nz],
-                &cell_start,
-                &particle_cells,
-                &particle_slots,
-                sorted_positions,
-                particle_positions,
-                search_radius_squared,
-                &mut neighborhood_list.offsets,
-                squared_distances,
-                filter,
-            );
-        }
-        return;
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")))]
     let _ = enable_simd;
@@ -832,9 +835,34 @@ fn collect_neighbors_dense_grid_flat_filtered<
 /// (one full vector of the widest SIMD implementation)
 const SORTED_POSITIONS_PADDING: usize = 8;
 
+/// Checks the invariants of the dense cell grid that the unchecked loads and stores of the SIMD searches rely on
+///
+/// The cell starts have to be non-decreasing and at most the number of particles, so that the ranges of
+/// different cells are disjoint ranges of the sorted positions. Then the candidates of a particle fit into
+/// a buffer for all candidates and every vector load starts within the sorted positions (which are padded
+/// for full vectors). The slots of the particles in their own cells are checked by [`for_each_candidate_range`].
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+fn assert_dense_grid_ranges(
+    [nx, ny, nz]: [usize; 3],
+    cell_start: &[usize],
+    particle_slots: &[usize],
+    sorted_positions: &[Vector3<f32>],
+    particle_positions: &[Vector3<f32>],
+) {
+    let num_particles = particle_positions.len();
+    assert!(sorted_positions.len() >= num_particles + SORTED_POSITIONS_PADDING);
+    assert_eq!(cell_start.len(), nx * ny * nz + 1);
+    assert_eq!(particle_slots.len(), num_particles);
+    assert!(
+        cell_start.windows(2).all(|w| w[0] <= w[1])
+            && cell_start.last().is_some_and(|&end| end <= num_particles),
+        "cell ranges have to be non-decreasing and within the sorted positions"
+    );
+}
+
 /// For every 4 bit lane mask: byte shuffle that moves the selected `f32` lanes to the front (in ascending order)
 #[cfg(target_arch = "aarch64")]
-const COMPRESS_LANES_LUT: [[u8; 16]; 16] = {
+const COMPRESS_LANES_LUT_NEON: [[u8; 16]; 16] = {
     let mut lut = [[0u8; 16]; 16];
     let mut mask = 0;
     while mask < 16 {
@@ -865,12 +893,15 @@ const COMPRESS_LANES_LUT: [[u8; 16]; 16] = {
 /// Instead of comparing particle indices, the particle itself is excluded by skipping its slot in its own cell.
 ///
 /// # Safety
-/// The CPU has to support NEON and the ranges in `cell_start` have to be valid ranges of `sorted_positions`
-/// (as computed by the caller). The lengths of the inputs are checked by assertions.
+/// The CPU has to support NEON (calling this function from code without the `neon` target feature is `unsafe`).
+///
+/// # Panics
+/// Panics if the cell ranges or slots are inconsistent with the sorted positions (see [`assert_dense_grid_ranges`]).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn collect_squared_distances_dense_grid_neon(
+#[inline(never)]
+fn collect_squared_distances_dense_grid_neon(
     [nx, ny, nz]: [usize; 3],
     cell_start: &[usize],
     particle_cells: &[[usize; 3]],
@@ -884,12 +915,20 @@ unsafe fn collect_squared_distances_dense_grid_neon(
 ) {
     use core::arch::aarch64::*;
 
+    const LANES: usize = 4;
     let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
-    assert!(sorted_positions.len() >= particle_positions.len() + SORTED_POSITIONS_PADDING);
-    assert_eq!(cell_start.len(), nx * ny * nz + 1);
+    const { assert!(SORTED_POSITIONS_PADDING >= LANES) };
+    assert_dense_grid_ranges(
+        [nx, ny, nz],
+        cell_start,
+        particle_slots,
+        sorted_positions,
+        particle_positions,
+    );
 
     let positions_ptr = sorted_positions.as_ptr() as *const f32;
     let radius_sq = vdupq_n_f32(search_radius_squared);
+    // SAFETY: The arrays have `LANES` values
     let lane_index = unsafe { vld1q_u32([0u32, 1, 2, 3].as_ptr()) };
     let lane_bit = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
 
@@ -899,7 +938,8 @@ unsafe fn collect_squared_distances_dense_grid_neon(
             let mut count = *n;
             let mut s = begin;
             while s < end {
-                // SAFETY: `s < end <= particle_positions.len()`, so the four loaded positions are within the padding
+                // SAFETY: `s < end <= particle_positions.len()` (see `assert_dense_grid_ranges`), so the
+                // loaded positions are within the padding
                 let p = unsafe { vld3q_f32(positions_ptr.add(3 * s)) };
                 let dx = vsubq_f32(p.0, pos_i[0]);
                 let dy = vsubq_f32(p.1, pos_i[1]);
@@ -909,15 +949,16 @@ unsafe fn collect_squared_distances_dense_grid_neon(
                     vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)),
                     vmulq_f32(dz, dz),
                 );
-                let in_range = vcltq_u32(lane_index, vdupq_n_u32((end - s).min(4) as u32));
+                let in_range = vcltq_u32(lane_index, vdupq_n_u32((end - s).min(LANES) as u32));
                 let is_neighbor = vandq_u32(vcltq_f32(dist_sq, radius_sq), in_range);
                 let mask = vaddvq_u32(vandq_u32(is_neighbor, lane_bit)) as usize;
-                let shuffle = unsafe { vld1q_u8(COMPRESS_LANES_LUT[mask].as_ptr()) };
+                // SAFETY: The table entry has 16 bytes
+                let shuffle = unsafe { vld1q_u8(COMPRESS_LANES_LUT_NEON[mask].as_ptr()) };
                 let compacted = vqtbl1q_u8(vreinterpretq_u8_f32(dist_sq), shuffle);
-                // SAFETY: the buffer is large enough for all candidates of the particle plus one vector
+                // SAFETY: The buffer has space for all candidates of the particle plus one vector
                 unsafe { vst1q_u8(out.add(count) as *mut u8, compacted) };
                 count += mask.count_ones() as usize;
-                s += 4;
+                s += LANES;
             }
             *n = count;
         };
@@ -945,15 +986,10 @@ unsafe fn collect_squared_distances_dense_grid_neon(
                     cell_start[flat_cell([i, j, k_hi]) + 1] - cell_start[flat_cell([i, j, k_lo])];
             }
         }
-        let required_len = n + num_candidates + 4;
-        if squared_distances.capacity() < required_len {
-            // SAFETY: the first `n` entries were written by the vector stores below
-            unsafe { squared_distances.set_len(n) };
-            let new_capacity = required_len.max(2 * squared_distances.capacity());
-            squared_distances.reserve_exact(new_capacity - n);
-        }
-        // The entries are written through this pointer into the spare capacity (no zero-filling), the
-        // length is set at the end
+        // SAFETY: The first `n` entries were written for the previous particles
+        unsafe { squared_distances.set_len(n) };
+        squared_distances.reserve(num_candidates + LANES);
+        // The entries are written through this pointer into the spare capacity (no zero-filling)
         let out = squared_distances.as_mut_ptr();
 
         let pos_i = [
@@ -970,28 +1006,26 @@ unsafe fn collect_squared_distances_dense_grid_neon(
             |begin, end| collect_range(out, &mut n, begin, end, pos_i),
         );
     }
-    // SAFETY: the capacity is at least `n` and the first `n` entries were written by the vector stores
+    // SAFETY: The first `n` entries were written by the vector stores
     unsafe { squared_distances.set_len(n) };
     *offsets.last_mut().unwrap() = n;
 }
 
-/// For every 8 bit lane mask: the indices of the selected `f32` lanes in ascending order, one byte per lane
+/// For every 8 bit lane mask: the indices of the selected `f32` lanes in ascending order (one byte per lane)
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-const COMPRESS_LANES_LUT_8: [u64; 256] = {
-    let mut lut = [0u64; 256];
+const COMPRESS_LANES_LUT_AVX2: [[u8; 8]; 256] = {
+    let mut lut = [[0u8; 8]; 256];
     let mut mask = 0;
     while mask < 256 {
-        let mut entry = 0u64;
         let mut out = 0;
         let mut lane = 0;
         while lane < 8 {
             if mask & (1 << lane) != 0 {
-                entry |= (lane as u64) << (8 * out);
+                lut[mask][out] = lane as u8;
                 out += 1;
             }
             lane += 1;
         }
-        lut[mask] = entry;
         mask += 1;
     }
     lut
@@ -1005,12 +1039,16 @@ const COMPRESS_LANES_LUT_8: [u64; 256] = {
 /// with a lane permutation from a lookup table, so the results are identical.
 ///
 /// # Safety
-/// The CPU has to support AVX2 and POPCNT and the ranges in `cell_start` have to be valid ranges of
-/// `sorted_positions` (as computed by the caller). The lengths of the inputs are checked by assertions.
+/// The CPU has to support AVX2 and POPCNT (calling this function from code without the `avx2` and `popcnt`
+/// target features is `unsafe`).
+///
+/// # Panics
+/// Panics if the cell ranges or slots are inconsistent with the sorted positions (see [`assert_dense_grid_ranges`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,popcnt")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn collect_squared_distances_dense_grid_avx2(
+#[inline(never)]
+fn collect_squared_distances_dense_grid_avx2(
     [nx, ny, nz]: [usize; 3],
     cell_start: &[usize],
     particle_cells: &[[usize; 3]],
@@ -1030,12 +1068,16 @@ unsafe fn collect_squared_distances_dense_grid_avx2(
     const LANES: usize = 8;
     let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
     const { assert!(SORTED_POSITIONS_PADDING >= LANES) };
-    assert!(sorted_positions.len() >= particle_positions.len() + SORTED_POSITIONS_PADDING);
-    assert_eq!(cell_start.len(), nx * ny * nz + 1);
+    assert_dense_grid_ranges(
+        [nx, ny, nz],
+        cell_start,
+        particle_slots,
+        sorted_positions,
+        particle_positions,
+    );
 
     let positions_ptr = sorted_positions.as_ptr() as *const f32;
     let radius_sq = _mm256_set1_ps(search_radius_squared);
-    let lut_ptr = COMPRESS_LANES_LUT_8.as_ptr();
 
     // Appends the squared distances of all particles in the sorted range `[begin, end)` within the search radius
     let collect_range =
@@ -1043,7 +1085,8 @@ unsafe fn collect_squared_distances_dense_grid_avx2(
             let mut count = *n;
             let mut s = begin;
             while s < end {
-                // SAFETY: `s < end <= particle_positions.len()`, so the eight loaded positions are within the padding
+                // SAFETY: `s < end <= particle_positions.len()` (see `assert_dense_grid_ranges`), so the
+                // loaded positions are within the padding
                 let (m03, m14, m25) = unsafe {
                     let p = positions_ptr.add(3 * s);
                     // Points 0-3 in the lower and 4-7 in the upper 128 bit lane:
@@ -1068,16 +1111,18 @@ unsafe fn collect_squared_distances_dense_grid_avx2(
                     _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
                     _mm256_mul_ps(dz, dz),
                 );
-                let lanes_in_range = (end - s).min(LANES) as u32;
-                let mask = (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(dist_sq, radius_sq))
-                    as u32)
-                    & ((1u32 << lanes_in_range) - 1);
-                // SAFETY: `mask < 256` is a valid index of the lookup table
+                // Bit mask of the lanes in the range (8 lanes give all bits of the `u8`)
+                let in_range = ((1u32 << (end - s).min(LANES)) - 1) as u8;
+                let mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(dist_sq, radius_sq))
+                    as u8
+                    & in_range;
+                let lut_entry = &COMPRESS_LANES_LUT_AVX2[mask as usize];
+                // SAFETY: The table entry has 8 bytes
                 let lane_indices = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(lut_ptr.add(mask as usize) as *const __m128i)
+                    _mm_loadl_epi64(lut_entry.as_ptr().cast::<__m128i>())
                 });
                 let compacted = _mm256_permutevar8x32_ps(dist_sq, lane_indices);
-                // SAFETY: the buffer is large enough for all candidates of the particle plus one vector
+                // SAFETY: The buffer has space for all candidates of the particle plus one vector
                 unsafe { _mm256_storeu_ps(out.add(count), compacted) };
                 count += mask.count_ones() as usize;
                 s += LANES;
@@ -1108,15 +1153,10 @@ unsafe fn collect_squared_distances_dense_grid_avx2(
                     cell_start[flat_cell([i, j, k_hi]) + 1] - cell_start[flat_cell([i, j, k_lo])];
             }
         }
-        let required_len = n + num_candidates + LANES;
-        if squared_distances.capacity() < required_len {
-            // SAFETY: the first `n` entries were written by the vector stores below
-            unsafe { squared_distances.set_len(n) };
-            let new_capacity = required_len.max(2 * squared_distances.capacity());
-            squared_distances.reserve_exact(new_capacity - n);
-        }
-        // The entries are written through this pointer into the spare capacity (no zero-filling), the
-        // length is set at the end
+        // SAFETY: The first `n` entries were written for the previous particles
+        unsafe { squared_distances.set_len(n) };
+        squared_distances.reserve(num_candidates + LANES);
+        // The entries are written through this pointer into the spare capacity (no zero-filling)
         let out = squared_distances.as_mut_ptr();
 
         let pos_i = [
@@ -1133,7 +1173,7 @@ unsafe fn collect_squared_distances_dense_grid_avx2(
             |begin, end| collect_range(out, &mut n, begin, end, pos_i),
         );
     }
-    // SAFETY: the capacity is at least `n` and the first `n` entries were written by the vector stores
+    // SAFETY: The first `n` entries were written by the vector stores
     unsafe { squared_distances.set_len(n) };
     *offsets.last_mut().unwrap() = n;
 }
