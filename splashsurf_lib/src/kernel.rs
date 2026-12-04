@@ -183,6 +183,39 @@ fn test_cubic_kernel_r_integral() {
     }
 }
 
+/// Returns whether a radial distance `r_min` is in the outer branch (`q > 1/2`) of a SIMD cubic spline kernel
+///
+/// Uses the same rounded operation as the SIMD kernels to compute `q`. The rounded multiplication is
+/// monotonic, so every `r >= r_min` is in the outer branch as well.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+fn simd_is_outer_branch(compact_support_inv: f32, r_min: f32) -> bool {
+    r_min * compact_support_inv > 0.5
+}
+
+/// Returns the smallest squared distance `d` with `simd_is_outer_branch(compact_support_inv, d.sqrt())`
+///
+/// For non-negative squared distances `d`, `d >= threshold` is equivalent to the check of `d.sqrt()`
+/// (without a square root per check): the correctly rounded square root and the check are monotonic,
+/// so the threshold is found by a binary search over the bits of the non-negative floats (which are
+/// ordered like the integers).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+fn simd_outer_branch_min_squared_distance(compact_support_inv: f32) -> f32 {
+    let is_outer = |d: u32| simd_is_outer_branch(compact_support_inv, f32::from_bits(d).sqrt());
+    // Invariant: the check is false for `lo` and true for `hi`
+    let (mut lo, mut hi) = (0.0_f32.to_bits(), f32::INFINITY.to_bits());
+    assert!(!is_outer(lo));
+    assert!(is_outer(hi));
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if is_outer(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    f32::from_bits(hi)
+}
+
 /// Vectorized implementation of the cubic spline kernel using NEON instructions. Only available on `aarch64` targets.
 #[cfg(target_arch = "aarch64")]
 pub struct CubicSplineKernelNeonF32 {
@@ -242,29 +275,15 @@ impl CubicSplineKernelNeonF32 {
     /// root of a squared distance that is at least as large as the one `r_min` was computed from) is in the
     /// outer branch as well.
     pub fn is_outer_branch(&self, r_min: f32) -> bool {
-        r_min * self.compact_support_inv > 0.5
+        simd_is_outer_branch(self.compact_support_inv, r_min)
     }
 
     /// Returns the smallest squared distance `d` with `is_outer_branch(d.sqrt())`
     ///
     /// For non-negative squared distances `d`, `d >= outer_branch_min_squared_distance()` is equivalent to
-    /// `is_outer_branch(d.sqrt())` (without a square root per check): the correctly rounded square root and
-    /// the check are monotonic, so the threshold is found by a binary search over the bits of the
-    /// non-negative floats (which are ordered like the integers).
+    /// `is_outer_branch(d.sqrt())`, without a square root per check.
     pub fn outer_branch_min_squared_distance(&self) -> f32 {
-        // Invariant: the check is false for `lo` and true for `hi`
-        let (mut lo, mut hi) = (0.0_f32.to_bits(), f32::INFINITY.to_bits());
-        assert!(!self.is_outer_branch(f32::from_bits(lo).sqrt()));
-        assert!(self.is_outer_branch(f32::from_bits(hi).sqrt()));
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if self.is_outer_branch(f32::from_bits(mid).sqrt()) {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        f32::from_bits(hi)
+        simd_outer_branch_min_squared_distance(self.compact_support_inv)
     }
 
     /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
@@ -481,6 +500,63 @@ impl CubicSplineKernelAvxF32 {
         _mm256_cvtss_f32(self.evaluate(_mm256_set1_ps(r)))
     }
 
+    /// Returns `q = r / h` and the powers `v`, `v^2` and `v^3` of `v = max(1 - q, 0)` used by both branches of the kernel
+    #[target_feature(enable = "avx2,fma")]
+    fn normalized_distance_powers(&self, r: __m256) -> (__m256, __m256, __m256, __m256) {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+
+        // q = r / h, v = 1 - q
+        let q = _mm256_mul_ps(r, _mm256_set1_ps(self.compact_support_inv));
+        let v = _mm256_sub_ps(_mm256_set1_ps(1.0), q);
+        // Clamp v to [0, 1] to implicitly zero-out contributions with q > 1
+        let v = _mm256_max_ps(v, _mm256_set1_ps(0.0));
+
+        // Reuse v^2 and v^3 for both branches
+        let v2 = _mm256_mul_ps(v, v);
+        let v3 = _mm256_mul_ps(v2, v);
+        (q, v, v2, v3)
+    }
+
+    /// Returns whether [`Self::evaluate_outer`] returns exactly the same values as [`Self::evaluate`] for all radial distances of at least `r_min`
+    ///
+    /// This is the case if `r_min` is in the outer branch of the kernel (`q > 1/2`, where `evaluate` selects
+    /// the outer polynomial). The check uses the same rounded operations as `evaluate` to compute `q`, and the
+    /// rounded multiplication is monotonic. Therefore, every `r >= r_min` (e.g. a correctly rounded square
+    /// root of a squared distance that is at least as large as the one `r_min` was computed from) is in the
+    /// outer branch as well.
+    pub fn is_outer_branch(&self, r_min: f32) -> bool {
+        simd_is_outer_branch(self.compact_support_inv, r_min)
+    }
+
+    /// Returns the smallest squared distance `d` with `is_outer_branch(d.sqrt())`
+    ///
+    /// For non-negative squared distances `d`, `d >= outer_branch_min_squared_distance()` is equivalent to
+    /// `is_outer_branch(d.sqrt())`, without a square root per check.
+    pub fn outer_branch_min_squared_distance(&self) -> f32 {
+        simd_outer_branch_min_squared_distance(self.compact_support_inv)
+    }
+
+    /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
+    ///
+    /// Returns exactly the same values as [`Self::evaluate`] if all distances are in the outer branch (see
+    /// [`Self::is_outer_branch`]), but with fewer instructions.
+    ///
+    /// # Safety
+    /// The CPU has to support AVX2 and FMA (calling this function from code without these target features is `unsafe`).
+    #[target_feature(enable = "avx2,fma")]
+    pub fn evaluate_outer(&self, r: __m256) -> __m256 {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        let (_, _, _, v3) = self.normalized_distance_powers(r);
+        // 2*sigma*(1 - q)^3 = 2*sigma*v^3
+        _mm256_mul_ps(v3, _mm256_set1_ps(2.0 * self.sigma))
+    }
+
     /// Evaluates the cubic spline kernel at the specified radial distances
     ///
     /// # Safety
@@ -492,19 +568,8 @@ impl CubicSplineKernelAvxF32 {
         #[cfg(target_arch = "x86_64")]
         use core::arch::x86_64::*;
 
-        let one = _mm256_set1_ps(1.0);
         let half = _mm256_set1_ps(0.5);
-        let zero = _mm256_set1_ps(0.0);
-
-        // q = r / h, v = 1 - q
-        let q = _mm256_mul_ps(r, _mm256_set1_ps(self.compact_support_inv));
-        let mut v = _mm256_sub_ps(one, q);
-        // Clamp v to [0, 1] to implicitly zero-out contributions with q > 1
-        v = _mm256_max_ps(v, zero);
-
-        // v^2 and v^3
-        let v2 = _mm256_mul_ps(v, v);
-        let v3 = _mm256_mul_ps(v2, v);
+        let (q, v, v2, v3) = self.normalized_distance_powers(r);
 
         // Outer: 2*sigma*v^3
         let res_outer = _mm256_mul_ps(v3, _mm256_set1_ps(2.0 * self.sigma));
@@ -620,6 +685,72 @@ fn test_cubic_spline_kernel_avx() {
                     tol
                 );
             }
+        }
+    }
+}
+
+/// Tests that the outer branch of the AVX kernel is bit-identical to the full kernel for all distances
+/// that are at least as large as one that passes `is_outer_branch`
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn test_cubic_spline_kernel_avx_outer_branch() {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    // Detect at runtime so that the test also runs for builds without `-C target-cpu=native`
+    if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+        eprintln!("Skipping AVX outer branch test because the CPU does not support AVX2 and FMA.");
+        return;
+    }
+
+    for h in [0.025_f32, 0.044, 0.1, 1.0, 3.7] {
+        let avx = CubicSplineKernelAvxF32::new(h);
+        // The smallest distance passing the check (searched by stepping over adjacent floats around h/2)
+        let mut r_min = 0.5 * h;
+        while avx.is_outer_branch(r_min) {
+            r_min = f32::from_bits(r_min.to_bits() - 1);
+        }
+        while !avx.is_outer_branch(r_min) {
+            r_min = f32::from_bits(r_min.to_bits() + 1);
+        }
+
+        // Adjacent floats above `r_min` and an even sampling up to beyond the support radius
+        let rs = (0..64)
+            .map(|i| f32::from_bits(r_min.to_bits() + i))
+            .chain((0..=1100).map(|i| r_min + (1.1 * h - r_min) * i as f32 / 1100.0));
+        // The threshold for squared distances is equivalent to the check of their square root
+        let d_min = avx.outer_branch_min_squared_distance();
+        for d in (0..64)
+            .map(|i| f32::from_bits(d_min.to_bits() - 32 + i))
+            .chain((0..=1000).map(|i| 1.2 * h * h * i as f32 / 1000.0))
+        {
+            assert_eq!(
+                d >= d_min,
+                avx.is_outer_branch(d.sqrt()),
+                "threshold differs at d={d} (h={h})"
+            );
+        }
+
+        for r in rs {
+            assert!(
+                avx.is_outer_branch(r),
+                "check is not monotonic at r={r} (h={h})"
+            );
+            // SAFETY: AVX2 and FMA support was checked above
+            let (full, outer) = unsafe {
+                let v = _mm256_set1_ps(r);
+                (
+                    _mm256_cvtss_f32(avx.evaluate(v)),
+                    _mm256_cvtss_f32(avx.evaluate_outer(v)),
+                )
+            };
+            assert_eq!(
+                full.to_bits(),
+                outer.to_bits(),
+                "outer branch differs at r={r} (h={h}): full {full}, outer {outer}"
+            );
         }
     }
 }
