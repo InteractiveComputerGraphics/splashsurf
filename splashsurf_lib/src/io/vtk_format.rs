@@ -13,7 +13,8 @@ use std::io::Write;
 use std::path::Path;
 use vtkio::IOBuffer;
 use vtkio::model::{
-    Attribute, Attributes, CellType, Cells, PolyDataPiece, UnstructuredGridPiece, VertexNumbers,
+    Attribute, Attributes, CellType, Cells, Piece, PolyDataPiece, UnstructuredGridPiece,
+    VertexNumbers,
 };
 use vtkio::model::{ByteOrder, DataSet, Version, Vtk};
 use vtkio::writer::WriteVtk;
@@ -213,7 +214,8 @@ pub fn write_vtk<P: AsRef<Path>>(
     // the (element-wise encoded) data through a buffered writer
     let buffer = {
         profile!("encode vtk file");
-        let mut buffer = Vec::new();
+        // Reserving the buffer up front avoids copying it repeatedly while it grows
+        let mut buffer = Vec::with_capacity(estimated_binary_size(&vtk_file.data));
         buffer
             .write_vtk_be(vtk_file)
             .context("Error while encoding VTK output")?;
@@ -233,6 +235,49 @@ pub fn write_vtk<P: AsRef<Path>>(
                 .context("Error while writing VTK output to file")?;
         }
         Ok(())
+    }
+}
+
+/// Estimates the size of the binary encoding of a data set (only for inline unstructured grids, zero otherwise)
+///
+/// The estimate is the size of the data plus a margin for the headers.
+fn estimated_binary_size(data: &DataSet) -> usize {
+    let attributes_size = |attributes: &Attributes| -> usize {
+        attributes
+            .point
+            .iter()
+            .chain(attributes.cell.iter())
+            .map(|attribute| match attribute {
+                Attribute::DataArray(array) => array.data.num_bytes(),
+                Attribute::Field { data_array, .. } => {
+                    data_array.iter().map(|array| array.data.num_bytes()).sum()
+                }
+            })
+            .sum()
+    };
+    let cell_verts_size = |cell_verts: &VertexNumbers| match cell_verts {
+        VertexNumbers::Legacy { vertices, .. } => vertices.len() * size_of::<u32>(),
+        VertexNumbers::XML {
+            connectivity,
+            offsets,
+        } => (connectivity.len() + offsets.len()) * size_of::<u32>(),
+    };
+
+    match data {
+        DataSet::UnstructuredGrid { pieces, .. } => pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Inline(piece) => {
+                    piece.points.num_bytes()
+                        + cell_verts_size(&piece.cells.cell_verts)
+                        + piece.cells.types.len() * size_of::<u32>()
+                        + attributes_size(&piece.data)
+                        + (64 << 10)
+                }
+                _ => 0,
+            })
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -429,6 +474,42 @@ where
 #[cfg(test)]
 pub mod test {
     use super::*;
+
+    #[test]
+    fn test_estimated_binary_size() -> Result<(), anyhow::Error> {
+        let n = 10_000;
+        let mut mesh = MeshWithData::new(TriMesh3d::<f32> {
+            vertices: (0..n).map(|i| Vector3::new(i as f32, 0.5, -1.0)).collect(),
+            triangles: (0..n).map(|i| [i, (i + 1) % n, (i + 2) % n]).collect(),
+        });
+        mesh.point_attributes
+            .push(OwnedMeshAttribute::new_real_vector3(
+                "normals",
+                vec![Vector3::new(0.0, 0.0, 1.0); n],
+            ));
+        mesh.point_attributes.push(OwnedMeshAttribute::new(
+            "ids",
+            (0..n as u64).collect::<Vec<_>>(),
+        ));
+        mesh.cell_attributes
+            .push(OwnedMeshAttribute::new_real_scalar("quality", vec![1.0; n]));
+
+        let data = (&mesh).into_dataset();
+        let estimate = estimated_binary_size(&data);
+        let mut buffer = Vec::new();
+        buffer.write_vtk_be(Vtk {
+            version: Version::new_legacy(4, 2),
+            title: "test".to_string(),
+            file_path: None,
+            byte_order: ByteOrder::BigEndian,
+            data,
+        })?;
+
+        // The estimate covers the whole file with a small margin for the headers
+        assert!(estimate >= buffer.len(), "{estimate} < {}", buffer.len());
+        assert!(estimate - buffer.len() <= 64 << 10);
+        Ok(())
+    }
 
     fn test_load_num_particles<P: AsRef<Path>>(
         input_file: P,

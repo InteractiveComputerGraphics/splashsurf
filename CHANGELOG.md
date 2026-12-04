@@ -67,7 +67,7 @@ Post-processing:
 
 Input and output:
  - Lib: About 5x faster reading of XYZ files: the file is read in parallel chunks directly into the memory of the returned particles
- - Lib: About 2x faster writing of VTK files: the file is encoded into memory and written in chunks of 4 MiB, and meshes are converted to `vtkio` types in parallel
+ - Lib: About 2x faster writing of VTK files: the file is encoded into memory (reserved up front from the size of the data) and written in chunks of 4 MiB, and meshes are converted to `vtkio` types in parallel (vector attributes like normals by a single copy)
 
 ## Version 0.14.2
 

@@ -1702,7 +1702,7 @@ impl<R: Real> OwnedMeshAttribute<R> {
                 Attribute::scalars(&self.name, 1).with_data(real_vec.clone().into_owned())
             }
             OwnedAttributeData::Vector3Real(vec3r_vec) => Attribute::scalars(&self.name, 3)
-                .with_data(vec3r_vec.iter().flatten().copied().collect::<Vec<R>>()),
+                .with_data(bytemuck::cast_slice::<Vector3<R>, R>(vec3r_vec).to_vec()),
         }
     }
 }
