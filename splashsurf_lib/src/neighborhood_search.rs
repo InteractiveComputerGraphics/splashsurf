@@ -1574,6 +1574,7 @@ mod tests {
 
     #[test]
     fn test_squared_distances_identical_f32() {
+        crate::utils::simd_support_for_tests("test_squared_distances_identical_f32");
         check_squared_distances::<f32>(true);
         check_squared_distances::<f32>(false);
     }

@@ -3268,6 +3268,7 @@ mod tests {
 
     #[test]
     fn test_boundary_vertices_identical_f32() {
+        utils::simd_support_for_tests("test_boundary_vertices_identical_f32");
         check_boundary_vertices_identical::<f32>(false);
         check_boundary_vertices_identical::<f32>(true);
     }
@@ -3277,26 +3278,33 @@ mod tests {
         check_boundary_vertices_identical::<f64>(false);
     }
 
-    /// The sparse level-set evaluation has to produce bit-identical values to the dense evaluation
-    /// (with SIMD if supported), so that neighboring dense and sparse subdomains agree on their boundary
-    /// (see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries))
-    #[test]
-    fn test_sparse_level_set_identical_to_dense() {
+    /// Compares the dense level-set evaluation with the sparse evaluation of the same subdomain bit for bit
+    ///
+    /// The sparse evaluation visits every grid point of the influence AABB of every particle and evaluates the
+    /// kernel per point with the same operations (and rounding) as the dense SIMD loops. It therefore also
+    /// serves as a plain reference for the optimizations of the dense loops (skipped planes and rows,
+    /// restricted rows, masked remainder vectors, the scalar fallback at the end of the grid and the
+    /// outer-branch evaluation of the kernel).
+    fn check_sparse_level_set_identical_to_dense(
+        cube_size_factor: f32,
+        cubes_per_subdomain: i64,
+        subdomain_ijk: [i64; 3],
+        global_min: Vector3<f32>,
+        seed: u64,
+    ) {
         let particle_radius = 0.011_f32;
         let compact_support_radius = 4.0 * particle_radius;
-        let cube_size = 1.5 * particle_radius;
-        let cubes_per_subdomain = 16_i64;
+        let cube_size = cube_size_factor * particle_radius;
 
-        // Global grid with a subdomain at index (1, 1, 1) (with an offset to get non-trivial coordinates)
-        let global_min = Vector3::new(-0.31_f32, 0.17, -1.03);
+        // Global grid with three subdomains per dimension
         let global_mc_grid = UniformCartesianCubeGrid3d::<GlobalIndex, f32>::new(
             &global_min,
             &[3 * cubes_per_subdomain; 3],
             cube_size,
         )
         .unwrap();
-        let subdomain_ijk = [1_i64, 1, 1];
-        let subdomain_min = global_min + Vector3::repeat(cubes_per_subdomain as f32 * cube_size);
+        let subdomain_min = global_min
+            + Vector3::from(subdomain_ijk.map(|i| (i * cubes_per_subdomain) as f32 * cube_size));
         let mc_grid = UniformCartesianCubeGrid3d::<i64, f32>::new(
             &subdomain_min,
             &[cubes_per_subdomain; 3],
@@ -3304,18 +3312,27 @@ mod tests {
         )
         .unwrap();
 
-        // Jittered particles covering the subdomain and its margin
+        // Jittered particles covering the subdomain and its margin (about five particles per kernel
+        // support volume), plus particles around the last grid point of the subdomain, so that the
+        // rows at the end of the level-set grid are updated
         let extent = cubes_per_subdomain as f32 * cube_size;
-        let mut rng = TestRng::new(4242);
+        let margin_extent = extent + 2.0 * compact_support_radius;
+        let support_volume = 4.0 / 3.0 * std::f32::consts::PI * compact_support_radius.powi(3);
+        let num_particles = (5.0 * margin_extent.powi(3) / support_volume).ceil() as usize;
+        let mut rng = TestRng::new(seed);
         let mut random = || rng.next_f32();
-        let particles: Vec<Vector3<f32>> = (0..3000)
+        let mut particles: Vec<Vector3<f32>> = (0..num_particles)
             .map(|_| {
-                subdomain_min
-                    + Vector3::new(random(), random(), random())
-                        * (extent + 2.0 * compact_support_radius)
+                subdomain_min + Vector3::new(random(), random(), random()) * margin_extent
                     - Vector3::repeat(compact_support_radius)
             })
             .collect();
+        let subdomain_max = subdomain_min + Vector3::repeat(extent);
+        particles.extend((0..20).map(|_| {
+            subdomain_max
+                + (Vector3::new(random(), random(), random()) * 2.0 - Vector3::repeat(1.0))
+                    * cube_size
+        }));
         let densities: Vec<f32> = (0..particles.len())
             .map(|_| 900.0 + 200.0 * random())
             .collect();
@@ -3351,13 +3368,53 @@ mod tests {
             &kernel,
         );
 
-        assert!(dense.iter().filter(|&&v| v > 0.0).count() > num_points / 2);
+        let config = format!(
+            "cube size {cube_size_factor} particle radii, {cubes_per_subdomain} cubes per subdomain, subdomain {subdomain_ijk:?}"
+        );
+        assert!(
+            dense.iter().filter(|&&v| v > 0.0).count() > num_points * 9 / 10,
+            "test should cover most grid points ({config})"
+        );
+        assert!(
+            dense[num_points - 1] > 0.0,
+            "test should cover the last grid point ({config})"
+        );
         for (i, (d, s)) in dense.iter().zip(sparse.iter()).enumerate() {
             assert_eq!(
                 d.to_bits(),
                 s.to_bits(),
-                "level-set values differ at grid point {i}: dense {d}, sparse {s}"
+                "level-set values differ at grid point {i}: dense {d}, sparse {s} ({config})"
             );
+        }
+    }
+
+    /// The sparse level-set evaluation has to produce bit-identical values to the dense evaluation
+    /// (with SIMD if supported), so that neighboring dense and sparse subdomains agree on their boundary
+    /// (see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries)).
+    /// Covers several cube sizes (rows of one to several SIMD vectors), numbers of grid points per row that
+    /// are not multiples of the vector widths and subdomains far from the origin.
+    #[test]
+    fn test_sparse_level_set_identical_to_dense() {
+        // Without SIMD support, only the scalar evaluations are compared
+        utils::simd_support_for_tests("test_sparse_level_set_identical_to_dense");
+        let near_origin = Vector3::new(-0.31_f32, 0.17, -1.03);
+        let far_from_origin = Vector3::new(95.7_f32, -48.3, 12.1);
+        let mut seed = 4242;
+        for cube_size_factor in [0.5, 0.75, 1.0, 1.5] {
+            for cubes_per_subdomain in [16, 13] {
+                for (subdomain_ijk, global_min) in
+                    [([1, 1, 1], near_origin), ([2, 0, 1], far_from_origin)]
+                {
+                    check_sparse_level_set_identical_to_dense(
+                        cube_size_factor,
+                        cubes_per_subdomain,
+                        subdomain_ijk,
+                        global_min,
+                        seed,
+                    );
+                    seed += 1;
+                }
+            }
         }
     }
 }

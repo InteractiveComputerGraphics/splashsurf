@@ -100,6 +100,9 @@ jobs:
         run: cargo build --release
       - name: Test (release)
         run: cargo test --release
+        env:
+          # All runners support SIMD, so tests must not skip their SIMD code
+          SPLASHSURF_REQUIRE_SIMD_TESTS: 1
 
   build_lib_all_features:
     name: Build splashsurf_lib with all features
@@ -127,9 +130,13 @@ jobs:
       - name: Run tests
         run: |
           cargo test --package splashsurf_lib --all-features
+        env:
+          SPLASHSURF_REQUIRE_SIMD_TESTS: 1
       - name: Run tests release mode
         run: |
           cargo test --package splashsurf_lib --release --all-features
+        env:
+          SPLASHSURF_REQUIRE_SIMD_TESTS: 1
 
   build_lib_no_default_features:
     name: Build splashsurf_lib with no default features
