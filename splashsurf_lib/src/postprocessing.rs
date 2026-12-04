@@ -41,6 +41,9 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
         "there has to be one smoothing weight per vertex of the mesh"
     );
 
+    if iterations == 0 {
+        return;
+    }
     let mut vertex_buffer = mesh.vertices.clone();
 
     for _ in 0..iterations {

@@ -1106,8 +1106,15 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             ));
         }
 
+        // Smoothing weights are only needed if the mesh is actually smoothed or if they are written out
+        let smoothing_weights_required = postprocessing.mesh_smoothing_weights
+            && (postprocessing
+                .mesh_smoothing_iters
+                .is_some_and(|iters| iters > 0)
+                || postprocessing.output_mesh_smoothing_weights);
+
         // Initialize SPH interpolator if required later
-        let interpolator_required = postprocessing.mesh_smoothing_weights
+        let interpolator_required = smoothing_weights_required
             || postprocessing.sph_normals
             || (!attributes.is_empty()
                 && !postprocessing
@@ -1168,7 +1175,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         }
 
         // Compute smoothing weights if requested
-        let smoothing_weights = if postprocessing.mesh_smoothing_weights {
+        let smoothing_weights = if smoothing_weights_required {
             profile!("compute smoothing weights");
             info!("Post-processing: Computing smoothing weights...");
 
