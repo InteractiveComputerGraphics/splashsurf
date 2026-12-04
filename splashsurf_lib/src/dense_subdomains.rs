@@ -1471,7 +1471,8 @@ pub fn density_grid_loop_neon(
     // lanes are masked). If its clamp to the support has no effect for these distances (checked with the
     // same rounded operations), the kernel is evaluated without it.
     let support = kernel.compact_support_radius();
-    if kernel::CubicSplineKernelNeonF32::new(support).is_clamp_redundant_below(support * support) {
+    if kernel::CubicSplineKernelSimdParams::new(support).is_clamp_redundant_below(support * support)
+    {
         density_grid_loop_neon_impl::<false>(
             levelset_grid,
             subdomain_particles,
@@ -1528,8 +1529,8 @@ fn density_grid_loop_neon_impl<const CLAMP: bool>(
 
     let kernel_neon = kernel::CubicSplineKernelNeonF32::new(kernel.compact_support_radius());
     // Rows with at least this squared distance to the particle are in the outer branch of the kernel
-    // (equivalent to `kernel_neon.is_outer_branch(dxy_sq.sqrt())`, see below)
-    let outer_min_dxy_sq = kernel_neon.outer_branch_min_squared_distance();
+    // (equivalent to `kernel_neon.params().is_outer_branch(dxy_sq.sqrt())`, see below)
+    let outer_min_dxy_sq = kernel_neon.params().outer_branch_min_squared_distance();
 
     profile!("density grid loop (neon)");
     let mc_grid = subdomain_mc_grid;
@@ -1704,7 +1705,8 @@ pub fn density_grid_loop_avx(
     // lanes are masked). If its clamp to the support has no effect for these distances (checked with the
     // same rounded operations), the kernel is evaluated without it.
     let support = kernel.compact_support_radius();
-    if kernel::CubicSplineKernelAvxF32::new(support).is_clamp_redundant_below(support * support) {
+    if kernel::CubicSplineKernelSimdParams::new(support).is_clamp_redundant_below(support * support)
+    {
         density_grid_loop_avx_impl::<false>(
             levelset_grid,
             subdomain_particles,
@@ -1765,8 +1767,8 @@ fn density_grid_loop_avx_impl<const CLAMP: bool>(
 
     let kernel_avx = kernel::CubicSplineKernelAvxF32::new(kernel.compact_support_radius());
     // Rows with at least this squared distance to the particle are in the outer branch of the kernel
-    // (equivalent to `kernel_avx.is_outer_branch(dxy_sq.sqrt())`, see below)
-    let outer_min_dxy_sq = kernel_avx.outer_branch_min_squared_distance();
+    // (equivalent to `kernel_avx.params().is_outer_branch(dxy_sq.sqrt())`, see below)
+    let outer_min_dxy_sq = kernel_avx.params().outer_branch_min_squared_distance();
 
     profile!("density grid loop (avx)");
     let mc_grid = subdomain_mc_grid;
