@@ -1275,6 +1275,172 @@ pub fn density_grid_loop_scalar<I: Index, R: Real, K: SymmetricKernel3d<R>>(
     }
 }
 
+/// Relative enlargement of the squared compact support radius used by the SIMD level-set loops to skip
+/// grid points that are certainly outside the kernel support
+///
+/// The slack is orders of magnitude larger than the rounding error of the distance computations, so no
+/// grid point with `dist_sq < support_sq` (as computed per lane) is ever skipped. Skipped points would
+/// only receive exactly zero contributions, so the result is identical to visiting all points of the
+/// influence AABB of a particle.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+const SUPPORT_SQ_RELATIVE_SLACK: f32 = 1e-4;
+
+/// Slack (in units of cells) of the range of grid points of a row that may be inside the kernel support,
+/// covers the rounding errors of the range computation in [`SupportRows::for_each_row`]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+const ROW_RANGE_SLACK_CELLS: f32 = 0.05;
+
+/// Row of grid points (along the z-axis) of a subdomain that intersects the kernel support of a particle
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+#[derive(Copy, Clone, Debug)]
+struct SupportRow {
+    /// Index of the row in x-direction
+    i: usize,
+    /// Index of the row in y-direction
+    j: usize,
+    /// Squared distance of the particle to the row (in the xy-plane)
+    dxy_sq: f32,
+    /// First grid point of the row that may be inside the kernel support
+    k_begin: usize,
+    /// End (exclusive) of the grid points of the row that may be inside the kernel support
+    k_end: usize,
+}
+
+/// Position of the grid points of a subdomain on the global marching cubes grid
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+#[derive(Copy, Clone, Debug)]
+struct SubdomainGridPoints {
+    /// Coordinates of the first point of the global grid
+    global_min: [f32; 3],
+    /// Global index of the first grid point of the subdomain per dimension
+    global_offset: [i64; 3],
+    /// Edge length of the cells
+    cube_size: f32,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+impl SubdomainGridPoints {
+    /// Coordinate of the grid point with the given local index along the given axis
+    ///
+    /// Computed with the same operations as in the other level-set evaluations (from the global index),
+    /// so that neighboring subdomains get identical coordinates.
+    #[inline(always)]
+    fn coordinate(&self, axis: usize, index: usize) -> f32 {
+        (self.global_offset[axis] + index as i64) as f32 * self.cube_size + self.global_min[axis]
+    }
+}
+
+/// Scalar part of the SIMD level-set loops, shared by the NEON and AVX implementations
+///
+/// Visits the rows of grid points (along the z-axis) of the influence AABB of a particle that intersect
+/// its kernel support and restricts each row to a conservative range of grid points that may be inside
+/// the support. Planes and rows completely outside the support are skipped. Grid points outside the
+/// support only receive exactly zero contributions, so skipping them does not change the result.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+struct SupportRows {
+    /// Position of the grid points of the subdomain
+    points: SubdomainGridPoints,
+    /// Inverse of the cell size
+    cube_size_inv: f32,
+    /// Squared compact support radius enlarged by [`SUPPORT_SQ_RELATIVE_SLACK`]
+    support_sq_conservative: f32,
+    /// Squared distances in y-direction of the current particle to the grid points (reused for all particles)
+    dy_sq_table: Vec<f32>,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+impl SupportRows {
+    fn new(
+        global_mc_grid: &UniformCartesianCubeGrid3d<GlobalIndex, f32>,
+        subdomain_ijk: [i64; 3],
+        cells_per_subdomain: [i64; 3],
+        compact_support_radius: f32,
+    ) -> Self {
+        let cube_size = global_mc_grid.cell_size();
+        let support_sq = compact_support_radius * compact_support_radius;
+        Self {
+            points: SubdomainGridPoints {
+                global_min: (*global_mc_grid.aabb().min()).into(),
+                global_offset: [0, 1, 2].map(|i| subdomain_ijk[i] * cells_per_subdomain[i]),
+                cube_size,
+            },
+            cube_size_inv: 1.0 / cube_size,
+            support_sq_conservative: support_sq * (1.0 + SUPPORT_SQ_RELATIVE_SLACK),
+            dy_sq_table: Vec::new(),
+        }
+    }
+
+    /// Calls `update_row` for every row of the influence AABB `lower..upper` of the particle that intersects its kernel support
+    ///
+    /// The squared distance of a row is computed as `dx * dx + dy * dy`, or with `FUSED` as
+    /// `fma(dx, dx, dy * dy)`, so that it has the same rounding as the per-lane computation of the
+    /// SIMD loop (in the AVX loop, the function has to be inlined into code with the `fma` target feature).
+    ///
+    /// The range of a row is conservative: it contains every grid point inside the kernel support, but
+    /// may contain some points outside of it. The range is computed only from global quantities, so
+    /// neighboring subdomains always agree on it. The slack [`ROW_RANGE_SLACK_CELLS`] covers rounding errors.
+    #[inline(always)]
+    fn for_each_row<const FUSED: bool>(
+        &mut self,
+        p_i: &Vector3<f32>,
+        lower: [usize; 3],
+        upper: [usize; 3],
+        mut update_row: impl FnMut(SupportRow),
+    ) {
+        let points = self.points;
+        let support_sq_conservative = self.support_sq_conservative;
+        let cube_size_inv = self.cube_size_inv;
+
+        // The squared distances in y-direction are the same for all planes of grid points
+        self.dy_sq_table.clear();
+        self.dy_sq_table.extend((lower[1]..upper[1]).map(|j| {
+            let dy = p_i[1] - points.coordinate(1, j);
+            dy * dy
+        }));
+
+        let z_rel = p_i[2] - points.global_min[2];
+        for i in lower[0]..upper[0] {
+            let dx = p_i[0] - points.coordinate(0, i);
+            let dx_sq = dx * dx;
+            // Skip planes of grid points that are completely outside the kernel support
+            if dx_sq >= support_sq_conservative {
+                continue;
+            }
+
+            for (j, &dy_sq) in (lower[1]..upper[1]).zip(self.dy_sq_table.iter()) {
+                // Same operations (and rounding) as a per-lane `dx * dx + dy * dy` or `fma(dx, dx, dy * dy)`
+                let dxy_sq = if FUSED {
+                    dx.mul_add(dx, dy_sq)
+                } else {
+                    dx_sq + dy_sq
+                };
+                // Skip rows of grid points that are completely outside the kernel support
+                if dxy_sq >= support_sq_conservative {
+                    continue;
+                }
+
+                // Restrict the row to the grid points that may be inside the kernel support
+                let dz_max = (support_sq_conservative - dxy_sq).sqrt();
+                let k_lo_f = (z_rel - dz_max) * cube_size_inv - ROW_RANGE_SLACK_CELLS;
+                let k_hi_f = (z_rel + dz_max) * cube_size_inv + ROW_RANGE_SLACK_CELLS;
+                let global_k_lo = k_lo_f.ceil() as i64;
+                let global_k_hi = k_hi_f.floor() as i64 + 1;
+                let k_begin = (global_k_lo - points.global_offset[2]).max(lower[2] as i64);
+                let k_end = (global_k_hi - points.global_offset[2]).min(upper[2] as i64);
+                if k_begin < k_end {
+                    update_row(SupportRow {
+                        i,
+                        j,
+                        dxy_sq,
+                        k_begin: k_begin as usize,
+                        k_end: k_end as usize,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// NEON implementation of the dense level-set evaluation of a subdomain (see [`density_grid_loop_auto`])
 ///
 /// Always evaluates the cubic spline kernel with the compact support radius of the given kernel.
@@ -1333,43 +1499,33 @@ pub fn density_grid_loop_neon(
     // The level-set values are accessed with unchecked vector loads and stores
     assert_levelset_grid_len(levelset_grid.len(), mc_points);
 
-    // Preload constants used inside the hot loops
-    const K_OFFSETS_ARR: [u32; 4] = [0, 1, 2, 3];
-    let k_offsets = unsafe { vld1q_u32(K_OFFSETS_ARR.as_ptr()) };
-    let global_min = global_mc_grid.aabb().min();
-    let min_z_v = vdupq_n_f32(global_min[2]);
-    let cube_size = global_mc_grid.cell_size();
-    let cube_size_inv = 1.0 / cube_size;
-    let support = kernel.compact_support_radius();
-    let support_sq = support * support;
-    let support_sq_v = vdupq_n_f32(support_sq);
-    // Slightly enlarged squared support radius used to conservatively skip grid points that are
-    // certainly outside the kernel support. The relative slack is orders of magnitude larger than
-    // the rounding error of the distance computations, so no grid point with `dist_sq < support_sq`
-    // (as computed in `evaluate_contribution`) is ever skipped. Skipped points would only receive
-    // exactly zero contributions, so the result is identical to visiting all points of the AABB.
-    let support_sq_conservative = support_sq * (1.0 + 1e-4);
+    let mut rows = SupportRows::new(
+        global_mc_grid,
+        *subdomain_ijk,
+        *mc_grid.cells_per_dim(),
+        kernel.compact_support_radius(),
+    );
 
-    let subdomain_ijk = subdomain_ijk.map(|i| i as u32);
-    let mc_cells = mc_grid.cells_per_dim().map(|i| i as u32);
-    // Global index of the first grid point of this subdomain in z-direction
-    let global_k_offset = (subdomain_ijk[2] * mc_cells[2]) as i64;
+    // Preload constants used inside the hot loops
+    const K_OFFSETS_ARR: [u32; LANES] = [0, 1, 2, 3];
+    // SAFETY: The array has `LANES` values
+    let k_offsets = unsafe { vld1q_u32(K_OFFSETS_ARR.as_ptr()) };
+    let support = kernel.compact_support_radius();
+    let support_sq_v = vdupq_n_f32(support * support);
 
     // Table of the z-coordinates of all grid points of this subdomain along the z-axis (padded so
     // that full vectors can be loaded for every valid start index). This avoids recomputing the
-    // coordinates for every particle and the values are bit-identical to computing them on the fly.
+    // coordinates for every particle and the values are bit-identical to computing them on the fly
+    // (the global indices fit into u32, see the assertion above).
+    let global_k_offset = rows.points.global_offset[2] as u32;
+    let min_z_v = vdupq_n_f32(rows.points.global_min[2]);
     let mut grid_zs_table = vec![0.0f32; dim_z + LANES];
     for k in (0..dim_z).step_by(LANES) {
-        let global_k = vaddq_u32(
-            vdupq_n_u32(subdomain_ijk[2] * mc_cells[2] + k as u32),
-            k_offsets,
-        );
-        let grid_zs = vmlaq_n_f32(min_z_v, vcvtq_f32_u32(global_k), cube_size);
+        let global_k = vaddq_u32(vdupq_n_u32(global_k_offset + k as u32), k_offsets);
+        let grid_zs = vmlaq_n_f32(min_z_v, vcvtq_f32_u32(global_k), rows.points.cube_size);
+        // SAFETY: The table has space for a full vector at every multiple of `LANES` below `dim_z`
         unsafe { vst1q_f32(grid_zs_table.as_mut_ptr().add(k), grid_zs) };
     }
-
-    // Squared distances in y-direction of the particle to the grid points (reused for all particles)
-    let mut dy_sq_table = Vec::<f32>::new();
 
     for (p_i, rho_i) in subdomain_particles
         .iter()
@@ -1382,15 +1538,6 @@ pub fn density_grid_loop_neon(
         let lower = lower.map(|i| i as usize);
         let upper = upper.map(|i| i as usize);
 
-        // The squared distances in y-direction are the same for all planes of grid points
-        dy_sq_table.clear();
-        dy_sq_table.extend((lower[1]..upper[1]).map(|j| {
-            let global_j = subdomain_ijk[1] * mc_cells[1] + j as u32;
-            let grid_y = global_j as f32 * cube_size + global_min[1];
-            let dy = p_i[1] - grid_y;
-            dy * dy
-        }));
-
         // Broadcast particle coordinate once per particle
         let particle_zs = vdupq_n_f32(p_i[2]);
 
@@ -1398,6 +1545,7 @@ pub fn density_grid_loop_neon(
         // given the squared distance in the xy-plane (constant for a row of grid points along z).
         // For rows in the outer branch of the kernel, only its outer polynomial is evaluated.
         let evaluate_contribution = |k: usize, dxy_sq: float32x4_t, outer: bool| -> float32x4_t {
+            // SAFETY: The table is padded for full vector loads at all indices up to `dim_z`
             let grid_zs = unsafe { vld1q_f32(grid_zs_table.as_ptr().add(k)) };
             let dzs = vsubq_f32(particle_zs, grid_zs);
             // Distance squared
@@ -1413,108 +1561,80 @@ pub fn density_grid_loop_neon(
             vbslq_f32(inside_mask, w, vdupq_n_f32(0.0))
         };
 
-        // Loop over grid points in support region of the particle
-        for i in lower[0]..upper[0] {
-            let global_i = subdomain_ijk[0] * mc_cells[0] + i as u32;
-            let grid_x = global_i as f32 * cube_size + global_min[0];
-            let dx = p_i[0] - grid_x;
-            let dx_sq = dx * dx;
-            // Skip planes of grid points that are completely outside the kernel support
-            if dx_sq >= support_sq_conservative {
-                continue;
-            }
+        // Loop over the rows of grid points in the support region of the particle
+        rows.for_each_row::<false>(&p_i, lower, upper, |row| {
+            let SupportRow {
+                i,
+                j,
+                dxy_sq,
+                k_begin,
+                k_end,
+            } = row;
+            let dxy_sq_v = vdupq_n_f32(dxy_sq);
+            // All grid points of the row are at least as far from the particle as its projection
+            // on the row: if that distance is in the outer branch of the kernel, the outer
+            // polynomial gives exactly the same values (the squared distances of the points are
+            // `dxy_sq` plus a non-negative value, and the rounded square root is monotonic)
+            let outer = dxy_sq >= outer_min_dxy_sq;
 
-            for (j, &dy_sq) in (lower[1]..upper[1]).zip(dy_sq_table.iter()) {
-                // Same operations (and rounding) as a per-lane `dx * dx + dy * dy`
-                let dxy_sq = dx_sq + dy_sq;
-                // Skip rows of grid points that are completely outside the kernel support
-                if dxy_sq >= support_sq_conservative {
-                    continue;
-                }
-                let dxy_sq_v = vdupq_n_f32(dxy_sq);
-                // All grid points of the row are at least as far from the particle as its projection
-                // on the row: if that distance is in the outer branch of the kernel, the outer
-                // polynomial gives exactly the same values (the squared distances of the points are
-                // `dxy_sq` plus a non-negative value, and the rounded square root is monotonic)
-                let outer = dxy_sq >= outer_min_dxy_sq;
+            // The row is inside the level-set grid: `upper` (and therefore `k_end`) is clamped to the
+            // points of the subdomain grid by `particle_influence_aabb` (see `assert_levelset_grid_len`)
+            let flat_index_base = (i * dim_y + j) * dim_z;
+            let remainder = (k_end - k_begin) % LANES;
+            let k_end_aligned = k_end - remainder;
 
-                // Restrict the row to the grid points that may be inside the kernel support.
-                // The range is computed only from global quantities, so neighboring subdomains
-                // always agree on it. A small slack (in units of cells) covers rounding errors.
-                let (k_begin, k_end) = {
-                    const SLACK_CELLS: f32 = 0.05;
-                    let dz_max = (support_sq_conservative - dxy_sq).sqrt();
-                    let z_rel = p_i[2] - global_min[2];
-                    let k_lo_f = (z_rel - dz_max) * cube_size_inv - SLACK_CELLS;
-                    let k_hi_f = (z_rel + dz_max) * cube_size_inv + SLACK_CELLS;
-                    let global_k_lo = k_lo_f.ceil() as i64;
-                    let global_k_hi = k_hi_f.floor() as i64 + 1;
-                    let k_lo = (global_k_lo - global_k_offset).max(lower[2] as i64);
-                    let k_hi = (global_k_hi - global_k_offset).min(upper[2] as i64);
-                    (k_lo, k_hi)
-                };
-                if k_begin >= k_end {
-                    continue;
-                }
-                let (k_begin, k_end) = (k_begin as usize, k_end as usize);
-
-                let flat_index_base = (i * dim_y + j) * dim_z;
-                let remainder = (k_end - k_begin) % LANES;
-                let k_end_aligned = k_end - remainder;
-
-                // Separate code for the two kernel variants, so that the compiler does not evaluate
-                // both of them and select the result per vector
-                macro_rules! update_row {
-                    ($outer:literal) => {
-                        for k in (k_begin..k_end_aligned).step_by(LANES) {
-                            let flat_point_idx = flat_index_base + k;
-                            let w_ij = evaluate_contribution(k, dxy_sq_v, $outer);
-
-                            let prev_val =
-                                unsafe { vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx)) };
+            // Separate code for the two kernel variants, so that the compiler does not evaluate
+            // both of them and select the result per vector
+            macro_rules! update_row {
+                ($outer:literal) => {
+                    for k in (k_begin..k_end_aligned).step_by(LANES) {
+                        let flat_point_idx = flat_index_base + k;
+                        let w_ij = evaluate_contribution(k, dxy_sq_v, $outer);
+                        // SAFETY: The vector is inside the row, which is inside the level-set grid
+                        unsafe {
+                            let prev_val = vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx));
                             let val = vmlaq_n_f32(prev_val, w_ij, v_i);
-                            unsafe {
-                                vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val)
-                            };
+                            vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val);
                         }
+                    }
 
-                        // Handle the remainder of the row with a masked vector. This is done for every
-                        // row, even without a remainder (then all lanes are masked): a data-dependent
-                        // branch per row is mispredicted often (most rows are short), which costs more
-                        // than the additional vector.
-                        {
-                            let flat_point_idx = flat_index_base + k_end_aligned;
-                            let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v, $outer);
-                            if flat_point_idx + LANES <= levelset_grid.len() {
-                                // Full vector update with zero weights for the lanes beyond the row: adding
-                                // exactly zero to these grid points does not change their values
-                                let lane_mask = vcltq_u32(k_offsets, vdupq_n_u32(remainder as u32));
-                                let w_ij = vbslq_f32(lane_mask, w_ij, vdupq_n_f32(0.0));
+                    // Handle the remainder of the row with a masked vector. This is done for every
+                    // row, even without a remainder (then all lanes are masked): a data-dependent
+                    // branch per row is mispredicted often (most rows are short), which costs more
+                    // than the additional vector.
+                    {
+                        let flat_point_idx = flat_index_base + k_end_aligned;
+                        let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v, $outer);
+                        if flat_point_idx + LANES <= levelset_grid.len() {
+                            // Full vector update with zero weights for the lanes beyond the row: adding
+                            // exactly zero to these grid points does not change their values
+                            let lane_mask = vcltq_u32(k_offsets, vdupq_n_u32(remainder as u32));
+                            let w_ij = vbslq_f32(lane_mask, w_ij, vdupq_n_f32(0.0));
+                            // SAFETY: The vector is inside the level-set grid (checked above)
+                            unsafe {
                                 let prev_val =
-                                    unsafe { vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx)) };
+                                    vld1q_f32(levelset_grid.as_ptr().add(flat_point_idx));
                                 let val = vmlaq_n_f32(prev_val, w_ij, v_i);
-                                unsafe {
-                                    vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val)
-                                };
-                            } else {
-                                // At the end of the grid, update the remaining grid points individually
-                                let mut w_ij_v = [0.0_f32; LANES];
-                                // SAFETY: The array has space for a full vector
-                                unsafe { vst1q_f32(w_ij_v.as_mut_ptr(), vmulq_n_f32(w_ij, v_i)) };
-                                for rr in 0..remainder {
-                                    levelset_grid[flat_point_idx + rr] += w_ij_v[rr];
-                                }
+                                vst1q_f32(levelset_grid.as_mut_ptr().add(flat_point_idx), val);
+                            }
+                        } else {
+                            // At the end of the grid, update the remaining grid points individually
+                            let mut w_ij_v = [0.0_f32; LANES];
+                            // SAFETY: The array has space for a full vector
+                            unsafe { vst1q_f32(w_ij_v.as_mut_ptr(), vmulq_n_f32(w_ij, v_i)) };
+                            for rr in 0..remainder {
+                                levelset_grid[flat_point_idx + rr] += w_ij_v[rr];
                             }
                         }
-                    };
-                }
-                if outer {
-                    update_row!(true);
-                } else {
-                    update_row!(false);
-                }
+                    }
+                };
             }
-        }
+            if outer {
+                update_row!(true);
+            } else {
+                update_row!(false);
+            }
+        });
     }
 }
 
@@ -1580,31 +1700,25 @@ pub fn density_grid_loop_avx(
     // The level-set values are accessed with unchecked vector loads and stores
     assert_levelset_grid_len(levelset_grid.len(), mc_points);
 
+    let mut rows = SupportRows::new(
+        global_mc_grid,
+        *subdomain_ijk,
+        *mc_grid.cells_per_dim(),
+        kernel.compact_support_radius(),
+    );
+
     // Preload constants used inside the hot loops
     let k_offsets_i32 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    let global_min = global_mc_grid.aabb().min();
-    let min_z_v = _mm256_set1_ps(global_min[2]);
-    let cube_size = global_mc_grid.cell_size();
-    let cube_size_inv = 1.0 / cube_size;
-    let cube_size_ps = _mm256_set1_ps(cube_size);
     let support = kernel.compact_support_radius();
-    let support_sq = support * support;
-    let support_sq_v = _mm256_set1_ps(support_sq);
-    // Slightly enlarged squared support radius used to conservatively skip grid points that are
-    // certainly outside the kernel support. The relative slack is orders of magnitude larger than
-    // the rounding error of the distance computations, so no grid point with `dist_sq < support_sq`
-    // (as computed in `evaluate_contribution`) is ever skipped. Skipped points would only receive
-    // exactly zero contributions, so the result is identical to visiting all points of the AABB.
-    let support_sq_conservative = support_sq * (1.0 + 1e-4);
-
-    let subdomain_ijk_i32 = subdomain_ijk.map(|i| i as i32);
-    let mc_cells = mc_grid.cells_per_dim().map(|i| i as i32);
-    // Global index of the first grid point of this subdomain in z-direction
-    let global_k_offset = subdomain_ijk_i32[2] * mc_cells[2];
+    let support_sq_v = _mm256_set1_ps(support * support);
 
     // Table of the z-coordinates of all grid points of this subdomain along the z-axis (padded so
     // that full vectors can be loaded for every valid start index). This avoids recomputing the
-    // coordinates for every particle and the values are bit-identical to computing them on the fly.
+    // coordinates for every particle and the values are bit-identical to computing them on the fly
+    // (the global indices fit into i32, see the assertion above).
+    let global_k_offset = rows.points.global_offset[2] as i32;
+    let min_z_v = _mm256_set1_ps(rows.points.global_min[2]);
+    let cube_size_ps = _mm256_set1_ps(rows.points.cube_size);
     let mut grid_zs_table = vec![0.0f32; dim_z + LANES];
     for k in (0..dim_z).step_by(LANES) {
         let global_k_i32 =
@@ -1613,9 +1727,6 @@ pub fn density_grid_loop_avx(
         // SAFETY: The table has space for a full vector at every multiple of `LANES` below `dim_z`
         unsafe { _mm256_storeu_ps(grid_zs_table.as_mut_ptr().add(k), grid_zs) };
     }
-
-    // Squared distances in y-direction of the particle to the grid points (reused for all particles)
-    let mut dy_sq_table = Vec::<f32>::new();
 
     for (p_i, rho_i) in subdomain_particles
         .iter()
@@ -1627,15 +1738,6 @@ pub fn density_grid_loop_avx(
         let (lower, upper) = particle_influence_aabb(&p_i, mc_grid, cube_radius);
         let lower = lower.map(|i| i as usize);
         let upper = upper.map(|i| i as usize);
-
-        // The squared distances in y-direction are the same for all planes of grid points
-        dy_sq_table.clear();
-        dy_sq_table.extend((lower[1]..upper[1]).map(|j| {
-            let global_j = subdomain_ijk_i32[1] * mc_cells[1] + j as i32;
-            let grid_y = global_j as f32 * cube_size + global_min[1];
-            let dy = p_i[1] - grid_y;
-            dy * dy
-        }));
 
         // Broadcast particle coordinate once per particle
         let particle_zs = _mm256_set1_ps(p_i[2]);
@@ -1661,117 +1763,87 @@ pub fn density_grid_loop_avx(
             _mm256_and_ps(w, inside_mask)
         };
 
-        // Loop over grid points in support region of the particle
-        for i in lower[0]..upper[0] {
-            let global_i = subdomain_ijk_i32[0] * mc_cells[0] + i as i32;
-            let grid_x = global_i as f32 * cube_size + global_min[0];
-            let dx = p_i[0] - grid_x;
-            // Skip planes of grid points that are completely outside the kernel support
-            if dx * dx >= support_sq_conservative {
-                continue;
-            }
+        // Loop over the rows of grid points in the support region of the particle
+        rows.for_each_row::<true>(&p_i, lower, upper, |row| {
+            let SupportRow {
+                i,
+                j,
+                dxy_sq,
+                k_begin,
+                k_end,
+            } = row;
+            let dxy_sq_v = _mm256_set1_ps(dxy_sq);
+            // All grid points of the row are at least as far from the particle as its projection
+            // on the row: if that distance is in the outer branch of the kernel, the outer
+            // polynomial gives exactly the same values (the squared distances of the points are
+            // `dxy_sq` plus a non-negative value, and the rounded square root is monotonic)
+            let outer = dxy_sq >= outer_min_dxy_sq;
 
-            for (j, &dy_sq) in (lower[1]..upper[1]).zip(dy_sq_table.iter()) {
-                // Same operations (and rounding) as a per-lane `fma(dx, dx, dy * dy)`
-                let dxy_sq = dx.mul_add(dx, dy_sq);
-                // Skip rows of grid points that are completely outside the kernel support
-                if dxy_sq >= support_sq_conservative {
-                    continue;
-                }
-                let dxy_sq_v = _mm256_set1_ps(dxy_sq);
-                // All grid points of the row are at least as far from the particle as its projection
-                // on the row: if that distance is in the outer branch of the kernel, the outer
-                // polynomial gives exactly the same values (the squared distances of the points are
-                // `dxy_sq` plus a non-negative value, and the rounded square root is monotonic)
-                let outer = dxy_sq >= outer_min_dxy_sq;
+            // The row is inside the level-set grid: `upper` (and therefore `k_end`) is clamped to the
+            // points of the subdomain grid by `particle_influence_aabb` (see `assert_levelset_grid_len`)
+            let flat_index_base = (i * dim_y + j) * dim_z;
+            let remainder = (k_end - k_begin) % LANES;
+            let k_end_aligned = k_end - remainder;
 
-                // Restrict the row to the grid points that may be inside the kernel support.
-                // The range is computed only from global quantities, so neighboring subdomains
-                // always agree on it. A small slack (in units of cells) covers rounding errors.
-                let (k_begin, k_end) = {
-                    const SLACK_CELLS: f32 = 0.05;
-                    let dz_max = (support_sq_conservative - dxy_sq).sqrt();
-                    let z_rel = p_i[2] - global_min[2];
-                    let k_lo_f = (z_rel - dz_max) * cube_size_inv - SLACK_CELLS;
-                    let k_hi_f = (z_rel + dz_max) * cube_size_inv + SLACK_CELLS;
-                    let global_k_lo = k_lo_f.ceil() as i64;
-                    let global_k_hi = k_hi_f.floor() as i64 + 1;
-                    let k_lo = (global_k_lo - global_k_offset as i64).max(lower[2] as i64);
-                    let k_hi = (global_k_hi - global_k_offset as i64).min(upper[2] as i64);
-                    (k_lo, k_hi)
-                };
-                if k_begin >= k_end {
-                    continue;
-                }
-                let (k_begin, k_end) = (k_begin as usize, k_end as usize);
+            // Separate code for the two kernel variants, so that the compiler does not evaluate
+            // both of them and select the result per vector
+            macro_rules! update_row {
+                ($outer:literal) => {
+                    for k in (k_begin..k_end_aligned).step_by(LANES) {
+                        let flat_point_idx = flat_index_base + k;
+                        let w_ij = evaluate_contribution(k, dxy_sq_v, $outer);
+                        // SAFETY: The vector is inside the row, which is inside the level-set grid
+                        unsafe {
+                            let prev_val =
+                                _mm256_loadu_ps(levelset_grid.as_ptr().add(flat_point_idx));
+                            let val = _mm256_fmadd_ps(w_ij, v_i_ps, prev_val);
+                            _mm256_storeu_ps(levelset_grid.as_mut_ptr().add(flat_point_idx), val);
+                        }
+                    }
 
-                let flat_index_base = (i * dim_y + j) * dim_z;
-                let remainder = (k_end - k_begin) % LANES;
-                let k_end_aligned = k_end - remainder;
-
-                // Separate code for the two kernel variants, so that the compiler does not evaluate
-                // both of them and select the result per vector
-                macro_rules! update_row {
-                    ($outer:literal) => {
-                        for k in (k_begin..k_end_aligned).step_by(LANES) {
-                            let flat_point_idx = flat_index_base + k;
-                            let w_ij = evaluate_contribution(k, dxy_sq_v, $outer);
-                            // SAFETY: The row is inside the level-set grid (see `assert_levelset_grid_len`)
+                    // Handle the remainder of the row with a masked vector (with a fused multiply-add
+                    // like the full vectors, so that the values of a grid point do not depend on
+                    // whether it is part of a remainder). This is done for every row, even without a
+                    // remainder (then all lanes are masked): a data-dependent branch per row is
+                    // mispredicted often (most rows are short), which costs more than the additional
+                    // vector.
+                    {
+                        let flat_point_idx = flat_index_base + k_end_aligned;
+                        let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v, $outer);
+                        if flat_point_idx + LANES <= levelset_grid.len() {
+                            // Full vector update with zero weights for the lanes beyond the row: adding
+                            // exactly zero to these grid points does not change their values
+                            let lane_mask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(
+                                _mm256_set1_epi32(remainder as i32),
+                                k_offsets_i32,
+                            ));
+                            let w_ij = _mm256_and_ps(w_ij, lane_mask);
+                            // SAFETY: The vector is inside the level-set grid (checked above)
                             unsafe {
                                 let prev_val =
                                     _mm256_loadu_ps(levelset_grid.as_ptr().add(flat_point_idx));
                                 let val = _mm256_fmadd_ps(w_ij, v_i_ps, prev_val);
                                 _mm256_storeu_ps(levelset_grid.as_mut_ptr().add(flat_point_idx), val);
                             }
-                        }
-
-                        // Handle the remainder of the row with a masked vector (with a fused multiply-add
-                        // like the full vectors, so that the values of a grid point do not depend on
-                        // whether it is part of a remainder). This is done for every row, even without a
-                        // remainder (then all lanes are masked): a data-dependent branch per row is
-                        // mispredicted often (most rows are short), which costs more than the additional
-                        // vector.
-                        {
-                            let flat_point_idx = flat_index_base + k_end_aligned;
-                            let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v, $outer);
-                            let lane_mask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(
-                                _mm256_set1_epi32(remainder as i32),
-                                k_offsets_i32,
-                            ));
-                            let w_ij = _mm256_and_ps(w_ij, lane_mask);
-                            if flat_point_idx + LANES <= levelset_grid.len() {
-                                // Full vector update with zero weights for the lanes beyond the row: adding
-                                // exactly zero to these grid points does not change their values
-                                // SAFETY: The vector is inside the level-set grid (checked above)
-                                unsafe {
-                                    let prev_val =
-                                        _mm256_loadu_ps(levelset_grid.as_ptr().add(flat_point_idx));
-                                    let val = _mm256_fmadd_ps(w_ij, v_i_ps, prev_val);
-                                    _mm256_storeu_ps(
-                                        levelset_grid.as_mut_ptr().add(flat_point_idx),
-                                        val,
-                                    );
-                                }
-                            } else {
-                                // At the end of the grid, update the remaining grid points individually
-                                let mut w_ij_v = [0.0_f32; LANES];
-                                // SAFETY: The array has space for a full vector
-                                unsafe { _mm256_storeu_ps(w_ij_v.as_mut_ptr(), w_ij) };
-                                for rr in 0..remainder {
-                                    let value = &mut levelset_grid[flat_point_idx + rr];
-                                    *value = w_ij_v[rr].mul_add(v_i, *value);
-                                }
+                        } else {
+                            // At the end of the grid, update the remaining grid points individually
+                            let mut w_ij_v = [0.0_f32; LANES];
+                            // SAFETY: The array has space for a full vector
+                            unsafe { _mm256_storeu_ps(w_ij_v.as_mut_ptr(), w_ij) };
+                            for rr in 0..remainder {
+                                let value = &mut levelset_grid[flat_point_idx + rr];
+                                *value = w_ij_v[rr].mul_add(v_i, *value);
                             }
                         }
-                    };
-                }
-                if outer {
-                    update_row!(true);
-                } else {
-                    update_row!(false);
-                }
+                    }
+                };
             }
-        }
+            if outer {
+                update_row!(true);
+            } else {
+                update_row!(false);
+            }
+        });
     }
 }
 
