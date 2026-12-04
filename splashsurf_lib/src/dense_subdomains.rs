@@ -774,12 +774,22 @@ fn decomposition_sparse<
     }
 }
 
+/// Per particle results of [`compute_global_densities_and_neighbors`]
+pub(crate) struct GlobalDensitiesAndNeighbors<R: Real> {
+    /// Density of every particle
+    pub densities: Vec<R>,
+    /// Weighted neighbor count of every particle (only if `weighted_neighbor_counts` is enabled)
+    pub weighted_neighbor_counts: Option<Vec<R>>,
+    /// Neighborhood list of every particle (only if `global_neighborhood_list` is enabled)
+    pub neighbors: Option<Vec<Vec<usize>>>,
+}
+
 pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     parameters: &ParametersSubdomainGrid<I, R>,
     global_particles: &[Vector3<R>],
     subdomains: &Subdomains<I>,
     enable_simd: bool,
-) -> (Vec<R>, Option<Vec<R>>, Option<Vec<Vec<usize>>>) {
+) -> GlobalDensitiesAndNeighbors<R> {
     profile!(parent, "compute_global_density_vector");
     info!("Starting computation of global density vector.");
 
@@ -953,18 +963,14 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
             }
         });
 
-    let global_particle_densities = global_particle_densities.into_inner();
-    let global_weighted_neighbor_counts =
-        compute_weighted_neighbor_counts.then(|| global_weighted_neighbor_counts.into_inner());
-    let global_neighbors = parameters
-        .global_neighborhood_list
-        .then(|| global_neighbors.into_inner());
-
-    (
-        global_particle_densities,
-        global_weighted_neighbor_counts,
-        global_neighbors,
-    )
+    GlobalDensitiesAndNeighbors {
+        densities: global_particle_densities.into_inner(),
+        weighted_neighbor_counts: compute_weighted_neighbor_counts
+            .then(|| global_weighted_neighbor_counts.into_inner()),
+        neighbors: parameters
+            .global_neighborhood_list
+            .then(|| global_neighbors.into_inner()),
+    }
 }
 
 pub(crate) struct SurfacePatch<I: Index, R: Real> {
@@ -3373,12 +3379,13 @@ mod tests {
                 subdomain_classification::GhostMarginClassifier<i64>,
             >(&parameters, &particles)
             .unwrap();
-            let (densities, _, _) = compute_global_densities_and_neighbors(
+            let densities = compute_global_densities_and_neighbors(
                 &parameters,
                 &particles,
                 &subdomains,
                 enable_simd,
-            );
+            )
+            .densities;
             let patches = reconstruct_subdomains(
                 &parameters,
                 &particles,

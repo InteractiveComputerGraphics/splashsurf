@@ -1,6 +1,7 @@
 use crate::dense_subdomains::{
-    compute_global_densities_and_neighbors, decomposition, initialize_parameters,
-    reconstruct_subdomains, stitching, subdomain_classification::GhostMarginClassifier,
+    GlobalDensitiesAndNeighbors, compute_global_densities_and_neighbors, decomposition,
+    initialize_parameters, reconstruct_subdomains, stitching,
+    subdomain_classification::GhostMarginClassifier,
 };
 use crate::density_map::compute_weighted_neighbor_counts;
 use crate::mesh::TriMesh3d;
@@ -32,13 +33,16 @@ pub(crate) fn reconstruct_surface_subdomain_grid<I: Index, R: Real>(
     let subdomains =
         decomposition::<I, R, GhostMarginClassifier<I>>(&internal_parameters, particle_positions)?;
 
-    let (particle_densities, particle_weighted_neighbor_counts, particle_neighbors) =
-        compute_global_densities_and_neighbors(
-            &internal_parameters,
-            particle_positions,
-            &subdomains,
-            parameters.enable_simd,
-        );
+    let GlobalDensitiesAndNeighbors {
+        densities: particle_densities,
+        weighted_neighbor_counts: particle_weighted_neighbor_counts,
+        neighbors: particle_neighbors,
+    } = compute_global_densities_and_neighbors(
+        &internal_parameters,
+        particle_positions,
+        &subdomains,
+        parameters.enable_simd,
+    );
 
     let surface_patches = reconstruct_subdomains(
         &internal_parameters,
