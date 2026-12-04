@@ -1282,7 +1282,9 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             if let Some(smoothing_iters) = postprocessing.normals_smoothing_iters {
                 info!("Post-processing: Smoothing normals...");
 
-                let mut smoothed_normals = normals.clone();
+                // Only keep a copy of the raw normals if they are written out
+                let raw_normals = postprocessing.output_raw_normals.then(|| normals.clone());
+                let mut smoothed_normals = normals;
                 splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
                     &mut smoothed_normals,
                     vertex_connectivity
@@ -1297,12 +1299,12 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
                         "normals".to_string(),
                         OwnedAttributeData::Vector3Real(smoothed_normals.into()),
                     ));
-                if postprocessing.output_raw_normals {
+                if let Some(raw_normals) = raw_normals {
                     mesh_with_data
                         .point_attributes
                         .push(OwnedMeshAttribute::new(
                             "raw_normals".to_string(),
-                            OwnedAttributeData::Vector3Real(normals.into()),
+                            OwnedAttributeData::Vector3Real(raw_normals.into()),
                         ));
                 }
             } else {

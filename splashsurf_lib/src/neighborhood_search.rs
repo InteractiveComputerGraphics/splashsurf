@@ -639,7 +639,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
     let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
 
     // Counting sort of the particles by their enclosing cell
-    let (particle_cells, cell_start, sorted_indices, sorted_positions, particle_slots) = {
+    let (particle_cells, cell_start, sorted_positions, particle_slots) = {
         profile!("sort particles into dense cell grid");
 
         let mut particle_cells = Vec::with_capacity(particle_positions.len());
@@ -658,7 +658,6 @@ fn collect_neighbors_dense_grid_flat_filtered<
         }
 
         let mut cell_cursor = cell_start[..n_cells].to_vec();
-        let mut sorted_indices = vec![0usize; particle_positions.len()];
         // Padded by `SORTED_POSITIONS_PADDING` entries, so that the SIMD loop can load full vectors at the end
         let mut sorted_positions =
             vec![Vector3::zeros(); particle_positions.len() + SORTED_POSITIONS_PADDING];
@@ -670,19 +669,12 @@ fn collect_neighbors_dense_grid_flat_filtered<
             .enumerate()
         {
             let cursor = &mut cell_cursor[flat_cell(*ijk)];
-            sorted_indices[*cursor] = particle_i;
             sorted_positions[*cursor] = *particle;
             particle_slots[particle_i] = *cursor;
             *cursor += 1;
         }
 
-        (
-            particle_cells,
-            cell_start,
-            sorted_indices,
-            sorted_positions,
-            particle_slots,
-        )
+        (particle_cells, cell_start, sorted_positions, particle_slots)
     };
 
     // SIMD implementations of the search that only stores the squared distances
@@ -746,6 +738,12 @@ fn collect_neighbors_dense_grid_flat_filtered<
 
     {
         profile!("collect particle neighbors");
+
+        // Original index of each particle in the sorted storage (only needed by this scalar search)
+        let mut sorted_indices = vec![0usize; particle_positions.len()];
+        for (particle_i, &slot) in particle_slots.iter().enumerate() {
+            sorted_indices[slot] = particle_i;
+        }
 
         let FlatNeighborhoodList { offsets, neighbors } = neighborhood_list;
 
