@@ -201,7 +201,13 @@ pub fn laplacian_smoothing_normals_parallel<'py>(
 ) -> PyResult<()> {
     let py = normals.py();
     let connectivity = &vertex_connectivity.borrow().connectivity;
-    let num_normals = normals.shape().first().copied().unwrap_or(0);
+    if normals.shape().len() != 2 || normals.shape()[1] != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "the normals must be an array of shape (N, 3) but have shape {:?}",
+            normals.shape()
+        )));
+    }
+    let num_normals = normals.shape()[0];
     check_len(
         "vertex connectivity",
         connectivity.len(),
@@ -249,7 +255,6 @@ pub fn laplacian_smoothing_normals_parallel<'py>(
 #[pyfunction]
 #[pyo3(name = "barnacle_decimation")]
 #[pyo3(signature = (mesh, *, keep_vertices))]
-#[gen_stub(override_return_type(type_repr="typing.Union[TriMesh3d, MeshWithData]", imports=()))]
 pub fn barnacle_decimation<'py>(
     #[gen_stub(override_type(type_repr="typing.Union[TriMesh3d, MeshWithData]", imports=()))]
     mesh: Bound<'py, PyAny>,
@@ -300,7 +305,6 @@ pub fn barnacle_decimation<'py>(
 #[pyfunction]
 #[pyo3(name = "marching_cubes_cleanup")]
 #[pyo3(signature = (mesh, grid, *, max_rel_snap_dist = None, max_iter = 5, keep_vertices = false))]
-#[gen_stub(override_return_type(type_repr="typing.Union[TriMesh3d, MeshWithData]", imports=()))]
 pub fn marching_cubes_cleanup<'py>(
     #[gen_stub(override_type(type_repr="typing.Union[TriMesh3d, MeshWithData]", imports=()))]
     mesh: &Bound<'py, PyAny>,

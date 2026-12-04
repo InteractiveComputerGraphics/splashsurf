@@ -526,7 +526,8 @@ impl ReconstructionPostprocessingParameters {
             interpolate_attributes: None,
             mesh_smoothing_iters: None,
             mesh_smoothing_weights: false,
-            mesh_smoothing_weights_normalization: 0.0,
+            // Same default as the CLI argument
+            mesh_smoothing_weights_normalization: 13.0,
             generate_quads: false,
             quad_max_edge_diag_ratio: 0.0,
             quad_max_normal_angle: 0.0,
@@ -1591,13 +1592,13 @@ pub(crate) fn reconstruction_pipeline_from_path<I: Index, R: Real>(
 
         io::write_mesh(
             &MeshWithData::new(mesh.to_owned()),
-            raw_output_file,
+            &raw_output_file,
             &io_params.output,
         )
         .with_context(|| {
             anyhow!(
                 "Failed to write raw output mesh to file \"{}\"",
-                paths.output_file.display()
+                raw_output_file.display()
             )
         })?;
     }

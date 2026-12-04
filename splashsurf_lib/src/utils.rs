@@ -222,9 +222,7 @@ pub(crate) fn par_compacted_indices(
 
 /// Ensures that at least the specified total capacity is reserved for the given vector
 pub(crate) fn reserve_total<T>(vec: &mut Vec<T>, total_capacity: usize) {
-    if total_capacity > vec.capacity() {
-        vec.reserve(total_capacity - vec.capacity());
-    }
+    vec.reserve(total_capacity.saturating_sub(vec.len()));
 }
 
 /// Resizes the given vector to the given length and fills new entries with `value.clone()`, parallel or sequential depending on runtime parameter

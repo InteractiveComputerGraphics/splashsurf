@@ -102,6 +102,8 @@ pub(crate) fn reconstruct_surface_global<I: Index, R: Real>(
 
     // Clear the current mesh, as reconstruction will be appended to output
     output_surface.mesh.clear();
+    // The global reconstruction does not use a subdomain grid (clear it if the output is reused)
+    output_surface.subdomain_grid = None;
     // Perform global reconstruction without domain decomposition
     reconstruct_single_surface_append(
         &mut *workspace,

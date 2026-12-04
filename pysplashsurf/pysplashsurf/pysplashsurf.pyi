@@ -375,7 +375,7 @@ class MeshType(enum.Enum):
     3D mixed triangle and quad mesh
     """
 
-def barnacle_decimation(mesh: typing.Union[TriMesh3d, MeshWithData], *, keep_vertices: builtins.bool) -> typing.Union[TriMesh3d, MeshWithData]:
+def barnacle_decimation(mesh: typing.Union[TriMesh3d, MeshWithData], *, keep_vertices: builtins.bool) -> VertexVertexConnectivity:
     r"""
     Performs specialized decimation on the given mesh to prevent "barnacles" when applying weighted Laplacian smoothing
     
@@ -506,7 +506,7 @@ def marching_cubes(values: numpy.typing.NDArray[typing.Any], *, iso_surface_thre
        An optional translation vector [tx, ty, tz] applied to the entire mesh after scaling.
     """
 
-def marching_cubes_cleanup(mesh: typing.Union[TriMesh3d, MeshWithData], grid: UniformGrid, *, max_rel_snap_dist: typing.Optional[builtins.float] = None, max_iter: builtins.int = 5, keep_vertices: builtins.bool = False) -> typing.Union[TriMesh3d, MeshWithData]:
+def marching_cubes_cleanup(mesh: typing.Union[TriMesh3d, MeshWithData], grid: UniformGrid, *, max_rel_snap_dist: typing.Optional[builtins.float] = None, max_iter: builtins.int = 5, keep_vertices: builtins.bool = False) -> None:
     r"""
     Performs simplification on the given mesh inspired by the "Compact Contouring"/"Mesh displacement" approach by Doug Moore and Joe Warren
     

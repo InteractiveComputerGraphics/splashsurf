@@ -236,12 +236,6 @@ impl<R: Real> SphInterpolator<R> {
         let squared_support = self.compact_support_radius * self.compact_support_radius;
         let kernel = kernel::CubicSplineKernel::new(self.compact_support_radius);
 
-        let enable_correction = if first_order_correction {
-            R::one()
-        } else {
-            R::zero()
-        };
-
         interpolation_points
             .par_iter()
             .map_init(NeighborRanges::default, |ranges, x_i| {
@@ -266,9 +260,12 @@ impl<R: Real> SphInterpolator<R> {
                     },
                 );
 
-                let correction_factor =
-                    enable_correction * correction.recip() + (R::one() - enable_correction);
-                interpolated_value.scale(correction_factor)
+                // Without any neighbors (`correction == 0`) the interpolated value stays zero
+                if first_order_correction && correction > R::zero() {
+                    interpolated_value.scale(correction.recip())
+                } else {
+                    interpolated_value
+                }
             })
             .collect_into_vec(interpolated_values);
     }

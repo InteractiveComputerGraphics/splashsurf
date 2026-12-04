@@ -272,12 +272,21 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
                                 &mut vertex_sum_count,
                                 &phase,
                                 |block, view, vertex_sum_count| {
-                                    let lower = block.block.map(|b| b * size);
+                                    // Bounds of the extended region (in `u64` to avoid overflows at the end of the `u32` range)
+                                    let lower = block.block.map(|b| {
+                                        (u64::from(b) * u64::from(size))
+                                            .saturating_sub(u64::from(margin))
+                                    });
+                                    let upper = block.block.map(|b| {
+                                        u64::from(b) * u64::from(size)
+                                            + u64::from(size)
+                                            + u64::from(margin)
+                                    });
                                     let in_region = |v: usize| {
                                         let p = grid_point_coords[v];
                                         (0..3).all(|a| {
-                                            p[a] + margin >= lower[a]
-                                                && p[a] < lower[a] + size + margin
+                                            let p = u64::from(p[a]);
+                                            p >= lower[a] && p < upper[a]
                                         })
                                     };
                                     let mut vertex_buffer = Vec::new();

@@ -1527,10 +1527,11 @@ fn density_grid_loop_neon_impl<const CLAMP: bool>(
             .points_per_dim()
             .iter()
             .copied()
-            .all(|p| p < u32::MAX as i64),
+            // The padded table of the grid z-coordinates below computes up to `LANES - 1` indices past the end
+            .all(|p| p <= u32::MAX as i64 - LANES as i64),
         "global marching cubes grid has too many vertices per dimension ({:?}) to fit into u32 (max: {}) for density_grid_loop_neon",
         global_mc_grid.points_per_dim(),
-        u32::MAX
+        u32::MAX as i64 - LANES as i64
     );
 
     let kernel_neon = kernel::CubicSplineKernelNeonF32::new(kernel.compact_support_radius());
@@ -1765,10 +1766,11 @@ fn density_grid_loop_avx_impl<const CLAMP: bool>(
             .points_per_dim()
             .iter()
             .copied()
-            .all(|p| p < i32::MAX as i64),
+            // The padded table of the grid z-coordinates below computes up to `LANES - 1` indices past the end
+            .all(|p| p <= i32::MAX as i64 - LANES as i64),
         "global marching cubes grid has too many vertices per dimension ({:?}) to fit into i32 (max: {}) for density_grid_loop_avx",
         global_mc_grid.points_per_dim(),
-        i32::MAX
+        i32::MAX as i64 - LANES as i64
     );
 
     let kernel_avx = kernel::CubicSplineKernelAvxF32::new(kernel.compact_support_radius());
