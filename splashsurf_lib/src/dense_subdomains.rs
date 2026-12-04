@@ -1580,14 +1580,18 @@ pub fn density_grid_loop_neon(
             // The row is inside the level-set grid: `upper` (and therefore `k_end`) is clamped to the
             // points of the subdomain grid by `particle_influence_aabb` (see `assert_levelset_grid_len`)
             let flat_index_base = (i * dim_y + j) * dim_z;
-            let remainder = (k_end - k_begin) % LANES;
-            let k_end_aligned = k_end - remainder;
+            // The row is split into full vectors and a last vector with 1 to `LANES` grid points of the
+            // row (the loop over the full vectors has a trip count that is known before the loop)
+            let full_vectors = (k_end - k_begin - 1) / LANES;
+            let k_last = k_begin + full_vectors * LANES;
+            let remainder = k_end - k_last;
 
             // Separate code for the two kernel variants, so that the compiler does not evaluate
             // both of them and select the result per vector
             macro_rules! update_row {
                 ($outer:literal) => {
-                    for k in (k_begin..k_end_aligned).step_by(LANES) {
+                    for v in 0..full_vectors {
+                        let k = k_begin + v * LANES;
                         let flat_point_idx = flat_index_base + k;
                         let w_ij = evaluate_contribution(k, dxy_sq_v, $outer);
                         // SAFETY: The vector is inside the row, which is inside the level-set grid
@@ -1598,13 +1602,12 @@ pub fn density_grid_loop_neon(
                         }
                     }
 
-                    // Handle the remainder of the row with a masked vector. This is done for every
-                    // row, even without a remainder (then all lanes are masked): a data-dependent
-                    // branch per row is mispredicted often (most rows are short), which costs more
-                    // than the additional vector.
+                    // Update the last grid points of the row with a masked vector. The mask is applied
+                    // even if the last vector is full: a data-dependent branch per row is mispredicted
+                    // often (most rows are short), which costs more than the masking.
                     {
-                        let flat_point_idx = flat_index_base + k_end_aligned;
-                        let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v, $outer);
+                        let flat_point_idx = flat_index_base + k_last;
+                        let w_ij = evaluate_contribution(k_last, dxy_sq_v, $outer);
                         if flat_point_idx + LANES <= levelset_grid.len() {
                             // Full vector update with zero weights for the lanes beyond the row: adding
                             // exactly zero to these grid points does not change their values
@@ -1782,14 +1785,18 @@ pub fn density_grid_loop_avx(
             // The row is inside the level-set grid: `upper` (and therefore `k_end`) is clamped to the
             // points of the subdomain grid by `particle_influence_aabb` (see `assert_levelset_grid_len`)
             let flat_index_base = (i * dim_y + j) * dim_z;
-            let remainder = (k_end - k_begin) % LANES;
-            let k_end_aligned = k_end - remainder;
+            // The row is split into full vectors and a last vector with 1 to `LANES` grid points of the
+            // row (the loop over the full vectors has a trip count that is known before the loop)
+            let full_vectors = (k_end - k_begin - 1) / LANES;
+            let k_last = k_begin + full_vectors * LANES;
+            let remainder = k_end - k_last;
 
             // Separate code for the two kernel variants, so that the compiler does not evaluate
             // both of them and select the result per vector
             macro_rules! update_row {
                 ($outer:literal) => {
-                    for k in (k_begin..k_end_aligned).step_by(LANES) {
+                    for v in 0..full_vectors {
+                        let k = k_begin + v * LANES;
                         let flat_point_idx = flat_index_base + k;
                         let w_ij = evaluate_contribution(k, dxy_sq_v, $outer);
                         // SAFETY: The vector is inside the row, which is inside the level-set grid
@@ -1801,15 +1808,14 @@ pub fn density_grid_loop_avx(
                         }
                     }
 
-                    // Handle the remainder of the row with a masked vector (with a fused multiply-add
-                    // like the full vectors, so that the values of a grid point do not depend on
-                    // whether it is part of a remainder). This is done for every row, even without a
-                    // remainder (then all lanes are masked): a data-dependent branch per row is
-                    // mispredicted often (most rows are short), which costs more than the additional
-                    // vector.
+                    // Update the last grid points of the row with a masked vector (with a fused
+                    // multiply-add like the full vectors, so that the value of a grid point does not
+                    // depend on whether it is in the last vector). The mask is applied even if the last
+                    // vector is full: a data-dependent branch per row is mispredicted often (most rows
+                    // are short), which costs more than the masking.
                     {
-                        let flat_point_idx = flat_index_base + k_end_aligned;
-                        let w_ij = evaluate_contribution(k_end_aligned, dxy_sq_v, $outer);
+                        let flat_point_idx = flat_index_base + k_last;
+                        let w_ij = evaluate_contribution(k_last, dxy_sq_v, $outer);
                         if flat_point_idx + LANES <= levelset_grid.len() {
                             // Full vector update with zero weights for the lanes beyond the row: adding
                             // exactly zero to these grid points does not change their values
@@ -3355,7 +3361,7 @@ mod tests {
     /// The sparse evaluation visits every grid point of the influence AABB of every particle and evaluates the
     /// kernel per point with the same operations (and rounding) as the dense SIMD loops. It therefore also
     /// serves as a plain reference for the optimizations of the dense loops (skipped planes and rows,
-    /// restricted rows, masked remainder vectors, the scalar fallback at the end of the grid and the
+    /// restricted rows, masked last vectors of the rows, the scalar fallback at the end of the grid and the
     /// outer-branch evaluation of the kernel).
     fn check_sparse_level_set_identical_to_dense(
         cube_size_factor: f32,
