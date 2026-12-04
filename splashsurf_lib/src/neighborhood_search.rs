@@ -952,10 +952,14 @@ unsafe fn collect_squared_distances_dense_grid_neon(
             }
         }
         let required_len = n + num_candidates + 4;
-        if squared_distances.len() < required_len {
-            let new_len = required_len.max(2 * squared_distances.len());
-            squared_distances.resize(new_len, 0.0);
+        if squared_distances.capacity() < required_len {
+            // SAFETY: the first `n` entries were written by the vector stores below
+            unsafe { squared_distances.set_len(n) };
+            let new_capacity = required_len.max(2 * squared_distances.capacity());
+            squared_distances.reserve_exact(new_capacity - n);
         }
+        // The entries are written through this pointer into the spare capacity (no zero-filling), the
+        // length is set at the end
         let out = squared_distances.as_mut_ptr();
 
         let pos_i = [
@@ -990,7 +994,8 @@ unsafe fn collect_squared_distances_dense_grid_neon(
         collect_range(out, &mut n, cell_start[c], slot, pos_i);
         collect_range(out, &mut n, slot + 1, cell_start[c + 1], pos_i);
     }
-    squared_distances.truncate(n);
+    // SAFETY: the capacity is at least `n` and the first `n` entries were written by the vector stores
+    unsafe { squared_distances.set_len(n) };
     *offsets.last_mut().unwrap() = n;
 }
 
@@ -1128,10 +1133,14 @@ unsafe fn collect_squared_distances_dense_grid_avx2(
             }
         }
         let required_len = n + num_candidates + LANES;
-        if squared_distances.len() < required_len {
-            let new_len = required_len.max(2 * squared_distances.len());
-            squared_distances.resize(new_len, 0.0);
+        if squared_distances.capacity() < required_len {
+            // SAFETY: the first `n` entries were written by the vector stores below
+            unsafe { squared_distances.set_len(n) };
+            let new_capacity = required_len.max(2 * squared_distances.capacity());
+            squared_distances.reserve_exact(new_capacity - n);
         }
+        // The entries are written through this pointer into the spare capacity (no zero-filling), the
+        // length is set at the end
         let out = squared_distances.as_mut_ptr();
 
         let pos_i = [
@@ -1166,7 +1175,8 @@ unsafe fn collect_squared_distances_dense_grid_avx2(
         collect_range(out, &mut n, cell_start[c], slot, pos_i);
         collect_range(out, &mut n, slot + 1, cell_start[c + 1], pos_i);
     }
-    squared_distances.truncate(n);
+    // SAFETY: the capacity is at least `n` and the first `n` entries were written by the vector stores
+    unsafe { squared_distances.set_len(n) };
     *offsets.last_mut().unwrap() = n;
 }
 
