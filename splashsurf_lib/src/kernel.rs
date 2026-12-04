@@ -598,8 +598,9 @@ fn test_cubic_spline_kernel_avx() {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         // Detect at runtime so that the test also runs for builds without `-C target-cpu=native`
-        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
-            eprintln!("Skipping AVX kernel test because the CPU does not support AVX2 and FMA.");
+        if crate::utils::simd_support_for_tests("test_cubic_spline_kernel_avx")
+            != Some(crate::utils::SimdFeatures::Avx2Fma)
+        {
             return;
         }
 
@@ -700,8 +701,9 @@ fn test_cubic_spline_kernel_avx_outer_branch() {
     use core::arch::x86_64::*;
 
     // Detect at runtime so that the test also runs for builds without `-C target-cpu=native`
-    if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
-        eprintln!("Skipping AVX outer branch test because the CPU does not support AVX2 and FMA.");
+    if crate::utils::simd_support_for_tests("test_cubic_spline_kernel_avx_outer_branch")
+        != Some(crate::utils::SimdFeatures::Avx2Fma)
+    {
         return;
     }
 

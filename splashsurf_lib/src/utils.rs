@@ -440,3 +440,29 @@ impl TestRng {
         (self.next_u64() >> 33) % n
     }
 }
+
+/// Environment variable that turns tests skipping their SIMD code into failures (see [`simd_support_for_tests`])
+#[cfg(test)]
+const REQUIRE_SIMD_TESTS_ENV: &str = "SPLASHSURF_REQUIRE_SIMD_TESTS";
+
+/// Returns the SIMD instruction set extensions supported by the CPU, for tests of the SIMD implementations
+///
+/// A test that cannot run its SIMD code on the current CPU still reports as passed. So that this does not
+/// go unnoticed, this function prints a note in that case (shown for failed tests or with `--nocapture`)
+/// and panics instead if the environment variable `SPLASHSURF_REQUIRE_SIMD_TESTS` is set (as in the CI,
+/// whose runners all support SIMD). Note that x86 builds running under emulation (e.g. Rosetta 2 on
+/// Apple silicon) do not support AVX2.
+#[cfg(test)]
+pub(crate) fn simd_support_for_tests(test_name: &str) -> Option<SimdFeatures> {
+    let simd = detect_simd_support();
+    if simd.is_none() {
+        assert!(
+            std::env::var_os(REQUIRE_SIMD_TESTS_ENV).is_none(),
+            "{test_name}: the CPU supports none of the SIMD implementations, but {REQUIRE_SIMD_TESTS_ENV} is set"
+        );
+        eprintln!(
+            "{test_name}: the CPU supports none of the SIMD implementations, they are not tested"
+        );
+    }
+    simd
+}
