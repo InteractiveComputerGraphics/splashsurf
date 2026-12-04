@@ -72,6 +72,10 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
 
 /// Laplacian smoothing of a normal field
 ///
+/// Every iteration replaces each normal by the normalized sum of the normals of its neighbors. Zero
+/// normals (e.g. of vertices without a defined normal) do not contribute to the sum, and if the sum is
+/// zero (e.g. for vertices without neighbors), the smoothed normal is the zero vector.
+///
 /// The vertex connectivity needs one entry per normal (i.e. per vertex of the mesh), panics otherwise.
 pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
     normals: &mut [Vector3<R>],
@@ -108,7 +112,8 @@ pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
                     let normal_j = normals_old[j];
                     *normal_i += normal_j;
                 }
-                normal_i.normalize_mut();
+                // Sums of zero length stay zero instead of becoming NaN
+                normal_i.try_normalize_mut(R::zero());
             });
     }
 
@@ -1391,6 +1396,26 @@ mod tests {
     use super::*;
     use crate::utils::TestRng;
     use crate::{Parameters, reconstruct_surface};
+
+    #[test]
+    fn test_normal_smoothing_ignores_zero_normals() {
+        // Path 0 - 1 - 2 and an isolated vertex 3, vertex 1 has no defined normal
+        let connectivity =
+            VertexVertexConnectivity::from(vec![vec![1], vec![0, 2], vec![1], vec![]]);
+        let mut normals = vec![
+            Vector3::new(0.0, 0.0, 2.0),
+            Vector3::zeros(),
+            Vector3::new(0.0, 3.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+        ];
+        par_laplacian_smoothing_normals_inplace(&mut normals, &connectivity, 1);
+
+        assert_eq!(normals[0], Vector3::zeros());
+        assert!((normals[1] - Vector3::new(0.0, 3.0, 2.0) / 13.0f64.sqrt()).norm() < 1e-15);
+        assert_eq!(normals[2], Vector3::zeros());
+        assert_eq!(normals[3], Vector3::zeros());
+        assert!(normals.iter().all(|n| n.iter().all(|x| x.is_finite())));
+    }
 
     /// Reconstructs a closed surface of two overlapping spheres of jittered particles
     fn test_reconstruction() -> crate::SurfaceReconstruction<i64, f64> {

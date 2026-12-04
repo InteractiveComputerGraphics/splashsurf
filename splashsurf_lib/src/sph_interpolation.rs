@@ -104,6 +104,8 @@ impl<R: Real> SphInterpolator<R> {
     }
 
     /// Interpolates surface normals (i.e. normalized SPH gradient of the indicator function) of the fluid to the given points using SPH interpolation, appends to the given vector
+    ///
+    /// Points where the gradient vanishes (e.g. points without neighboring particles) get the zero vector.
     pub fn interpolate_normals_inplace(
         &self,
         interpolation_points: &[Vector3<R>],
@@ -137,13 +139,16 @@ impl<R: Real> SphInterpolator<R> {
                     },
                 );
 
-                // Normalize the gradient to get the surface normal
-                Unit::new_normalize(density_grad)
+                // Normalize the gradient to get the surface normal (zero if the gradient vanishes, e.g. without neighbors)
+                Unit::try_new(density_grad, R::zero())
+                    .unwrap_or_else(|| Unit::new_unchecked(Vector3::zeros()))
             })
             .collect_into_vec(normals);
     }
 
     /// Interpolates surface normals (i.e. normalized SPH gradient of the indicator function) of the fluid to the given points using SPH interpolation
+    ///
+    /// Points where the gradient vanishes (e.g. points without neighboring particles) get the zero vector.
     pub fn interpolate_normals(
         &self,
         interpolation_points: &[Vector3<R>],
@@ -899,6 +904,30 @@ mod tests {
         assert!(particles.len() > SORT_LARGE_BUCKET_SIZE);
         particles.extend(particle_block(3, Vector3::new(30.0, -20.0, 10.0), 0.025));
         check_bucket_sorting(&particles, h);
+    }
+
+    #[test]
+    fn test_interpolation_without_neighbors_is_zero() {
+        let h = 0.1;
+        let particles = particle_block(4, Vector3::zeros(), 0.025);
+        let interpolator = SphInterpolator::new(&particles, &vec![1000.0; particles.len()], 1.0, h);
+        let far_away = [Vector3::new(10.0, 10.0, 10.0)];
+
+        assert_eq!(
+            interpolator.interpolate_normals(&far_away)[0].into_inner(),
+            Vector3::zeros()
+        );
+        let values = vec![1.0; particles.len()];
+        for first_order_correction in [false, true] {
+            assert_eq!(
+                interpolator.interpolate_scalar_quantity(
+                    &values,
+                    &far_away,
+                    first_order_correction
+                )[0],
+                0.0
+            );
+        }
     }
 
     #[test]

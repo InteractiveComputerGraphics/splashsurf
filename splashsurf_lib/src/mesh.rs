@@ -54,6 +54,14 @@ pub fn tri_normal<RIn: Real, RComp: Real>(
     ((b - a).cross(&(c - a))).normalize()
 }
 
+/// Normalizes the given vertex normal direction, directions with zero length (i.e. vertices without a defined normal) stay zero
+fn normalize_or_zero<R: Real>(normal: &mut Unit<Vector3<R>>) {
+    let norm = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+    if norm > R::zero() {
+        *normal.as_mut_unchecked() /= norm;
+    }
+}
+
 /// Computes the angle at vertex `b` of the given triangle
 pub fn angle_between<RIn: Real, RComp: Real>(
     a: &Vector3<RIn>,
@@ -1123,11 +1131,7 @@ impl<R: Real> TriMesh3d<R> {
         }
 
         // ...then actually normalize them.
-        for normal in normals.iter_mut() {
-            let norm = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-            *normal.as_mut_unchecked() /= norm;
-            //normal.renormalize();
-        }
+        normals.iter_mut().for_each(normalize_or_zero);
     }
 
     /// Same as [`Self::par_vertex_normals_inplace`] but assumes that the output is already zeroed
@@ -1143,15 +1147,15 @@ impl<R: Real> TriMesh3d<R> {
 
         // ...then actually normalize them.
         normals.par_chunks_mut(256).for_each(|normal_chunk| {
-            for normal in normal_chunk.iter_mut() {
-                let norm = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-                *normal.as_mut_unchecked() /= norm;
-                //normal.renormalize();
-            }
+            normal_chunk.iter_mut().for_each(normalize_or_zero);
         });
     }
 
     /// Computes the mesh's vertex normals inplace using an area weighted average of the adjacent triangle faces
+    ///
+    /// Vertices without a defined normal get the zero vector: this is the case if the normals of the adjacent
+    /// triangles sum to zero, e.g. if all adjacent triangles are degenerate or if they cancel each other out
+    /// (like two triangles back to back) or if the vertex has no adjacent triangles.
     ///
     /// The method will panic if the length of the output slice is different from the number of vertices of the mesh.
     ///
@@ -1167,6 +1171,8 @@ impl<R: Real> TriMesh3d<R> {
     }
 
     /// Computes the mesh's vertex normals using an area weighted average of the adjacent triangle faces
+    ///
+    /// Vertices without a defined normal get the zero vector, see [`Self::vertex_normals_inplace`].
     pub fn vertex_normals(&self) -> Vec<Unit<Vector3<R>>> {
         let mut normals = vec![Unit::new_unchecked(Vector3::zeros()); self.vertices.len()];
         self.vertex_normals_inplace_assume_zeroed(normals.as_mut_slice());
@@ -1174,6 +1180,10 @@ impl<R: Real> TriMesh3d<R> {
     }
 
     /// Computes the mesh's vertex normals inplace using an area weighted average of the adjacent triangle faces (parallelized version)
+    ///
+    /// Vertices without a defined normal get the zero vector: this is the case if the normals of the adjacent
+    /// triangles sum to zero, e.g. if all adjacent triangles are degenerate or if they cancel each other out
+    /// (like two triangles back to back) or if the vertex has no adjacent triangles.
     ///
     /// The method will panic if the length of the output slice is different from the number of vertices of the mesh.
     ///
@@ -1191,6 +1201,8 @@ impl<R: Real> TriMesh3d<R> {
     }
 
     /// Computes the mesh's vertex normals using an area weighted average of the adjacent triangle faces (parallelized version)
+    ///
+    /// Vertices without a defined normal get the zero vector, see [`Self::vertex_normals_inplace`].
     pub fn par_vertex_normals(&self) -> Vec<Unit<Vector3<R>>> {
         let mut normals = vec![Unit::new_unchecked(Vector3::zeros()); self.vertices.len()];
         self.par_vertex_normals_inplace_assume_zeroed(normals.as_mut_slice());
@@ -1353,6 +1365,36 @@ impl<R: Real> TriMesh3d<R> {
 #[cfg(test)]
 mod tri_mesh_tests {
     use super::*;
+
+    #[test]
+    fn test_vertex_normals_zero_without_defined_normal() {
+        // Two triangles back to back (normals cancel), a triangle with coincident vertices and an unused vertex
+        let mesh = TriMesh3d::<f64> {
+            vertices: vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(2.0, 0.0, 0.0),
+                Vector3::new(2.0, 0.0, 0.0),
+                Vector3::new(3.0, 1.0, 0.0),
+                Vector3::new(5.0, 5.0, 5.0),
+                // A regular triangle
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 1.0),
+                Vector3::new(0.0, 1.0, 1.0),
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 1], [3, 4, 5], [7, 8, 9]],
+        };
+        for normals in [mesh.vertex_normals(), mesh.par_vertex_normals()] {
+            for (i, n) in normals.iter().enumerate() {
+                if i < 7 {
+                    assert_eq!(n.into_inner(), Vector3::zeros(), "vertex {i}");
+                } else {
+                    assert_eq!(n.into_inner(), Vector3::new(0.0, 0.0, 1.0), "vertex {i}");
+                }
+            }
+        }
+    }
 
     fn mesh_one_tri() -> TriMesh3d<f64> {
         TriMesh3d::<f64> {
