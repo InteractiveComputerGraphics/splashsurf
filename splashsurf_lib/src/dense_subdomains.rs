@@ -1460,6 +1460,39 @@ pub fn density_grid_loop_neon(
     params: &DensityGridLoopParameters<i64, f32>,
     kernel: &CubicSplineKernel<f32>,
 ) {
+    // The kernel is only evaluated for squared distances below the squared support radius (all other
+    // lanes are masked). If its clamp to the support has no effect for these distances (checked with the
+    // same rounded operations), the kernel is evaluated without it.
+    let support = kernel.compact_support_radius();
+    if kernel::CubicSplineKernelNeonF32::new(support).is_clamp_redundant_below(support * support) {
+        density_grid_loop_neon_impl::<false>(
+            levelset_grid,
+            subdomain_particles,
+            subdomain_particle_densities,
+            params,
+            kernel,
+        )
+    } else {
+        density_grid_loop_neon_impl::<true>(
+            levelset_grid,
+            subdomain_particles,
+            subdomain_particle_densities,
+            params,
+            kernel,
+        )
+    }
+}
+
+/// Implementation of [`density_grid_loop_neon`], evaluates the kernel without its clamp to the support if `CLAMP` is false
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn density_grid_loop_neon_impl<const CLAMP: bool>(
+    levelset_grid: &mut [f32],
+    subdomain_particles: &[Vector3<f32>],
+    subdomain_particle_densities: &[f32],
+    params: &DensityGridLoopParameters<i64, f32>,
+    kernel: &CubicSplineKernel<f32>,
+) {
     let DensityGridLoopParameters {
         subdomain_mc_grid,
         ref subdomain_ijk,
@@ -1554,9 +1587,9 @@ pub fn density_grid_loop_neon(
             let inside_mask = vcltq_f32(dist_sq, support_sq_v);
             let dist = vsqrtq_f32(dist_sq);
             let w = if outer {
-                kernel_neon.evaluate_outer(dist)
+                kernel_neon.evaluate_outer_generic::<CLAMP>(dist)
             } else {
-                kernel_neon.evaluate(dist)
+                kernel_neon.evaluate_generic::<CLAMP>(dist)
             };
             vbslq_f32(inside_mask, w, vdupq_n_f32(0.0))
         };
@@ -1654,6 +1687,39 @@ pub fn density_grid_loop_neon(
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 pub fn density_grid_loop_avx(
+    levelset_grid: &mut [f32],
+    subdomain_particles: &[Vector3<f32>],
+    subdomain_particle_densities: &[f32],
+    params: &DensityGridLoopParameters<i64, f32>,
+    kernel: &CubicSplineKernel<f32>,
+) {
+    // The kernel is only evaluated for squared distances below the squared support radius (all other
+    // lanes are masked). If its clamp to the support has no effect for these distances (checked with the
+    // same rounded operations), the kernel is evaluated without it.
+    let support = kernel.compact_support_radius();
+    if kernel::CubicSplineKernelAvxF32::new(support).is_clamp_redundant_below(support * support) {
+        density_grid_loop_avx_impl::<false>(
+            levelset_grid,
+            subdomain_particles,
+            subdomain_particle_densities,
+            params,
+            kernel,
+        )
+    } else {
+        density_grid_loop_avx_impl::<true>(
+            levelset_grid,
+            subdomain_particles,
+            subdomain_particle_densities,
+            params,
+            kernel,
+        )
+    }
+}
+
+/// Implementation of [`density_grid_loop_avx`], evaluates the kernel without its clamp to the support if `CLAMP` is false
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "avx2,fma")]
+fn density_grid_loop_avx_impl<const CLAMP: bool>(
     levelset_grid: &mut [f32],
     subdomain_particles: &[Vector3<f32>],
     subdomain_particle_densities: &[f32],
@@ -1759,9 +1825,9 @@ pub fn density_grid_loop_avx(
             let inside_mask = _mm256_cmp_ps::<_CMP_LT_OQ>(dist_sq, support_sq_v);
             let dist = _mm256_sqrt_ps(dist_sq);
             let w = if outer {
-                kernel_avx.evaluate_outer(dist)
+                kernel_avx.evaluate_outer_generic::<CLAMP>(dist)
             } else {
-                kernel_avx.evaluate(dist)
+                kernel_avx.evaluate_generic::<CLAMP>(dist)
             };
             _mm256_and_ps(w, inside_mask)
         };
