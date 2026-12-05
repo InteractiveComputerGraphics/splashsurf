@@ -2,7 +2,7 @@
 name = "pysplashsurf"
 version = "0.14.2"
 edition = "2024"
-rust-version = "1.95"
+rust-version.workspace = true
 
 license.workspace = true
 

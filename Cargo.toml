@@ -14,6 +14,8 @@ default-members = [
 ]
 
 [workspace.package]
+# Minimum supported Rust version (MSRV) of all crates, checked in CI by the `check_msrv` job
+rust-version = "1.95"
 authors = ["Fabian Löschner <fabian.loeschner@rwth-aachen.de>"]
 license = "MIT"
 homepage = "https://splashsurf.physics-simulation.org"
