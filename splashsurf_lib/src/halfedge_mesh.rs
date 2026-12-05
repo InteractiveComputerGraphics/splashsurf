@@ -5,7 +5,7 @@
 use crate::mesh::{Mesh3d, TriMesh3d, TriMesh3dExt, VertexVertexConnectivity};
 use crate::utils::{
     UnsafeSlice, exclusive_prefix_sum, par_compacted_indices, par_filter_indexed,
-    par_filter_map_indices,
+    par_filter_map_indices, par_offsets_from_lengths,
 };
 use crate::{Real, profile};
 use nalgebra::{Scalar, Vector3};
@@ -554,19 +554,11 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         let vertex_map = &self.vertex_half_edge_map;
         let half_edges = &self.half_edges;
 
-        // Offsets of the lists (exclusive prefix sum of their lengths)
-        let mut offsets = Vec::with_capacity(vertices.len() + 1);
-        offsets.push(0);
-        offsets.par_extend(
-            vertices
-                .par_iter()
-                .map(|&v| vertex_map.slots[v].len as usize),
-        );
-        let mut n = 0;
-        for ptr in offsets.iter_mut() {
-            n += *ptr;
-            *ptr = n;
-        }
+        // Offsets of the lists of the vertices
+        let offsets = par_offsets_from_lengths(vertices.len(), |i| {
+            vertex_map.slots[vertices[i]].len as usize
+        });
+        let n = offsets[vertices.len()];
 
         let mut neighbors = vec![0; n];
         {

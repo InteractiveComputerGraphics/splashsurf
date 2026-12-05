@@ -120,6 +120,42 @@ pub(crate) fn par_num_chunks(num_items: usize, chunks_per_thread: usize) -> usiz
 /// Chunk size used by the parallel compaction helpers
 const COMPACTION_CHUNK_SIZE: usize = 1 << 16;
 
+/// Returns the offsets of consecutive ranges with the lengths `len(i)` for `i` in `0..n` (parallel implementation)
+///
+/// The result has `n + 1` entries: the exclusive prefix sum of the lengths followed by their total.
+/// The function `len` is called twice per index and has to be deterministic.
+pub(crate) fn par_offsets_from_lengths(
+    n: usize,
+    len: impl Fn(usize) -> usize + Sync,
+) -> Vec<usize> {
+    let chunk_sums = (0..n)
+        .into_par_iter()
+        .step_by(COMPACTION_CHUNK_SIZE)
+        .map(|start| {
+            (start..(start + COMPACTION_CHUNK_SIZE).min(n))
+                .map(&len)
+                .sum()
+        })
+        .collect::<Vec<usize>>();
+    let chunk_offsets = exclusive_prefix_sum(&chunk_sums);
+
+    let mut offsets = vec![0; n + 1];
+    offsets[..n]
+        .par_chunks_mut(COMPACTION_CHUNK_SIZE)
+        .zip(chunk_offsets.par_iter())
+        .enumerate()
+        .for_each(|(chunk, (offsets, &chunk_offset))| {
+            let start = chunk * COMPACTION_CHUNK_SIZE;
+            let mut offset = chunk_offset;
+            for (i, o) in (start..).zip(offsets.iter_mut()) {
+                *o = offset;
+                offset += len(i);
+            }
+        });
+    offsets[n] = chunk_sums.iter().sum();
+    offsets
+}
+
 /// Counts per chunk of [`COMPACTION_CHUNK_SIZE`] indices how many of the indices `0..n` are selected by `keep`
 fn par_count_kept_per_chunk(n: usize, keep: &(impl Fn(usize) -> bool + Sync)) -> Vec<usize> {
     (0..n)
@@ -463,4 +499,27 @@ pub(crate) fn simd_support_for_tests(test_name: &str) -> Option<SimdFeatures> {
         );
     }
     simd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_par_offsets_from_lengths() {
+        for n in [
+            0,
+            1,
+            5,
+            COMPACTION_CHUNK_SIZE,
+            3 * COMPACTION_CHUNK_SIZE + 7,
+        ] {
+            let len = |i: usize| (i * 7919) % 13;
+            let mut expected = vec![0];
+            for i in 0..n {
+                expected.push(expected[i] + len(i));
+            }
+            assert_eq!(par_offsets_from_lengths(n, len), expected, "n = {n}");
+        }
+    }
 }

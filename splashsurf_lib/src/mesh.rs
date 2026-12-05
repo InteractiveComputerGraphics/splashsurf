@@ -15,6 +15,7 @@
 //!  - [`IntoVtkUnstructuredGridPiece`] to convert basic meshes and meshes with attached attributes to the
 //!  - [`IntoVtkDataSet`] for all meshes implementing [`IntoVtkUnstructuredGridPiece`] to directly save a mesh as a VTK file
 
+use crate::utils::par_offsets_from_lengths;
 use crate::{Aabb3d, MapType, Real, RealConvert, new_map, profile};
 use bytemuck_derive::{Pod, Zeroable};
 use nalgebra::{Scalar, Unit, Vector3};
@@ -1036,13 +1037,8 @@ impl<R: Real> TriMesh3d<R> {
             });
 
         // Offsets of the adjacent triangles of each vertex
-        let mut offsets = Vec::with_capacity(num_vertices + 1);
-        offsets.push(0);
-        let mut total = 0;
-        for count in counts.iter() {
-            total += count.load(Ordering::Relaxed);
-            offsets.push(total);
-        }
+        let offsets = par_offsets_from_lengths(num_vertices, |v| counts[v].load(Ordering::Relaxed));
+        let total = offsets[num_vertices];
 
         // Fill in the adjacent triangles of each vertex (in arbitrary order)
         counts
