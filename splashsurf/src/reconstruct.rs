@@ -10,10 +10,11 @@ use log::{error, info, warn};
 use rayon::prelude::*;
 use splashsurf_lib::mesh::{
     AttributeData, Mesh3d, MeshAttribute, MeshWithData, MixedTriQuadMesh3d, OwnedAttributeData,
-    OwnedMeshAttribute, TriMesh3d,
+    OwnedMeshAttribute, TriMesh3d, VertexVertexConnectivity,
 };
 use splashsurf_lib::nalgebra::{Unit, Vector3};
 use splashsurf_lib::sph_interpolation::SphInterpolator;
+use splashsurf_lib::uniform_grid::UniformCartesianCubeGrid3d;
 use splashsurf_lib::{Aabb3d, Index, Real, SurfaceReconstruction, limits, profile};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -1078,36 +1079,16 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         params.weighted_neighbor_counts || postprocessing.mesh_smoothing_weights;
 
     // Perform the surface reconstruction
-    let reconstruction = splashsurf_lib::reconstruct_surface::<I, R>(particle_positions, &params)?;
-
-    // Filters a particle quantity based on an optional mask of particles inside the reconstruction domain
-    fn filtered_quantity<'a, T: Clone>(
-        values: &'a [T],
-        particles_inside: Option<&[bool]>,
-    ) -> Cow<'a, [T]> {
-        if let Some(particles_inside) = particles_inside {
-            assert_eq!(values.len(), particles_inside.len());
-            let filtered_values = values
-                .iter()
-                .zip(particles_inside.iter().copied())
-                .filter(|(_, is_inside)| *is_inside)
-                .map(|(v, _)| v.clone())
-                .collect::<Vec<_>>();
-            Cow::Owned(filtered_values)
-        } else {
-            Cow::Borrowed(values)
-        }
-    }
+    let mut reconstruction =
+        splashsurf_lib::reconstruct_surface::<I, R>(particle_positions, &params)?;
 
     // Unless the raw mesh is requested, the post-processing works directly on the mesh of the reconstruction
     // instead of on a copy
-    let mut reconstruction = reconstruction;
     let raw_mesh = if postprocessing.output_raw_mesh {
         Cow::Borrowed(&reconstruction.mesh)
     } else {
         Cow::Owned(std::mem::take(&mut reconstruction.mesh))
     };
-    let grid = &reconstruction.grid;
     check_postprocessing_limits(
         raw_mesh.vertices.len(),
         raw_mesh.triangles.len(),
@@ -1118,43 +1099,8 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
     // Perform post-processing
     {
         profile!("postprocessing");
-        let mut vertex_connectivity = None;
-
-        if postprocessing.mesh_cleanup {
-            info!("Post-processing: Performing mesh cleanup");
-            let tris_before = mesh_with_data.mesh.triangles.len();
-            let verts_before = mesh_with_data.mesh.vertices.len();
-            if postprocessing.output_raw_mesh {
-                // The raw mesh of the reconstruction is kept, so the cleanup works on a copy
-                profile!("copy mesh for cleanup");
-                mesh_with_data.mesh.to_mut();
-            }
-            vertex_connectivity = Some(splashsurf_lib::postprocessing::marching_cubes_cleanup(
-                mesh_with_data.mesh.to_mut(),
-                &reconstruction.grid,
-                postprocessing
-                    .mesh_cleanup_snap_dist
-                    .map(|d| R::from_float(d)),
-                5,
-                postprocessing.keep_vertices,
-            ));
-            let tris_after = mesh_with_data.mesh.triangles.len();
-            let verts_after = mesh_with_data.mesh.vertices.len();
-            info!(
-                "Post-processing: Cleanup reduced number of vertices to {:.2}% and number of triangles to {:.2}% of original mesh.",
-                (verts_after as f64 / verts_before as f64) * 100.0,
-                (tris_after as f64 / tris_before as f64) * 100.0
-            )
-        }
-
-        // Decimate mesh if requested
-        if postprocessing.decimate_barnacles {
-            info!("Post-processing: Performing decimation");
-            vertex_connectivity = Some(splashsurf_lib::postprocessing::decimation(
-                mesh_with_data.mesh.to_mut(),
-                postprocessing.keep_vertices,
-            ));
-        }
+        let mut vertex_connectivity =
+            cleanup_and_decimate_mesh(&mut mesh_with_data, &reconstruction.grid, postprocessing);
 
         // Smoothing weights are only needed if the mesh is actually smoothed or if they are written out
         let smoothing_weights_required = postprocessing.mesh_smoothing_weights
@@ -1172,47 +1118,13 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
                     .as_ref()
                     .map(Vec::is_empty)
                     .unwrap_or(true));
-        let filtered_particle_positions_cow = if interpolator_required {
-            // TODO: Re-use filtered particles from reconstruction?
-            filtered_quantity(
-                particle_positions,
-                reconstruction.particle_inside_aabb.as_deref(),
-            )
-        } else {
-            Cow::Borrowed(particle_positions)
-        };
-        let filtered_particle_positions = filtered_particle_positions_cow.as_ref();
-
         let interpolator = if interpolator_required {
-            profile!("initialize interpolator");
-            info!("Post-processing: Initializing interpolator...");
-
-            info!(
-                "Constructing global acceleration structure for SPH interpolation to {} vertices...",
-                mesh_with_data.vertices().len()
-            );
-
-            let particle_rest_density = params.rest_density;
-            let particle_rest_volume =
-                R::from_float(4.0) * R::frac_pi_3() * params.particle_radius.powi(3);
-            let particle_rest_mass = particle_rest_volume * particle_rest_density;
-
-            let particle_densities = reconstruction
-                .particle_densities.as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Particle densities were not returned by surface reconstruction but are required for SPH normal computation"))?
-                .as_slice();
-            assert_eq!(
-                filtered_particle_positions.len(),
-                particle_densities.len(),
-                "There has to be one density value per particle"
-            );
-
-            Some(SphInterpolator::new(
-                filtered_particle_positions,
-                particle_densities,
-                particle_rest_mass,
-                params.compact_support_radius,
-            ))
+            Some(sph_interpolator(
+                particle_positions,
+                &reconstruction,
+                &params,
+                mesh_with_data.vertices().len(),
+            )?)
         } else {
             None
         };
@@ -1225,64 +1137,14 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         }
 
         // Compute smoothing weights if requested
-        let smoothing_weights = if smoothing_weights_required {
-            profile!("compute smoothing weights");
-            info!("Post-processing: Computing smoothing weights...");
-
-            // Weighted neighbor counts of the particles (computed during the density computation of the reconstruction)
-            let weighted_ncounts = reconstruction
-                .particle_weighted_neighbor_counts
-                .as_deref()
-                .expect("weighted neighbor counts are required for the smoothing weights");
-            assert_eq!(weighted_ncounts.len(), filtered_particle_positions.len());
-
-            let vertex_weighted_num_neighbors = {
-                profile!("interpolate weighted neighbor counts");
-                interpolator
-                    .as_ref()
-                    .expect("interpolator is required")
-                    .interpolate_scalar_quantity(weighted_ncounts, mesh_with_data.vertices(), true)
-            };
-
-            let smoothing_weights = {
-                let offset = R::zero();
-                let normalization =
-                    R::from_float(postprocessing.mesh_smoothing_weights_normalization) - offset;
-
-                // Normalize number of neighbors
-                let smoothing_weights = vertex_weighted_num_neighbors
-                    .par_iter()
-                    .copied()
-                    .map(|n| (n - offset).max(R::zero()))
-                    .map(|n| (n / normalization).min(R::one()))
-                    // Smooth-Step function
-                    .map(|x| x.powi(5).times(6) - x.powi(4).times(15) + x.powi(3).times(10))
-                    .collect::<Vec<_>>();
-
-                if postprocessing.output_mesh_smoothing_weights {
-                    // Raw distance-weighted number of neighbors value per vertex (can be used to determine normalization value)
-                    mesh_with_data
-                        .point_attributes
-                        .push(OwnedMeshAttribute::new(
-                            "wnn".to_string(),
-                            OwnedAttributeData::ScalarReal(vertex_weighted_num_neighbors.into()),
-                        ));
-                    // Final smoothing weights per vertex
-                    mesh_with_data
-                        .point_attributes
-                        .push(OwnedMeshAttribute::new(
-                            "sw".to_string(),
-                            OwnedAttributeData::ScalarReal(smoothing_weights.clone().into()),
-                        ));
-                }
-
-                smoothing_weights
-            };
-
-            Some(smoothing_weights)
-        } else {
-            None
-        };
+        let smoothing_weights = smoothing_weights_required.then(|| {
+            smoothing_weights(
+                &mut mesh_with_data,
+                &reconstruction,
+                interpolator.as_ref().expect("interpolator is required"),
+                postprocessing,
+            )
+        });
 
         // Perform smoothing if requested
         if let Some(mesh_smoothing_iters) = postprocessing.mesh_smoothing_iters {
@@ -1307,113 +1169,25 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
 
         // Add normals to mesh if requested
         if postprocessing.compute_normals {
-            profile!("compute normals");
-            info!("Post-processing: Computing surface normals...");
-
-            // Compute normals
-            let normals = if postprocessing.sph_normals {
-                info!("Using SPH interpolation to compute surface normals");
-
-                let sph_normals = interpolator
-                    .as_ref()
-                    .expect("interpolator is required")
-                    .interpolate_normals(mesh_with_data.vertices());
-                bytemuck::allocation::cast_vec::<Unit<Vector3<R>>, Vector3<R>>(sph_normals)
-            } else {
-                info!("Using area weighted triangle normals for surface normals");
-                profile!("mesh.par_vertex_normals");
-                let tri_normals = mesh_with_data.mesh.par_vertex_normals();
-
-                // Convert unit vectors to plain vectors
-                bytemuck::allocation::cast_vec::<Unit<Vector3<R>>, Vector3<R>>(tri_normals)
-            };
-
-            // Smooth normals
-            if let Some(smoothing_iters) = postprocessing.normals_smoothing_iters {
-                info!("Post-processing: Smoothing normals...");
-
-                // Only keep a copy of the raw normals if they are written out
-                let raw_normals = postprocessing.output_raw_normals.then(|| normals.clone());
-                let mut smoothed_normals = normals;
-                splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
-                    &mut smoothed_normals,
-                    vertex_connectivity
-                        .as_ref()
-                        .expect("vertex connectivity is required"),
-                    smoothing_iters,
-                );
-
-                mesh_with_data
-                    .point_attributes
-                    .push(OwnedMeshAttribute::new(
-                        "normals".to_string(),
-                        OwnedAttributeData::Vector3Real(smoothed_normals.into()),
-                    ));
-                if let Some(raw_normals) = raw_normals {
-                    mesh_with_data
-                        .point_attributes
-                        .push(OwnedMeshAttribute::new(
-                            "raw_normals".to_string(),
-                            OwnedAttributeData::Vector3Real(raw_normals.into()),
-                        ));
-                }
-            } else {
-                mesh_with_data
-                    .point_attributes
-                    .push(OwnedMeshAttribute::new(
-                        "normals".to_string(),
-                        OwnedAttributeData::Vector3Real(normals.into()),
-                    ));
-            }
+            add_normals(
+                &mut mesh_with_data,
+                interpolator.as_ref(),
+                vertex_connectivity.as_ref(),
+                postprocessing,
+            );
         }
 
         // Interpolate attributes if requested
         if let Some(attribute_names) = &postprocessing.interpolate_attributes
             && !attributes.is_empty()
         {
-            profile!("interpolate attributes");
-            info!("Post-processing: Interpolating attributes...");
-            let interpolator = interpolator.as_ref().expect("interpolator is required");
-
-            for attribute in attributes
-                .iter()
-                .filter(|a| attribute_names.contains(&a.name))
-            {
-                info!("Interpolating attribute \"{}\"...", attribute.name);
-
-                let particles_inside = reconstruction.particle_inside_aabb.as_deref();
-                match &attribute.data {
-                    AttributeData::ScalarReal(values) => {
-                        let filtered_values = filtered_quantity(values, particles_inside);
-                        let interpolated_values = interpolator.interpolate_scalar_quantity(
-                            &filtered_values,
-                            mesh_with_data.vertices(),
-                            true,
-                        );
-                        mesh_with_data
-                            .point_attributes
-                            .push(OwnedMeshAttribute::new(
-                                attribute.name.clone(),
-                                OwnedAttributeData::ScalarReal(interpolated_values.into()),
-                            ));
-                    }
-                    AttributeData::Vector3Real(values) => {
-                        let filtered_values = filtered_quantity(values, particles_inside);
-                        let interpolated_values = interpolator.interpolate_vector_quantity(
-                            &filtered_values,
-                            mesh_with_data.vertices(),
-                            true,
-                        );
-                        mesh_with_data
-                            .point_attributes
-                            .push(OwnedMeshAttribute::new(
-                                attribute.name.clone(),
-                                OwnedAttributeData::Vector3Real(interpolated_values.into()),
-                            ));
-                    }
-                    _ => unimplemented!("Interpolation of this attribute type not implemented"),
-                }
-            }
+            interpolate_attributes(
+                &mut mesh_with_data,
+                attributes,
+                attribute_names,
+                interpolator.as_ref().expect("interpolator is required"),
+                reconstruction.particle_inside_aabb.as_deref(),
+            );
         }
     }
 
@@ -1433,167 +1207,450 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         mesh_with_data
     };
 
-    // Convert triangles to quads
-    let (tri_mesh, mut tri_quad_mesh) = if postprocessing.generate_quads {
-        info!("Post-processing: Convert triangles to quads...");
-        let non_squareness_limit = R::from_float(postprocessing.quad_max_edge_diag_ratio);
-        let normal_angle_limit = R::from_float(postprocessing.quad_max_normal_angle.to_radians());
-        let max_interior_angle = R::from_float(postprocessing.quad_max_interior_angle.to_radians());
-
-        let tri_quad_mesh = splashsurf_lib::postprocessing::convert_tris_to_quads(
-            &mesh_with_data.mesh,
-            non_squareness_limit,
-            normal_angle_limit,
-            max_interior_angle,
-        );
-
-        let mut mesh_with_data = mesh_with_data;
-        // Remove any cell attributes if present (they would have to be interpolated/merged)
-        if !mesh_with_data.cell_attributes.is_empty() {
-            warn!(
-                "Post-processing: Cell attributes are not supported when converting triangle meshes to quad meshes. The following cell attribute(s) will be discarded: {}.",
-                mesh_with_data
-                    .cell_attributes
-                    .iter()
-                    .map(|a| a.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+    // Convert triangles to quads (the mesh checks are not implemented for quad meshes)
+    if postprocessing.generate_quads {
+        let tri_quad_mesh = convert_tris_to_quads(mesh_with_data, postprocessing);
+        if postprocessing.check_mesh_closed || postprocessing.check_mesh_manifold {
+            info!("Checking for mesh consistency not implemented for quad mesh at the moment.");
+        } else if postprocessing.check_mesh_orientation {
+            info!("Checking for normal orientation not implemented for quad mesh at the moment.");
         }
-        mesh_with_data.cell_attributes.clear();
-
-        (None, Some(mesh_with_data.with_mesh(tri_quad_mesh)))
-    } else {
-        (Some(mesh_with_data), None)
-    };
+        return Ok(ReconstructionResult {
+            tri_mesh: None,
+            tri_quad_mesh: Some(tri_quad_mesh),
+            raw_reconstruction: reconstruction,
+        });
+    }
 
     // TODO: Option to continue processing sequences even if checks fail. Maybe return special error type?
-
     if postprocessing.check_mesh_closed || postprocessing.check_mesh_manifold {
-        if let Err(err) = match (&tri_mesh, &mut tri_quad_mesh) {
-            (Some(mesh), None) => splashsurf_lib::marching_cubes::check_mesh_consistency(
-                grid,
-                &mesh.mesh,
-                postprocessing.check_mesh_closed,
-                postprocessing.check_mesh_manifold,
-                postprocessing.check_mesh_debug,
-            ),
-            (None, Some(mesh)) => {
-                info!("Checking for mesh consistency not implemented for quad mesh at the moment.");
-                return Ok(ReconstructionResult {
-                    tri_mesh: None,
-                    tri_quad_mesh: Some(std::mem::take(mesh)),
-                    raw_reconstruction: reconstruction,
-                });
-            }
-            _ => unreachable!(),
-        } {
-            error!(
-                "Checked mesh for problems (holes: {}, non-manifold edges/vertices: {}), problems were found!",
-                postprocessing.check_mesh_closed, postprocessing.check_mesh_manifold
-            );
-            error!("{}", err);
-            return Err(anyhow!("{}", err))
-                .context(format!("Checked mesh for problems (holes: {}, non-manifold edges/vertices: {}), problems were found!", postprocessing.check_mesh_closed, postprocessing.check_mesh_manifold))
-                .context("Problem found with mesh");
-        } else {
-            info!(
-                "Checked mesh for problems (holes: {}, non-manifold edges/vertices: {}), no problems were found.",
-                postprocessing.check_mesh_closed, postprocessing.check_mesh_manifold
-            );
-        }
+        check_mesh_consistency(&mesh_with_data.mesh, &reconstruction.grid, postprocessing)?;
     }
-
     if postprocessing.check_mesh_orientation {
-        if let Err(err) = match (&tri_mesh, &tri_quad_mesh) {
-            (Some(mesh), None) => {
-                use splashsurf_lib::mesh::TriMesh3dExt;
-
-                let tri_normals = mesh
-                    .mesh
-                    .triangles
-                    .par_iter()
-                    .map(|ijk| mesh.mesh.tri_normal_ijk::<R>(ijk))
-                    .collect::<Vec<_>>();
-                let vertex_face_map = mesh.vertex_cell_connectivity();
-                let vertex_normals = mesh.mesh.par_vertex_normals();
-
-                let mut flipped_faces = HashMap::new();
-                for i in 0..vertex_normals.len() {
-                    let n1 = vertex_normals[i];
-                    for &tri in vertex_face_map[i].iter() {
-                        let n2 = tri_normals[tri];
-                        let angle = n1.angle(&n2).to_f64().unwrap();
-                        if angle > std::f64::consts::PI * 0.99 {
-                            flipped_faces.insert(tri, (i, angle));
-                        }
-                    }
-                }
-
-                if !flipped_faces.is_empty() {
-                    let mut error_strings = Vec::new();
-                    error_strings.push(format!("Mesh is not consistently oriented. Found {} faces with normals flipped relative to adjacent vertices.", flipped_faces.len()));
-                    if postprocessing.check_mesh_debug {
-                        for (tri, (i, angle)) in flipped_faces.iter() {
-                            error_strings.push(format!(
-                                "\tAngle between normals of face {} and vertex {} is {:.2}°",
-                                tri,
-                                i,
-                                angle.to_degrees()
-                            ));
-                        }
-                    }
-                    Err(anyhow!(error_strings.join("\n")))
-                } else {
-                    Ok(())
-                }
-            }
-            (None, Some(_mesh)) => {
-                info!(
-                    "Checking for normal orientation not implemented for quad mesh at the moment."
-                );
-                Ok(())
-            }
-            _ => unreachable!(),
-        } {
-            error!("Checked mesh orientation (flipped normals), problems were found!");
-            error!("{}", err);
-            return Err(anyhow!("{}", err))
-                .context("Checked mesh orientation (flipped normals), problems were found!")
-                .context("Problem found with mesh");
-        } else {
-            info!("Checked mesh orientation (flipped normals), no problems were found.");
-        }
+        check_mesh_orientation(&mesh_with_data, postprocessing)?;
     }
 
-    match (tri_mesh, tri_quad_mesh) {
-        (Some(mesh), None) => {
-            let MeshWithData {
-                mesh,
-                point_attributes,
-                cell_attributes,
-            } = mesh;
+    let MeshWithData {
+        mesh,
+        point_attributes,
+        cell_attributes,
+    } = mesh_with_data;
 
-            // Only copies the mesh if the raw mesh was requested and not modified by the post-processing
-            let mesh = mesh.into_owned();
+    // Only copies the mesh if the raw mesh was requested and not modified by the post-processing
+    let mesh = mesh.into_owned();
 
-            Ok(ReconstructionResult {
-                tri_mesh: Some(MeshWithData {
-                    mesh,
-                    point_attributes,
-                    cell_attributes,
-                }),
-                tri_quad_mesh: None,
-                raw_reconstruction: reconstruction,
-            })
-        }
-        (None, Some(mesh)) => Ok(ReconstructionResult {
-            tri_mesh: None,
-            tri_quad_mesh: Some(mesh),
-            raw_reconstruction: reconstruction,
+    Ok(ReconstructionResult {
+        tri_mesh: Some(MeshWithData {
+            mesh,
+            point_attributes,
+            cell_attributes,
         }),
-        _ => unreachable!(),
+        tri_quad_mesh: None,
+        raw_reconstruction: reconstruction,
+    })
+}
+
+/// Mesh with attributes in the post-processing of the [`reconstruction_pipeline`], borrows the raw mesh of the reconstruction until it is modified
+type PostprocessingMesh<'a, R> = MeshWithData<R, Cow<'a, TriMesh3d<R>>>;
+
+/// Filters a particle quantity based on an optional mask of particles inside the reconstruction domain
+fn filtered_quantity<'a, T: Clone>(
+    values: &'a [T],
+    particles_inside: Option<&[bool]>,
+) -> Cow<'a, [T]> {
+    if let Some(particles_inside) = particles_inside {
+        assert_eq!(values.len(), particles_inside.len());
+        let filtered_values = values
+            .iter()
+            .zip(particles_inside.iter().copied())
+            .filter(|(_, is_inside)| *is_inside)
+            .map(|(v, _)| v.clone())
+            .collect::<Vec<_>>();
+        Cow::Owned(filtered_values)
+    } else {
+        Cow::Borrowed(values)
     }
+}
+
+/// Performs the mesh cleanup and the barnacle decimation if enabled, returns the vertex-vertex connectivity of the resulting mesh if one of them was performed
+fn cleanup_and_decimate_mesh<I: Index, R: Real>(
+    mesh_with_data: &mut PostprocessingMesh<'_, R>,
+    grid: &UniformCartesianCubeGrid3d<I, R>,
+    postprocessing: &ReconstructionPostprocessingParameters,
+) -> Option<VertexVertexConnectivity> {
+    let mut vertex_connectivity = None;
+
+    if postprocessing.mesh_cleanup {
+        info!("Post-processing: Performing mesh cleanup");
+        let tris_before = mesh_with_data.mesh.triangles.len();
+        let verts_before = mesh_with_data.mesh.vertices.len();
+        if postprocessing.output_raw_mesh {
+            // The raw mesh of the reconstruction is kept, so the cleanup works on a copy
+            profile!("copy mesh for cleanup");
+            mesh_with_data.mesh.to_mut();
+        }
+        vertex_connectivity = Some(splashsurf_lib::postprocessing::marching_cubes_cleanup(
+            mesh_with_data.mesh.to_mut(),
+            grid,
+            postprocessing
+                .mesh_cleanup_snap_dist
+                .map(|d| R::from_float(d)),
+            5,
+            postprocessing.keep_vertices,
+        ));
+        let tris_after = mesh_with_data.mesh.triangles.len();
+        let verts_after = mesh_with_data.mesh.vertices.len();
+        info!(
+            "Post-processing: Cleanup reduced number of vertices to {:.2}% and number of triangles to {:.2}% of original mesh.",
+            (verts_after as f64 / verts_before as f64) * 100.0,
+            (tris_after as f64 / tris_before as f64) * 100.0
+        )
+    }
+
+    // Decimate mesh if requested
+    if postprocessing.decimate_barnacles {
+        info!("Post-processing: Performing decimation");
+        vertex_connectivity = Some(splashsurf_lib::postprocessing::decimation(
+            mesh_with_data.mesh.to_mut(),
+            postprocessing.keep_vertices,
+        ));
+    }
+
+    vertex_connectivity
+}
+
+/// Builds the SPH interpolator from the particles inside the reconstruction domain
+fn sph_interpolator<I: Index, R: Real>(
+    particle_positions: &[Vector3<R>],
+    reconstruction: &SurfaceReconstruction<I, R>,
+    params: &splashsurf_lib::Parameters<R>,
+    num_vertices: usize,
+) -> Result<SphInterpolator<R>, anyhow::Error> {
+    profile!("initialize interpolator");
+    info!("Post-processing: Initializing interpolator...");
+
+    info!(
+        "Constructing global acceleration structure for SPH interpolation to {} vertices...",
+        num_vertices
+    );
+
+    // TODO: Re-use filtered particles from reconstruction?
+    let filtered_particle_positions = filtered_quantity(
+        particle_positions,
+        reconstruction.particle_inside_aabb.as_deref(),
+    );
+
+    let particle_rest_density = params.rest_density;
+    let particle_rest_volume = R::from_float(4.0) * R::frac_pi_3() * params.particle_radius.powi(3);
+    let particle_rest_mass = particle_rest_volume * particle_rest_density;
+
+    let particle_densities = reconstruction
+        .particle_densities.as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Particle densities were not returned by surface reconstruction but are required for SPH normal computation"))?
+        .as_slice();
+    assert_eq!(
+        filtered_particle_positions.len(),
+        particle_densities.len(),
+        "There has to be one density value per particle"
+    );
+
+    Ok(SphInterpolator::new(
+        &filtered_particle_positions,
+        particle_densities,
+        particle_rest_mass,
+        params.compact_support_radius,
+    ))
+}
+
+/// Computes the smoothing weights of the mesh vertices from the weighted neighbor counts of the particles, adds them as attributes if requested
+fn smoothing_weights<I: Index, R: Real>(
+    mesh_with_data: &mut PostprocessingMesh<'_, R>,
+    reconstruction: &SurfaceReconstruction<I, R>,
+    interpolator: &SphInterpolator<R>,
+    postprocessing: &ReconstructionPostprocessingParameters,
+) -> Vec<R> {
+    profile!("compute smoothing weights");
+    info!("Post-processing: Computing smoothing weights...");
+
+    // Weighted neighbor counts of the particles (computed during the density computation of the reconstruction)
+    let weighted_ncounts = reconstruction
+        .particle_weighted_neighbor_counts
+        .as_deref()
+        .expect("weighted neighbor counts are required for the smoothing weights");
+    // The interpolator uses the particles inside the reconstruction domain, like the weighted neighbor counts
+    assert_eq!(
+        Some(weighted_ncounts.len()),
+        reconstruction.particle_densities.as_ref().map(Vec::len)
+    );
+
+    let vertex_weighted_num_neighbors = {
+        profile!("interpolate weighted neighbor counts");
+        interpolator.interpolate_scalar_quantity(weighted_ncounts, mesh_with_data.vertices(), true)
+    };
+
+    let offset = R::zero();
+    let normalization = R::from_float(postprocessing.mesh_smoothing_weights_normalization) - offset;
+
+    // Normalize number of neighbors
+    let smoothing_weights = vertex_weighted_num_neighbors
+        .par_iter()
+        .copied()
+        .map(|n| (n - offset).max(R::zero()))
+        .map(|n| (n / normalization).min(R::one()))
+        // Smooth-Step function
+        .map(|x| x.powi(5).times(6) - x.powi(4).times(15) + x.powi(3).times(10))
+        .collect::<Vec<_>>();
+
+    if postprocessing.output_mesh_smoothing_weights {
+        // Raw distance-weighted number of neighbors value per vertex (can be used to determine normalization value)
+        mesh_with_data
+            .point_attributes
+            .push(OwnedMeshAttribute::new(
+                "wnn".to_string(),
+                OwnedAttributeData::ScalarReal(vertex_weighted_num_neighbors.into()),
+            ));
+        // Final smoothing weights per vertex
+        mesh_with_data
+            .point_attributes
+            .push(OwnedMeshAttribute::new(
+                "sw".to_string(),
+                OwnedAttributeData::ScalarReal(smoothing_weights.clone().into()),
+            ));
+    }
+
+    smoothing_weights
+}
+
+/// Computes the vertex normals (SPH or area-weighted), smooths them if requested and adds them as attributes
+fn add_normals<R: Real>(
+    mesh_with_data: &mut PostprocessingMesh<'_, R>,
+    interpolator: Option<&SphInterpolator<R>>,
+    vertex_connectivity: Option<&VertexVertexConnectivity>,
+    postprocessing: &ReconstructionPostprocessingParameters,
+) {
+    profile!("compute normals");
+    info!("Post-processing: Computing surface normals...");
+
+    // Compute normals
+    let normals = if postprocessing.sph_normals {
+        info!("Using SPH interpolation to compute surface normals");
+
+        let sph_normals = interpolator
+            .expect("interpolator is required")
+            .interpolate_normals(mesh_with_data.vertices());
+        bytemuck::allocation::cast_vec::<Unit<Vector3<R>>, Vector3<R>>(sph_normals)
+    } else {
+        info!("Using area weighted triangle normals for surface normals");
+        profile!("mesh.par_vertex_normals");
+        let tri_normals = mesh_with_data.mesh.par_vertex_normals();
+
+        // Convert unit vectors to plain vectors
+        bytemuck::allocation::cast_vec::<Unit<Vector3<R>>, Vector3<R>>(tri_normals)
+    };
+
+    // Smooth normals
+    if let Some(smoothing_iters) = postprocessing.normals_smoothing_iters {
+        info!("Post-processing: Smoothing normals...");
+
+        // Only keep a copy of the raw normals if they are written out
+        let raw_normals = postprocessing.output_raw_normals.then(|| normals.clone());
+        let mut smoothed_normals = normals;
+        splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
+            &mut smoothed_normals,
+            vertex_connectivity.expect("vertex connectivity is required"),
+            smoothing_iters,
+        );
+
+        mesh_with_data
+            .point_attributes
+            .push(OwnedMeshAttribute::new(
+                "normals".to_string(),
+                OwnedAttributeData::Vector3Real(smoothed_normals.into()),
+            ));
+        if let Some(raw_normals) = raw_normals {
+            mesh_with_data
+                .point_attributes
+                .push(OwnedMeshAttribute::new(
+                    "raw_normals".to_string(),
+                    OwnedAttributeData::Vector3Real(raw_normals.into()),
+                ));
+        }
+    } else {
+        mesh_with_data
+            .point_attributes
+            .push(OwnedMeshAttribute::new(
+                "normals".to_string(),
+                OwnedAttributeData::Vector3Real(normals.into()),
+            ));
+    }
+}
+
+/// Interpolates the particle attributes with the given names to the mesh vertices and adds them as attributes
+fn interpolate_attributes<R: Real>(
+    mesh_with_data: &mut PostprocessingMesh<'_, R>,
+    attributes: &[MeshAttribute<'_, R>],
+    attribute_names: &[String],
+    interpolator: &SphInterpolator<R>,
+    particles_inside: Option<&[bool]>,
+) {
+    profile!("interpolate attributes");
+    info!("Post-processing: Interpolating attributes...");
+
+    for attribute in attributes
+        .iter()
+        .filter(|a| attribute_names.contains(&a.name))
+    {
+        info!("Interpolating attribute \"{}\"...", attribute.name);
+
+        let interpolated = match &attribute.data {
+            AttributeData::ScalarReal(values) => {
+                let filtered_values = filtered_quantity(values, particles_inside);
+                OwnedAttributeData::ScalarReal(
+                    interpolator
+                        .interpolate_scalar_quantity(
+                            &filtered_values,
+                            mesh_with_data.vertices(),
+                            true,
+                        )
+                        .into(),
+                )
+            }
+            AttributeData::Vector3Real(values) => {
+                let filtered_values = filtered_quantity(values, particles_inside);
+                OwnedAttributeData::Vector3Real(
+                    interpolator
+                        .interpolate_vector_quantity(
+                            &filtered_values,
+                            mesh_with_data.vertices(),
+                            true,
+                        )
+                        .into(),
+                )
+            }
+            _ => unimplemented!("Interpolation of this attribute type not implemented"),
+        };
+        mesh_with_data
+            .point_attributes
+            .push(OwnedMeshAttribute::new(
+                attribute.name.clone(),
+                interpolated,
+            ));
+    }
+}
+
+/// Converts the triangles of the mesh to quads where possible, discards the cell attributes
+fn convert_tris_to_quads<R: Real>(
+    mesh_with_data: PostprocessingMesh<'_, R>,
+    postprocessing: &ReconstructionPostprocessingParameters,
+) -> MeshWithData<R, MixedTriQuadMesh3d<R>> {
+    info!("Post-processing: Convert triangles to quads...");
+    let non_squareness_limit = R::from_float(postprocessing.quad_max_edge_diag_ratio);
+    let normal_angle_limit = R::from_float(postprocessing.quad_max_normal_angle.to_radians());
+    let max_interior_angle = R::from_float(postprocessing.quad_max_interior_angle.to_radians());
+
+    let tri_quad_mesh = splashsurf_lib::postprocessing::convert_tris_to_quads(
+        &mesh_with_data.mesh,
+        non_squareness_limit,
+        normal_angle_limit,
+        max_interior_angle,
+    );
+
+    let mut mesh_with_data = mesh_with_data;
+    // Remove any cell attributes if present (they would have to be interpolated/merged)
+    if !mesh_with_data.cell_attributes.is_empty() {
+        warn!(
+            "Post-processing: Cell attributes are not supported when converting triangle meshes to quad meshes. The following cell attribute(s) will be discarded: {}.",
+            mesh_with_data
+                .cell_attributes
+                .iter()
+                .map(|a| a.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    mesh_with_data.cell_attributes.clear();
+
+    mesh_with_data.with_mesh(tri_quad_mesh)
+}
+
+/// Checks the mesh for holes and/or non-manifold edges and vertices (as enabled), returns an error if problems were found
+fn check_mesh_consistency<I: Index, R: Real>(
+    mesh: &TriMesh3d<R>,
+    grid: &UniformCartesianCubeGrid3d<I, R>,
+    postprocessing: &ReconstructionPostprocessingParameters,
+) -> Result<(), anyhow::Error> {
+    let description = format!(
+        "Checked mesh for problems (holes: {}, non-manifold edges/vertices: {})",
+        postprocessing.check_mesh_closed, postprocessing.check_mesh_manifold
+    );
+    if let Err(err) = splashsurf_lib::marching_cubes::check_mesh_consistency(
+        grid,
+        mesh,
+        postprocessing.check_mesh_closed,
+        postprocessing.check_mesh_manifold,
+        postprocessing.check_mesh_debug,
+    ) {
+        error!("{description}, problems were found!");
+        error!("{}", err);
+        return Err(anyhow!("{}", err))
+            .context(format!("{description}, problems were found!"))
+            .context("Problem found with mesh");
+    }
+    info!("{description}, no problems were found.");
+    Ok(())
+}
+
+/// Checks that the triangle normals are oriented consistently with the vertex normals, returns an error if flipped triangles were found
+fn check_mesh_orientation<R: Real>(
+    mesh: &PostprocessingMesh<'_, R>,
+    postprocessing: &ReconstructionPostprocessingParameters,
+) -> Result<(), anyhow::Error> {
+    use splashsurf_lib::mesh::TriMesh3dExt;
+
+    let tri_normals = mesh
+        .mesh
+        .triangles
+        .par_iter()
+        .map(|ijk| mesh.mesh.tri_normal_ijk::<R>(ijk))
+        .collect::<Vec<_>>();
+    let vertex_face_map = mesh.vertex_cell_connectivity();
+    let vertex_normals = mesh.mesh.par_vertex_normals();
+
+    let mut flipped_faces = HashMap::new();
+    for i in 0..vertex_normals.len() {
+        let n1 = vertex_normals[i];
+        for &tri in vertex_face_map[i].iter() {
+            let n2 = tri_normals[tri];
+            let angle = n1.angle(&n2).to_f64().unwrap();
+            if angle > std::f64::consts::PI * 0.99 {
+                flipped_faces.insert(tri, (i, angle));
+            }
+        }
+    }
+
+    if !flipped_faces.is_empty() {
+        let mut error_strings = Vec::new();
+        error_strings.push(format!("Mesh is not consistently oriented. Found {} faces with normals flipped relative to adjacent vertices.", flipped_faces.len()));
+        if postprocessing.check_mesh_debug {
+            for (tri, (i, angle)) in flipped_faces.iter() {
+                error_strings.push(format!(
+                    "\tAngle between normals of face {} and vertex {} is {:.2}°",
+                    tri,
+                    i,
+                    angle.to_degrees()
+                ));
+            }
+        }
+        let err = error_strings.join("\n");
+        error!("Checked mesh orientation (flipped normals), problems were found!");
+        error!("{}", err);
+        return Err(anyhow!("{}", err))
+            .context("Checked mesh orientation (flipped normals), problems were found!")
+            .context("Problem found with mesh");
+    }
+
+    info!("Checked mesh orientation (flipped normals), no problems were found.");
+    Ok(())
 }
 
 /// Wrapper for the reconstruction pipeline: loads input file, runs reconstructions, stores output files
