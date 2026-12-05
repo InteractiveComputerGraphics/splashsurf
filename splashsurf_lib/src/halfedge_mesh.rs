@@ -508,9 +508,7 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
     /// Clean mesh of deleted elements (vertices, faces) for conversion into a triangle mesh (does not clean-up half-edges and their references), returns the vertex-vertex connectivity of the remaining vertices
     fn garbage_collection_for_trimesh(&mut self, keep_vertices: bool) -> VertexVertexConnectivity {
-        // Filter and update triangles
-        self.triangles =
-            par_filter_indexed(&self.triangles, |i| !self.removed_triangles.contains(&i));
+        let is_kept_triangle = |i: usize| !self.removed_triangles.contains(&i);
 
         let vertex_connectivity = if !keep_vertices {
             let is_kept = |i: usize| !self.removed_vertices.contains(&i);
@@ -527,16 +525,15 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             let vertex_connectivity =
                 self.flat_vertex_connectivity(&kept_vertices, |v| new_vertex_indices[v]);
 
-            // Update triangles
-            self.triangles.par_iter_mut().for_each(|tri| {
-                tri[0] = new_vertex_indices[tri[0]];
-                tri[1] = new_vertex_indices[tri[1]];
-                tri[2] = new_vertex_indices[tri[2]];
+            // Filter triangles and update their vertex indices
+            self.triangles = par_filter_map_indices(self.triangles.len(), is_kept_triangle, |i| {
+                self.triangles[i].map(|v| new_vertex_indices[v])
             });
 
             self.removed_vertices.clear();
             vertex_connectivity
         } else {
+            self.triangles = par_filter_indexed(&self.triangles, is_kept_triangle);
             let all_vertices = (0..self.vertex_half_edge_map.len()).collect::<Vec<_>>();
             self.flat_vertex_connectivity(&all_vertices, |v| v)
         };
