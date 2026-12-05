@@ -1,10 +1,10 @@
 //! Helper functions for the binary `.xyz` float coordinate format
 
+use crate::utils::try_cast_mut;
 use crate::{Real, RealConvert};
 use anyhow::Context;
 use nalgebra::Vector3;
 use rayon::prelude::*;
-use std::any::Any;
 use std::fs::File;
 use std::path::Path;
 
@@ -22,50 +22,20 @@ pub fn particles_from_xyz<R: Real, P: AsRef<Path>>(
     // Incomplete trailing data is ignored
     let num_particles = usize::try_from(file_len).context("XYZ file too large")? / PARTICLE_BYTES;
 
-    // The file is read directly into the memory of the returned vector. A zeroed `f32` buffer is used so that
+    // The file is read directly into the memory of the returned vector. A zeroed allocation is used so that
     // the memory is initialized without touching it (zeroed allocations are usually served by fresh pages).
-    let mut coords = vec![0.0f32; 3 * num_particles];
-    {
-        let bytes: &mut [u8] = f32_as_bytes_mut(&mut coords);
-        read_exact_at_parallel(&file, bytes).context("Unable to read XYZ file")?;
-    }
-    let particles = f32_coords_into_vectors(coords);
+    let mut particles = bytemuck::allocation::zeroed_vec::<Vector3<f32>>(num_particles);
+    read_exact_at_parallel(&file, bytemuck::cast_slice_mut(&mut particles))
+        .context("Unable to read XYZ file")?;
 
     // Avoid a conversion pass if the requested type is `f32`
-    let particles: Box<dyn Any> = Box::new(particles);
-    match particles.downcast::<Vec<Vector3<R>>>() {
-        Ok(particles) => Ok(*particles),
-        Err(particles) => {
-            let particles = particles
-                .downcast::<Vec<Vector3<f32>>>()
-                .expect("vector of f32 particles");
-            Ok(particles
-                .par_iter()
-                .map(|p| p.try_convert().unwrap())
-                .collect())
-        }
+    if let Some(particles) = try_cast_mut::<_, Vec<Vector3<R>>>(&mut particles) {
+        return Ok(std::mem::take(particles));
     }
-}
-
-/// Views a slice of `f32` values as bytes
-fn f32_as_bytes_mut(values: &mut [f32]) -> &mut [u8] {
-    // SAFETY: `f32` has no padding and every byte pattern is a valid `f32`, the length and lifetime are the same
-    unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), size_of_val(values)) }
-}
-
-/// Reinterprets a vector of consecutive x, y, z coordinates as a vector of points without copying
-fn f32_coords_into_vectors(coords: Vec<f32>) -> Vec<Vector3<f32>> {
-    assert_eq!(coords.len() % 3, 0);
-    assert_eq!(coords.capacity() % 3, 0);
-    const {
-        assert!(size_of::<Vector3<f32>>() == 3 * size_of::<f32>());
-        assert!(align_of::<Vector3<f32>>() == align_of::<f32>());
-    }
-    let mut coords = std::mem::ManuallyDrop::new(coords);
-    let (ptr, len, cap) = (coords.as_mut_ptr(), coords.len(), coords.capacity());
-    // SAFETY: `Vector3<f32>` is a `repr(C)` array of three `f32` values with the same alignment as `f32`, so the
-    // allocation has the same size and alignment for both element types and all values are initialized
-    unsafe { Vec::from_raw_parts(ptr.cast::<Vector3<f32>>(), len / 3, cap / 3) }
+    Ok(particles
+        .par_iter()
+        .map(|p| p.try_convert().unwrap())
+        .collect())
 }
 
 /// Fills the buffer with the beginning of the file, reading chunks of it in parallel where supported
