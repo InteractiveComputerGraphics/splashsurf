@@ -274,13 +274,39 @@ impl<R: Real> PointCloud3d<R> {
 /// The neighbor lists of all vertices are stored contiguously in a single flat array (instead of a
 /// separate `Vec` per vertex, which is costly to create and to free for large meshes). The neighbors
 /// of vertex `i` are `neighbors[offsets[i]..offsets[i + 1]]`. The particle neighborhood lists
-/// [`FlatNeighborhoodList`](crate::neighborhood_search::FlatNeighborhoodList) use the same layout and accessors.
+/// [`FlatNeighborhoodList`](crate::neighborhood_search::FlatNeighborhoodList) use the same layout and
+/// accessors (with `usize` neighbor indices).
+///
+/// The neighbor indices are stored as `u32` (half the memory and memory traffic of `usize`, e.g. in the
+/// mesh smoothing), therefore the connectivity can only be built for meshes with at most
+/// [`MAX_CONNECTIVITY_VERTICES`] vertices (about 4.29 billion, the same limit as for the
+/// [`HalfEdgeTriMesh`](crate::halfedge_mesh::HalfEdgeTriMesh)). The offsets are stored as `usize`, so
+/// the total number of neighbors is not limited.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VertexVertexConnectivity {
     /// Offsets of the neighbor lists of all vertices (one more entry than the number of vertices)
     offsets: Vec<usize>,
     /// Neighbor lists of all vertices
-    neighbors: Vec<usize>,
+    neighbors: Vec<u32>,
+}
+
+/// Maximum number of vertices of a mesh for a [`VertexVertexConnectivity`] (its neighbor indices are stored as `u32`)
+pub const MAX_CONNECTIVITY_VERTICES: usize = u32::MAX as usize;
+
+/// Converts a vertex index to the neighbor index type of [`VertexVertexConnectivity`], panics if it does not fit
+#[inline(always)]
+fn connectivity_index(v: usize) -> u32 {
+    u32::try_from(v).expect(
+        "vertex index does not fit into the u32 neighbor indices of the vertex-vertex connectivity",
+    )
+}
+
+/// Panics if a mesh with the given number of vertices is too large for a [`VertexVertexConnectivity`]
+fn assert_connectivity_vertex_count(num_vertices: usize) {
+    assert!(
+        num_vertices <= MAX_CONNECTIVITY_VERTICES,
+        "the mesh has too many vertices ({num_vertices}) for a vertex-vertex connectivity (at most {MAX_CONNECTIVITY_VERTICES}, the neighbor indices are stored as u32)"
+    );
 }
 
 impl Default for VertexVertexConnectivity {
@@ -297,7 +323,7 @@ impl VertexVertexConnectivity {
     ///
     /// The offsets have to start with zero, be non-decreasing and end with the length of `neighbors`.
     /// Panics if this is not the case.
-    pub fn from_offsets_and_neighbors(offsets: Vec<usize>, neighbors: Vec<usize>) -> Self {
+    pub fn from_offsets_and_neighbors(offsets: Vec<usize>, neighbors: Vec<u32>) -> Self {
         assert_eq!(offsets.first(), Some(&0), "offsets have to start with zero");
         assert_eq!(
             offsets.last(),
@@ -323,13 +349,13 @@ impl VertexVertexConnectivity {
 
     /// Returns the neighbor vertices of the given vertex
     #[inline(always)]
-    pub fn neighbors(&self, vertex: usize) -> &[usize] {
+    pub fn neighbors(&self, vertex: usize) -> &[u32] {
         &self.neighbors[self.offsets[vertex]..self.offsets[vertex + 1]]
     }
 
     /// Returns the neighbor vertices of the given vertex or `None` if the vertex index is out of bounds
     #[inline]
-    pub fn get_neighbors(&self, vertex: usize) -> Option<&[usize]> {
+    pub fn get_neighbors(&self, vertex: usize) -> Option<&[u32]> {
         let start = *self.offsets.get(vertex)?;
         let end = *self.offsets.get(vertex + 1)?;
         Some(&self.neighbors[start..end])
@@ -349,27 +375,29 @@ impl VertexVertexConnectivity {
     }
 
     /// Returns the flat storage of the neighbor lists of all vertices
-    pub fn flat_neighbors(&self) -> &[usize] {
+    pub fn flat_neighbors(&self) -> &[u32] {
         &self.neighbors
     }
 
     /// Converts the connectivity into a separate `Vec` of neighbors per vertex
     pub fn to_vec_vec(&self) -> Vec<Vec<usize>> {
-        self.iter().map(|n| n.to_vec()).collect()
+        self.iter()
+            .map(|n| n.iter().map(|&j| j as usize).collect())
+            .collect()
     }
 
     /// Returns the offsets and the flat storage of the neighbor lists without copying (see [`Self::offsets`] and [`Self::flat_neighbors`])
-    pub fn into_offsets_and_neighbors(self) -> (Vec<usize>, Vec<usize>) {
+    pub fn into_offsets_and_neighbors(self) -> (Vec<usize>, Vec<u32>) {
         (self.offsets, self.neighbors)
     }
 }
 
 impl std::ops::Index<usize> for VertexVertexConnectivity {
-    type Output = [usize];
+    type Output = [u32];
 
     /// Returns the neighbor vertices of the given vertex (see [`VertexVertexConnectivity::neighbors`])
     #[inline(always)]
-    fn index(&self, vertex: usize) -> &[usize] {
+    fn index(&self, vertex: usize) -> &[u32] {
         self.neighbors(vertex)
     }
 }
@@ -378,11 +406,11 @@ impl std::ops::Index<usize> for VertexVertexConnectivity {
 #[derive(Clone, Debug)]
 pub struct VertexVertexConnectivityIter<'a> {
     offsets: std::slice::Windows<'a, usize>,
-    neighbors: &'a [usize],
+    neighbors: &'a [u32],
 }
 
 impl<'a> Iterator for VertexVertexConnectivityIter<'a> {
-    type Item = &'a [usize];
+    type Item = &'a [u32];
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -409,7 +437,7 @@ impl ExactSizeIterator for VertexVertexConnectivityIter<'_> {}
 impl std::iter::FusedIterator for VertexVertexConnectivityIter<'_> {}
 
 impl<'a> IntoIterator for &'a VertexVertexConnectivity {
-    type Item = &'a [usize];
+    type Item = &'a [u32];
     type IntoIter = VertexVertexConnectivityIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -419,6 +447,8 @@ impl<'a> IntoIterator for &'a VertexVertexConnectivity {
 
 impl From<Vec<Vec<usize>>> for VertexVertexConnectivity {
     /// Converts separate neighbor lists per vertex into the flat representation (copies the lists)
+    ///
+    /// Panics if a neighbor index does not fit into `u32`.
     fn from(lists: Vec<Vec<usize>>) -> Self {
         Self::from(lists.as_slice())
     }
@@ -426,12 +456,16 @@ impl From<Vec<Vec<usize>>> for VertexVertexConnectivity {
 
 impl<L: AsRef<[usize]>> FromIterator<L> for VertexVertexConnectivity {
     /// Collects neighbor lists of consecutive vertices into the flat representation
+    ///
+    /// Panics if a neighbor index does not fit into `u32`.
     fn from_iter<T: IntoIterator<Item = L>>(lists: T) -> Self {
         let lists = lists.into_iter();
         let mut connectivity = Self::default();
         connectivity.offsets.reserve(lists.size_hint().0);
         for list in lists {
-            connectivity.neighbors.extend_from_slice(list.as_ref());
+            connectivity
+                .neighbors
+                .extend(list.as_ref().iter().map(|&j| connectivity_index(j)));
             connectivity.offsets.push(connectivity.neighbors.len());
         }
         connectivity
@@ -440,6 +474,8 @@ impl<L: AsRef<[usize]>> FromIterator<L> for VertexVertexConnectivity {
 
 impl From<&[Vec<usize>]> for VertexVertexConnectivity {
     /// Converts separate neighbor lists per vertex into the flat representation
+    ///
+    /// Panics if a neighbor index does not fit into `u32`.
     fn from(lists: &[Vec<usize>]) -> Self {
         let mut offsets = Vec::with_capacity(lists.len() + 1);
         offsets.push(0);
@@ -450,7 +486,7 @@ impl From<&[Vec<usize>]> for VertexVertexConnectivity {
         }
         let mut neighbors = Vec::with_capacity(n);
         for list in lists {
-            neighbors.extend_from_slice(list);
+            neighbors.extend(list.iter().map(|&j| connectivity_index(j)));
         }
         Self { offsets, neighbors }
     }
@@ -461,6 +497,7 @@ fn sequential_vertex_vertex_connectivity<C: CellConnectivity>(
     num_vertices: usize,
     cells: &[C],
 ) -> VertexVertexConnectivity {
+    assert_connectivity_vertex_count(num_vertices);
     let mut connectivity_map: Vec<Vec<usize>> = vec![Vec::with_capacity(4); num_vertices];
     for cell in cells {
         for &i in cell.vertices() {
@@ -1110,16 +1147,21 @@ impl<R: Real> TriMesh3d<R> {
     /// Parallel implementation of [`Mesh3d::vertex_vertex_connectivity`], the neighbors of each vertex are
     /// in the order of their first occurrence in its adjacent triangles (in the order of the triangle indices)
     fn par_vertex_vertex_connectivity(&self) -> Option<VertexVertexConnectivity> {
-        let (offsets, adjacent_triangles) = self.par_vertex_adjacent_triangles()?;
         let num_vertices = self.vertices.len();
+        assert_connectivity_vertex_count(num_vertices);
+        let (offsets, adjacent_triangles) = self.par_vertex_adjacent_triangles()?;
 
         // Writes the neighbors of a vertex into the output (that has space for two neighbors per adjacent
         // triangle) and returns their number
-        let write_neighbors = |v: usize, out: &mut [usize]| -> usize {
+        let write_neighbors = |v: usize, out: &mut [u32]| -> usize {
             let mut len = 0;
             for &t in &adjacent_triangles[offsets[v]..offsets[v + 1]] {
                 for &j in &self.triangles[t as usize] {
-                    if j != v && !out[..len].contains(&j) {
+                    // Lossless: all vertex indices are smaller than the number of vertices (the adjacent
+                    // triangles were counted per vertex index), which fits into `u32` (checked above)
+                    let j = j as u32;
+                    // A plain loop instead of `contains`, which was slower for these short `u32` lists
+                    if j as usize != v && !out[..len].iter().any(|&n| n == j) {
                         out[len] = j;
                         len += 1;
                     }

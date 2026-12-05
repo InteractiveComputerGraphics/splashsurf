@@ -128,14 +128,14 @@ fn test_vertex_vertex_connectivity_conversions() {
     assert!(connectivity[1].is_empty());
     let mut collected = Vec::new();
     for neighbors in &connectivity {
-        collected.push(neighbors.to_vec());
+        collected.push(neighbors.iter().map(|&j| j as usize).collect::<Vec<_>>());
     }
     assert_eq!(collected, lists);
     assert_eq!(
         connectivity
             .iter()
             .rev()
-            .map(<[usize]>::len)
+            .map(<[u32]>::len)
             .collect::<Vec<_>>(),
         vec![1, 0, 2]
     );
@@ -148,6 +148,12 @@ fn test_vertex_vertex_connectivity_conversions() {
     let (offsets, neighbors) = connectivity.into_offsets_and_neighbors();
     assert_eq!(offsets, vec![0, 2, 2, 3]);
     assert_eq!(neighbors, vec![1, 2, 0]);
+}
+
+#[test]
+#[should_panic(expected = "does not fit into the u32 neighbor indices")]
+fn test_vertex_vertex_connectivity_index_too_large() {
+    let _ = VertexVertexConnectivity::from(vec![vec![u32::MAX as usize + 1]]);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use crate::mesh::{Mesh3d, TriMesh3d, TriMesh3dExt, VertexVertexConnectivity};
 use crate::utils::{
     UnsafeSlice, exclusive_prefix_sum, par_compacted_indices, par_filter_indexed,
-    par_filter_map_indices, par_offsets_from_lengths,
+    par_filter_map_indices, par_for_each_range_mut, par_offsets_from_lengths,
 };
 use crate::{Real, profile};
 use nalgebra::{Scalar, Vector3};
@@ -557,20 +557,14 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         });
         let n = offsets[vertices.len()];
 
-        let mut neighbors = vec![0; n];
-        {
-            let neighbors = UnsafeSlice::new(&mut neighbors);
-            vertices.par_iter().enumerate().for_each(|(i, &v)| {
-                for (j, &he) in vertex_map.get(v).iter().enumerate() {
-                    // SAFETY: the ranges `offsets[i]..offsets[i + 1]` of the vertices are disjoint
-                    // and within bounds (prefix sum of the lengths of the lists)
-                    unsafe {
-                        *neighbors.get_mut_unchecked(offsets[i] + j) =
-                            new_vertex_index(half_edges[he as usize].to as usize);
-                    }
-                }
-            });
-        }
+        let mut neighbors = vec![0_u32; n];
+        par_for_each_range_mut(&mut neighbors, &offsets, |i, out| {
+            for (neighbor, &he) in out.iter_mut().zip(vertex_map.get(vertices[i])) {
+                // Lossless: the new vertex indices are at most the old ones, which fit into `u32`
+                // like all indices of the half-edge mesh
+                *neighbor = new_vertex_index(half_edges[he as usize].to as usize) as u32;
+            }
+        });
 
         VertexVertexConnectivity::from_offsets_and_neighbors(offsets, neighbors)
     }

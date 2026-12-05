@@ -60,8 +60,8 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
                 // Compute mean position of neighboring vertices
                 let neighbors = vertex_connectivity.neighbors(i);
                 let mut vertex_sum = Vector3::zeros();
-                for j in neighbors.iter() {
-                    vertex_sum += vertex_buffer[*j];
+                for &j in neighbors {
+                    vertex_sum += vertex_buffer[j as usize];
                 }
                 if !neighbors.is_empty() {
                     let n = R::from_usize(neighbors.len()).unwrap();
@@ -111,8 +111,8 @@ pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
             .enumerate()
             .for_each(|(i, normal_i)| {
                 *normal_i = Vector3::zeros();
-                for j in vertex_connectivity.neighbors(i).iter().copied() {
-                    let normal_j = normals_old[j];
+                for &j in vertex_connectivity.neighbors(i) {
+                    let normal_j = normals_old[j as usize];
                     *normal_i += normal_j;
                 }
                 // Sums of zero length stay zero instead of becoming NaN
@@ -1508,7 +1508,7 @@ mod tests {
         assert_eq!(connectivity.len(), mesh.vertices.len());
         let mut expected = vec![Vec::new(); mesh.vertices.len()];
         for &(a, b) in edges.keys() {
-            expected[a].push(b);
+            expected[a].push(b as u32);
         }
         for (v, expected) in expected.iter_mut().enumerate() {
             let mut neighbors = connectivity.neighbors(v).to_vec();
