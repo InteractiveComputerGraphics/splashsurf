@@ -294,7 +294,7 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
                     .get_or_insert_with(|| grid_point_coordinates(grid, &nearest_grid_point));
                 // Lists of the candidates of the blocks (grouped by the eight phases)
                 if let Some((sorted_candidates, phases)) =
-                    sort_candidates_into_blocks(&candidates, grid_point_coords, &blocks)
+                    sort_candidates_into_blocks(candidates, grid_point_coords, &blocks)
                 {
                     profile!("parallel collapses");
                     let (size, margin) = (blocks.block_size, blocks.margin);

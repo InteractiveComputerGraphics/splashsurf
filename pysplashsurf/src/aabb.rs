@@ -47,7 +47,7 @@ impl PyAabb3d {
 impl PyAabb3d {
     /// Constructs an AABB with the given min and max coordinates
     #[staticmethod]
-    pub fn from_min_max<'py>(min: [f64; 3], max: [f64; 3]) -> Self {
+    pub fn from_min_max(min: [f64; 3], max: [f64; 3]) -> Self {
         Self {
             min: Vector3::from(min),
             max: Vector3::from(max),

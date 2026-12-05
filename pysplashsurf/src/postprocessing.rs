@@ -111,7 +111,7 @@ pub fn laplacian_smoothing_parallel<'py>(
     let py = mesh.py();
 
     // Try to extract the triangle mesh;
-    let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
+    let mesh = get_triangle_mesh_generic(mesh).ok_or_else(pyerr_only_triangle_mesh)?;
     let mut mesh = mesh.borrow_mut(py);
     let connectivity = &vertex_connectivity.borrow().connectivity;
 
@@ -280,7 +280,7 @@ pub fn marching_cubes_cleanup<'py>(
     let max_rel_snap_dist_f32 = max_rel_snap_dist.map(|d| d as f32);
 
     // Try to extract the triangle mesh;
-    let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
+    let mesh = get_triangle_mesh_generic(mesh).ok_or_else(pyerr_only_triangle_mesh)?;
     let mut mesh = mesh.borrow_mut(py);
 
     let connectivity = if let (Some(grid), Some(mesh)) = (grid.as_f32(), mesh.as_f32_mut()) {

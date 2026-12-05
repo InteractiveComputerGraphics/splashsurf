@@ -499,7 +499,7 @@ impl PyMeshWithData {
         })
     }
 
-    pub fn try_from_mesh_with_data<'py, R: Real + Element, M: Mesh3d<R> + 'static>(
+    pub fn try_from_mesh_with_data<R: Real + Element, M: Mesh3d<R> + 'static>(
         py: Python<'_>,
         mesh_with_data: MeshWithData<R, M>,
     ) -> PyResult<Self> {
@@ -524,7 +524,7 @@ impl PyMeshWithData {
             Err(utils::pyerr_only_tri_and_tri_quad_mesh())
         }?;
 
-        fn try_convert_attribute_vec<'a, In: Real + Element, Out: Real + Element>(
+        fn try_convert_attribute_vec<In: Real + Element, Out: Real + Element>(
             py: Python<'_>,
             attributes: &mut Vec<OwnedMeshAttribute<In>>,
             dest: &mut Vec<Py<PyMeshAttribute>>,
@@ -545,7 +545,7 @@ impl PyMeshWithData {
                     })
                     .collect::<Vec<Py<PyMeshAttribute>>>()
             })
-            .and_then(|a| Some(*dest = a))
+            .map(|a| *dest = a)
         }
 
         if std::any::TypeId::of::<R>() == std::any::TypeId::of::<f32>() {

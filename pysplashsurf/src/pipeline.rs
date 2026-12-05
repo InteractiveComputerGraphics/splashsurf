@@ -301,7 +301,7 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
             attr_views.push(AttributePyView::FloatVec3(value.readonly()));
             attr_names.push(key_str);
         } else {
-            println!("Failed to cast attribute {} to valid type", &key_str);
+            println!("Failed to cast attribute {} to valid type", key_str);
         }
     }
 
@@ -312,14 +312,14 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
         .map(|(name, view)| -> Result<MeshAttribute<R>, anyhow::Error> {
             let data = match view {
                 AttributePyView::U64(view) => {
-                    AttributeData::ScalarU64(Cow::Borrowed(view.as_slice()?.into()))
+                    AttributeData::ScalarU64(Cow::Borrowed(view.as_slice()?))
                 }
                 AttributePyView::Float(view) => {
-                    AttributeData::ScalarReal(Cow::Borrowed(view.as_slice()?.into()))
+                    AttributeData::ScalarReal(Cow::Borrowed(view.as_slice()?))
                 }
                 AttributePyView::FloatVec3(view) => {
                     let vec3_slice: &[Vector3<R>] = bytemuck::cast_slice(view.as_slice()?);
-                    AttributeData::Vector3Real(Cow::Borrowed(vec3_slice.into()))
+                    AttributeData::Vector3Real(Cow::Borrowed(vec3_slice))
                 }
             };
             Ok(MeshAttribute::new(name, data))
@@ -333,7 +333,7 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
     splashsurf::reconstruct::reconstruction_pipeline(
         particle_positions,
         &attributes,
-        &parameters,
+        parameters,
         &postprocessing_args,
     )
 }

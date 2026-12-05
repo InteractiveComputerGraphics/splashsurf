@@ -45,7 +45,7 @@ pub fn check_mesh_consistency<'py>(
     let py = mesh.py();
 
     // Try to extract the triangle mesh;
-    let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(utils::pyerr_only_triangle_mesh)?;
+    let mesh = get_triangle_mesh_generic(mesh).ok_or_else(utils::pyerr_only_triangle_mesh)?;
     let mesh = mesh.borrow(py);
 
     if let (Some(grid), Some(mesh)) = (grid.as_f32(), mesh.as_f32()) {
