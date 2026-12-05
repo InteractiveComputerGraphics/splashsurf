@@ -32,12 +32,19 @@ def marching_cubes_calls(dtype):
     print("# of vertices before:", verts_before)
 
     mesh_with_data = pysplashsurf.MeshWithData(mesh)
-    pysplashsurf.marching_cubes_cleanup(mesh_with_data, reconstruction.grid)
+    connectivity = pysplashsurf.marching_cubes_cleanup(
+        mesh_with_data, reconstruction.grid
+    )
 
     mesh = mesh_with_data.mesh
     verts_after = len(mesh.vertices)
     print("# of vertices after:", verts_after)
     assert verts_after < verts_before
+
+    # The cleanup returns the vertex-vertex connectivity of the simplified mesh
+    neighbors = connectivity.copy_connectivity()
+    assert len(neighbors) == verts_after
+    assert all(len(n) > 0 for n in neighbors)
 
 
 def test_marching_cubes_calls_f32():
