@@ -581,6 +581,11 @@ fn for_each_candidate_range(
     slot: usize,
     mut visit: impl FnMut(usize, usize),
 ) {
+    // The cell ranges (and the buffers of the SIMD implementations sized by them) are only consistent for cells of the grid
+    assert!(
+        ci < nx && cj < ny && ck < nz,
+        "cell of the particle has to be in the grid"
+    );
     let flat_cell = |i: usize, j: usize, k: usize| (i * ny + j) * nz + k;
     let k_lo = ck.saturating_sub(1);
     let k_hi = (ck + 1).min(nz - 1);
@@ -838,7 +843,7 @@ const SORTED_POSITIONS_PADDING: usize = 8;
 /// The cell starts have to be non-decreasing and at most the number of particles, so that the ranges of
 /// different cells are disjoint ranges of the sorted positions. Then the candidates of a particle fit into
 /// a buffer for all candidates and every vector load starts within the sorted positions (which are padded
-/// for full vectors). The slots of the particles in their own cells are checked by [`for_each_candidate_range`].
+/// for full vectors). The cells of the particles and their slots in these cells are checked by [`for_each_candidate_range`].
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
 fn assert_dense_grid_ranges(
     [nx, ny, nz]: [usize; 3],
@@ -914,7 +919,6 @@ fn collect_squared_distances_dense_grid_neon(
     use core::arch::aarch64::*;
 
     const LANES: usize = 4;
-    let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
     const { assert!(SORTED_POSITIONS_PADDING >= LANES) };
     assert_dense_grid_ranges(
         [nx, ny, nz],
@@ -970,20 +974,16 @@ fn collect_squared_distances_dense_grid_neon(
             continue;
         }
 
-        let [ci, cj, ck] = particle_cells[particle_i];
-        let i_range = ci.saturating_sub(1)..=(ci + 1).min(nx - 1);
-        let j_range = cj.saturating_sub(1)..=(cj + 1).min(ny - 1);
-        let k_lo = ck.saturating_sub(1);
-        let k_hi = (ck + 1).min(nz - 1);
-
-        // Make sure that the buffer can hold all candidates of the adjacent cells plus one vector
+        // Make sure that the buffer can hold all candidates of the particle plus one vector (the
+        // vector stores below write at most one vector past the candidates of a range)
         let mut num_candidates = 0;
-        for i in i_range.clone() {
-            for j in j_range.clone() {
-                num_candidates +=
-                    cell_start[flat_cell([i, j, k_hi]) + 1] - cell_start[flat_cell([i, j, k_lo])];
-            }
-        }
+        for_each_candidate_range(
+            [nx, ny, nz],
+            cell_start,
+            particle_cells[particle_i],
+            particle_slots[particle_i],
+            |begin, end| num_candidates += end - begin,
+        );
         // SAFETY: The first `n` entries were written for the previous particles
         unsafe { squared_distances.set_len(n) };
         squared_distances.reserve(num_candidates + LANES);
@@ -1064,7 +1064,6 @@ fn collect_squared_distances_dense_grid_avx2(
     use core::arch::x86_64::*;
 
     const LANES: usize = 8;
-    let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
     const { assert!(SORTED_POSITIONS_PADDING >= LANES) };
     assert_dense_grid_ranges(
         [nx, ny, nz],
@@ -1137,20 +1136,16 @@ fn collect_squared_distances_dense_grid_avx2(
             continue;
         }
 
-        let [ci, cj, ck] = particle_cells[particle_i];
-        let i_range = ci.saturating_sub(1)..=(ci + 1).min(nx - 1);
-        let j_range = cj.saturating_sub(1)..=(cj + 1).min(ny - 1);
-        let k_lo = ck.saturating_sub(1);
-        let k_hi = (ck + 1).min(nz - 1);
-
-        // Make sure that the buffer can hold all candidates of the adjacent cells plus one vector
+        // Make sure that the buffer can hold all candidates of the particle plus one vector (the
+        // vector stores below write at most one vector past the candidates of a range)
         let mut num_candidates = 0;
-        for i in i_range.clone() {
-            for j in j_range.clone() {
-                num_candidates +=
-                    cell_start[flat_cell([i, j, k_hi]) + 1] - cell_start[flat_cell([i, j, k_lo])];
-            }
-        }
+        for_each_candidate_range(
+            [nx, ny, nz],
+            cell_start,
+            particle_cells[particle_i],
+            particle_slots[particle_i],
+            |begin, end| num_candidates += end - begin,
+        );
         // SAFETY: The first `n` entries were written for the previous particles
         unsafe { squared_distances.set_len(n) };
         squared_distances.reserve(num_candidates + LANES);
@@ -1264,7 +1259,7 @@ pub fn neighborhood_search_spatial_hashing_parallel<I: Index, R: Real>(
 
                 let neighborhood_test =
                     |pos_i: Vector3<R>, particle_j: usize, local_buffer: &mut Vec<usize>| {
-                        let pos_j = unsafe { *particle_positions.get_unchecked(particle_j) };
+                        let pos_j = particle_positions[particle_j];
 
                         // TODO: We might not be able to guarantee that this is symmetric.
                         //  Therefore, it might be possible that only one side of some neighborhood relationships gets detected.
@@ -1277,7 +1272,7 @@ pub fn neighborhood_search_spatial_hashing_parallel<I: Index, R: Real>(
 
                 // Iterate over all particles of the current cell
                 for (i, particle_i) in cell_k_particles.iter().copied().enumerate() {
-                    let pos_i = unsafe { *particle_positions.get_unchecked(particle_i) };
+                    let pos_i = particle_positions[particle_i];
 
                     // Check for neighborhood with particles of all adjacent cells
                     // Transitive neighborhood relationship is not handled explicitly.
@@ -1308,6 +1303,7 @@ pub fn neighborhood_search_spatial_hashing_parallel<I: Index, R: Real>(
                         });
 
                     if !local_buffer.is_empty() {
+                        assert!(particle_i < neighborhood_list_mut_ptr.len());
                         // Get mutable reference to the neighborhood list of `particle_i`
                         // SAFETY: This is sound because
                         //  1. Here, we only write to neighborhood lists of particles in the current cell `cell_k`.

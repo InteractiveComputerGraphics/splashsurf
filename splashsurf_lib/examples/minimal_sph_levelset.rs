@@ -280,22 +280,21 @@ fn reconstruct() -> Result<(), anyhow::Error> {
     };
 
     let n_grid_points = grid.points_per_dim().iter().product::<I>() as usize;
-    let mut function_values = vec![0.0; n_grid_points];
-    let mut function_values_vol_frac = vec![0.0; n_grid_points];
+    // There is no atomic f32, so the values are accumulated in the bit representations of `AtomicU32`
+    // (the zero bit pattern is 0.0)
+    let new_atomic_values = || {
+        (0..n_grid_points)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+    };
+    let atomic_function_values = new_atomic_values();
+    let atomic_function_values_vol_frac = new_atomic_values();
     {
         profile!("evaluate_levelset_function");
 
         {
-            // There is no atomic f32, so we have to rely on u32 and convert the bit-representations
-            let function_values = unsafe {
-                std::mem::transmute::<&mut [f32], &[AtomicU32]>(function_values.as_mut_slice())
-            };
-
-            let function_values_vol_frac = unsafe {
-                std::mem::transmute::<&mut [f32], &[AtomicU32]>(
-                    function_values_vol_frac.as_mut_slice(),
-                )
-            };
+            let function_values = &atomic_function_values;
+            let function_values_vol_frac = &atomic_function_values_vol_frac;
 
             particles
                 .par_iter()
@@ -364,6 +363,14 @@ fn reconstruct() -> Result<(), anyhow::Error> {
                 });
         }
     };
+    let into_f32_values = |values: Vec<AtomicU32>| {
+        values
+            .into_iter()
+            .map(|v| f32::from_bits(v.into_inner()))
+            .collect::<Vec<_>>()
+    };
+    let function_values = into_f32_values(atomic_function_values);
+    let function_values_vol_frac = into_f32_values(atomic_function_values_vol_frac);
 
     if args.output_levelset {
         profile!("output_levelset");

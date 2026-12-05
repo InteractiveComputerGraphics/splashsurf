@@ -473,13 +473,22 @@ fn decomposition_dense<
             .expect("flat subdomain index has to fit into usize")
     };
 
+    /// Range of the particle list of a subdomain that is written by a chunk
+    struct WriteRange {
+        /// Flat index of the subdomain
+        subdomain: usize,
+        /// Next write offset of the chunk in the particle list of the subdomain
+        next: u32,
+        /// End (exclusive) of the write range of the chunk
+        end: u32,
+    }
+
     /// Subdomains of the particles of a chunk
     struct ChunkSubdomains {
-        /// Number of particles per subdomain, later the next write offset of the chunk per subdomain
+        /// Number of particles per subdomain, later the position of the write range of each subdomain
         counters: Vec<u32>,
-        /// Flat indices of the subdomains with particles of this chunk (sorted), the number of
-        /// their particles in this chunk and the first write offset of the chunk
-        subdomains: Vec<(usize, u32, u32)>,
+        /// Write ranges of the subdomains with particles of this chunk (sorted by subdomain)
+        ranges: Vec<WriteRange>,
     }
 
     // Count the particles of each chunk per subdomain
@@ -489,7 +498,7 @@ fn decomposition_dense<
             .par_chunks(chunk_size)
             .map(|particle_chunk| {
                 let mut counters = vec![0_u32; num_subdomains];
-                let mut subdomains = Vec::new();
+                let mut ranges = Vec::new();
                 let mut classifier = C::new();
                 for particle in particle_chunk {
                     classifier.classify_particle(
@@ -500,19 +509,17 @@ fn decomposition_dense<
                     for i in 0..classifier.len() {
                         let subdomain = flat_index(classifier.get(i));
                         if counters[subdomain] == 0 {
-                            subdomains.push((subdomain, 0, 0));
+                            ranges.push(WriteRange {
+                                subdomain,
+                                next: 0,
+                                end: 0,
+                            });
                         }
                         counters[subdomain] += 1;
                     }
                 }
-                subdomains.sort_unstable();
-                for (subdomain, count, _) in subdomains.iter_mut() {
-                    *count = counters[*subdomain];
-                }
-                ChunkSubdomains {
-                    counters,
-                    subdomains,
-                }
+                ranges.sort_unstable_by_key(|range| range.subdomain);
+                ChunkSubdomains { counters, ranges }
             })
             .collect()
     };
@@ -528,7 +535,7 @@ fn decomposition_dense<
 
         let mut non_empty = chunks
             .iter()
-            .flat_map(|chunk| chunk.subdomains.iter().map(|&(subdomain, _, _)| subdomain))
+            .flat_map(|chunk| chunk.ranges.iter().map(|range| range.subdomain))
             .collect::<Vec<_>>();
         non_empty.sort_unstable();
         non_empty.dedup();
@@ -538,14 +545,17 @@ fn decomposition_dense<
             subdomain_positions[subdomain] = position as u32;
         }
 
-        // Offsets of the chunks in the particle lists of the subdomains (in chunk order)
+        // Write ranges of the chunks in the particle lists of the subdomains (in chunk order)
         let mut subdomain_counts = vec![0_u32; non_empty.len()];
         for chunk in chunks.iter_mut() {
-            for (subdomain, count, start) in chunk.subdomains.iter_mut() {
-                let total = &mut subdomain_counts[subdomain_positions[*subdomain] as usize];
-                *start = *total;
-                chunk.counters[*subdomain] = *total;
-                *total += *count;
+            for (position, range) in chunk.ranges.iter_mut().enumerate() {
+                let count = chunk.counters[range.subdomain];
+                let total = &mut subdomain_counts[subdomain_positions[range.subdomain] as usize];
+                range.next = *total;
+                range.end = *total + count;
+                *total = range.end;
+                // From now on, the counter of a subdomain is the position of its write range
+                chunk.counters[range.subdomain] = position as u32;
             }
         }
 
@@ -581,7 +591,10 @@ fn decomposition_dense<
             .zip(chunks.par_iter_mut())
             .enumerate()
             .for_each(|(chunk_idx, (particle_chunk, chunk))| {
-                let offsets = &mut chunk.counters;
+                let ChunkSubdomains {
+                    counters: range_positions,
+                    ranges,
+                } = chunk;
                 let mut classifier = C::new();
                 for (i, particle) in particle_chunk.iter().enumerate() {
                     let particle_idx = chunk_idx * chunk_size + i;
@@ -592,26 +605,28 @@ fn decomposition_dense<
                     );
                     for i in 0..classifier.len() {
                         let subdomain = flat_index(classifier.get(i));
+                        let range = &mut ranges[range_positions[subdomain] as usize];
+                        // The particle has to be classified like in the counting pass above
+                        assert!(
+                            range.subdomain == subdomain && range.next < range.end,
+                            "classification of particles is not deterministic"
+                        );
                         let output = &outputs[subdomain_positions[subdomain] as usize];
-                        let offset = offsets[subdomain] as usize;
-                        assert!(offset < output.len());
-                        // SAFETY: The offset is in bounds. The classification is deterministic (required by
-                        // the unsafe trait `ParticleToSubdomainClassifier`), so this chunk writes exactly the
-                        // range of each subdomain that it counted above, which is disjoint to the ranges of
-                        // all other chunks (also checked below).
-                        unsafe { output.get_mut_unchecked(offset) }.write(particle_idx);
-                        offsets[subdomain] += 1;
+                        assert!(range.end as usize <= output.len());
+                        // SAFETY: The offset is in the write range of this chunk (checked above), which is
+                        // in bounds and disjoint to the write ranges of all other chunks (consecutive
+                        // ranges of the particle list of the subdomain)
+                        unsafe { output.get_mut_unchecked(range.next as usize) }
+                            .write(particle_idx);
+                        range.next += 1;
                     }
                 }
-                // Every chunk has to write exactly its counted range of each subdomain, so that each
-                // element is written exactly once
-                for &(subdomain, count, start) in chunk.subdomains.iter() {
-                    assert_eq!(
-                        offsets[subdomain],
-                        start + count,
-                        "classification of particles is not deterministic"
-                    );
-                }
+                // Every chunk has to fill its write ranges completely, so that each element is written
+                // exactly once
+                assert!(
+                    ranges.iter().all(|range| range.next == range.end),
+                    "classification of particles is not deterministic"
+                );
             });
     }
 
@@ -2917,13 +2932,11 @@ pub(crate) mod subdomain_classification {
 
     /// Trait for assignment of particles to their subdomains
     ///
-    /// # Safety
     /// The classification has to be deterministic: classifying the same particle with the same subdomain
-    /// grid and margin has to result in the same subdomains (in the same order) on every call and for every
-    /// instance of the classifier. `decomposition_dense` counts the particles per subdomain in a first
-    /// pass and relies on this to write the particles of different chunks in parallel to disjoint ranges
-    /// in a second pass.
-    pub unsafe trait ParticleToSubdomainClassifier<I: Index, R: Real> {
+    /// grid and margin has to result in the same subdomains on every call and for every instance of the
+    /// classifier. `decomposition_dense` counts the particles per subdomain in a first pass and writes
+    /// them in a second pass, it panics if the classifications of the two passes differ.
+    pub trait ParticleToSubdomainClassifier<I: Index, R: Real> {
         /// Constructs a new classifier of this type
         fn new() -> Self;
         /// Classifies a particle into all subdomains it belongs to
@@ -2944,8 +2957,7 @@ pub(crate) mod subdomain_classification {
         subdomains: Vec<I>,
     }
 
-    // SAFETY: The classification only depends on the particle position, the subdomain grid and the margin
-    unsafe impl<I: Index, R: Real> ParticleToSubdomainClassifier<I, R> for GhostMarginClassifier<I> {
+    impl<I: Index, R: Real> ParticleToSubdomainClassifier<I, R> for GhostMarginClassifier<I> {
         fn new() -> Self {
             GhostMarginClassifier {
                 subdomains: Vec::with_capacity(27),

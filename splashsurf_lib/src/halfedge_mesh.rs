@@ -1002,7 +1002,9 @@ impl<R: Real> BlockCollapseView<'_, '_, R> {
             let start = slot.start & !LOCAL_SLOT_FLAG;
             &mut self.local[start..start + slot.len as usize]
         } else {
-            assert!(slot.start + slot.cap as usize <= self.shared.data.len());
+            assert!(
+                slot.len <= slot.cap && slot.start + slot.cap as usize <= self.shared.data.len()
+            );
             // SAFETY: in bounds, the slots of different vertices do not overlap and the vertex is only accessed by this view
             unsafe {
                 self.shared
@@ -1039,7 +1041,10 @@ impl<R: Real> CollapseAccess<R> for BlockCollapseView<'_, '_, R> {
             let start = slot.start & !LOCAL_SLOT_FLAG;
             &self.local[start..start + slot.len as usize]
         } else {
-            assert!(slot.start + slot.cap as usize <= self.shared.data.len());
+            assert!(
+                slot.len <= slot.cap && slot.start + slot.cap as usize <= self.shared.data.len()
+            );
+            // SAFETY: as in `list_mut`
             unsafe {
                 self.shared
                     .data
@@ -1466,10 +1471,12 @@ fn closed_mesh_half_edges_parallel(
             let bucket_to = UnsafeSlice::new(&mut bucket_to);
             let bucket_edge = UnsafeSlice::new(&mut bucket_edge);
             (0..num_edges).into_par_iter().for_each(|k| {
-                let pos = counts[edge_from(k)].fetch_add(1, Ordering::Relaxed) as usize;
-                assert!(pos < num_edges);
-                // SAFETY: the cursors hand out every position of the buckets exactly once (each vertex
-                // has as many directed edges as were counted above), the position is in bounds
+                let from = edge_from(k);
+                let pos = counts[from].fetch_add(1, Ordering::Relaxed) as usize;
+                assert!(pos < bucket_start[from + 1]);
+                // SAFETY: the cursor of `from` starts at `bucket_start[from]` and only grows, so it hands
+                // out every position of the bucket of `from` at most once (checked above). The buckets
+                // of the vertices are disjoint and in bounds of the arrays.
                 unsafe {
                     *bucket_to.get_mut_unchecked(pos) = edge_to(k) as u32;
                     *bucket_edge.get_mut_unchecked(pos) = k as u32;
@@ -1543,9 +1550,11 @@ fn closed_mesh_half_edges_parallel(
             (0..num_edges).into_par_iter().for_each(|k| {
                 if !is_first(k) {
                     let o = opposite_edge[k] as usize;
-                    assert!(o < num_edges && k < num_edges);
+                    // `o` is a first directed edge (`o < k`) whose opposite is `k`
+                    assert!(o < k && opposite_edge[o] as usize == k);
                     // SAFETY: only the entries of the other directed edges are written and only the
-                    // entries of the first directed edges are read, the indices are in bounds
+                    // entries of the first directed edges are read (checked above), the indices are in
+                    // bounds (`o < k < num_edges`)
                     unsafe {
                         *half_edges.get_mut_unchecked(k) = *half_edges.get_unchecked(o) + 1;
                     }
@@ -1574,7 +1583,9 @@ fn closed_mesh_half_edges_parallel(
             .for_each(|(chunk, chunk_pairs)| {
                 let first_edges = (chunk * CHUNK_SIZE..((chunk + 1) * CHUNK_SIZE).min(num_edges))
                     .filter(|&k| is_first(k));
+                let mut written = 0;
                 for (pair, k) in chunk_pairs.iter_mut().zip(first_edges) {
+                    written += 1;
                     let o = opposite_edge[k] as usize;
                     let he = half_edge_of_edge[k] as usize;
                     pair.write([
@@ -1592,10 +1603,12 @@ fn closed_mesh_half_edges_parallel(
                         },
                     ]);
                 }
+                // Required for soundness of `set_len` below: every element has to be initialized
+                assert_eq!(written, chunk_pairs.len());
             });
 
-        // SAFETY: Each chunk contains exactly `chunk_counts[chunk]` first edges (counted with the same
-        // predicate above), so every one of the `num_pairs` elements was initialized by the loop above
+        // SAFETY: The ranges of the chunks cover all `num_pairs` elements and every chunk initialized its
+        // range completely (checked above)
         unsafe { pairs.set_len(num_pairs) };
         pairs.into_flattened()
     };

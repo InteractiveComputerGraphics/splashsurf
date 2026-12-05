@@ -120,6 +120,7 @@ pub fn grid_loop_neon(c: &mut Criterion) {
 
     #[cfg(target_feature = "neon")]
     {
+        // SAFETY: NEON is enabled at compile time
         let neon_result = unsafe {
             let kernel = CubicSplineKernel::new(input.compact_support_radius);
             let mut levelset_grid = input.levelset_grid.clone();
@@ -171,6 +172,7 @@ pub fn grid_loop_neon(c: &mut Criterion) {
     group.warm_up_time(Duration::from_secs(3));
     group.measurement_time(Duration::from_secs(20));
 
+    // SAFETY: NEON is enabled at compile time
     #[cfg(target_feature = "neon")]
     unsafe {
         group.bench_function("grid_loop_neon", |b| {
@@ -227,6 +229,7 @@ pub fn grid_loop_avx2(c: &mut Criterion) {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
+        // SAFETY: AVX2 and FMA support was checked at the beginning of the function
         let avx_result = unsafe {
             let kernel = CubicSplineKernel::new(input.compact_support_radius);
             let mut levelset_grid = input.levelset_grid.clone();
@@ -256,6 +259,7 @@ pub fn grid_loop_avx2(c: &mut Criterion) {
     group.warm_up_time(Duration::from_secs(3));
     group.measurement_time(Duration::from_secs(20));
 
+    // SAFETY: AVX2 and FMA support was checked at the beginning of the function
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     unsafe {
         group.bench_function("grid_loop_avx2", |b| {

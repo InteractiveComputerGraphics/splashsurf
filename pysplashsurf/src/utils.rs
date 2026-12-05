@@ -123,15 +123,11 @@ impl PyFloatVecWrapper {
     }
 }
 
-/// Transmutes a mutable reference from a generic type to a concrete type if they are identical, otherwise returns None
+/// Casts a mutable reference from a generic type to a concrete type if they are identical, otherwise returns None
 pub(crate) fn transmute_same_mut<GenericSrc: 'static, ConcreteSrc: 'static>(
     value: &mut GenericSrc,
 ) -> Option<&mut ConcreteSrc> {
-    if std::any::TypeId::of::<GenericSrc>() == std::any::TypeId::of::<ConcreteSrc>() {
-        Some(unsafe { std::mem::transmute::<&mut GenericSrc, &mut ConcreteSrc>(value) })
-    } else {
-        None
-    }
+    (value as &mut dyn std::any::Any).downcast_mut()
 }
 
 /// Transmutes between types if they are identical and takes the value out of the source

@@ -601,19 +601,23 @@ fn counting_sort_by_rank(
         sum += count;
     }
     {
-        let chunk_offsets = offsets
-            .iter_mut()
-            .map(|o| UnsafeSlice::new(o.as_mut_slice()))
-            .collect::<Vec<_>>();
+        // Every task updates its own range of ranks of the offsets of all chunks
+        let mut range_offsets = (0..num_ranks.div_ceil(RANK_RANGE))
+            .map(|_| Vec::with_capacity(offsets.len()))
+            .collect::<Vec<Vec<&mut [u32]>>>();
+        for chunk_offsets in offsets.iter_mut() {
+            for (range, part) in range_offsets
+                .iter_mut()
+                .zip(chunk_offsets.chunks_mut(RANK_RANGE))
+            {
+                range.push(part);
+            }
+        }
         rank_starts
             .par_chunks_mut(RANK_RANGE)
-            .enumerate()
-            .for_each(|(i, starts)| {
-                let first = i * RANK_RANGE;
-                for chunk_offsets in &chunk_offsets {
-                    // SAFETY: every task accesses its own range of ranks of the offsets of all chunks
-                    let chunk_offsets =
-                        unsafe { chunk_offsets.slice_mut_unchecked(first, starts.len()) };
+            .zip(range_offsets.into_par_iter())
+            .for_each(|(starts, range_offsets)| {
+                for chunk_offsets in range_offsets {
                     for (start, offset) in starts.iter_mut().zip(chunk_offsets) {
                         let count = *offset;
                         *offset = *start;
