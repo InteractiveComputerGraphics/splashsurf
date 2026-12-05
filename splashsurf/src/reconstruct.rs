@@ -1650,7 +1650,8 @@ pub(crate) fn reconstruction_pipeline_from_path<I: Index, R: Real>(
         );
 
         io::write_mesh(
-            &MeshWithData::new(mesh.to_owned()),
+            // Borrows the raw mesh instead of copying it
+            &MeshWithData::new(Cow::Borrowed(mesh)),
             &raw_output_file,
             &io_params.output,
         )

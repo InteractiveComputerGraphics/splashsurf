@@ -68,6 +68,7 @@ Post-processing:
  - CLI: Much faster computation of the smoothing weights (`--mesh-smoothing-weights=on`) with lower peak memory usage by using the weighted neighbor counts from the reconstruction instead of global neighborhood lists
  - CLI: The `reconstruction_pipeline` only builds the `SphInterpolator` and computes the smoothing weights if they are used, i.e. if the mesh is smoothed (`mesh_smoothing_iters` > 0) or the weights are written out (`output_mesh_smoothing_weights`). Previously, they were computed whenever `mesh_smoothing_weights` was enabled, which is the default of the Python `reconstruction_pipeline` (about 8% faster on the canyon scene without smoothing). The weighted neighbor counts are still returned as documented
  - CLI: The `reconstruction_pipeline` no longer copies the mesh for the post-processing unless the raw mesh is requested (`output_raw_mesh`), the post-processing works on the mesh of the reconstruction directly
+ - CLI: `--output-raw-mesh=on` writes the raw mesh without copying it first
 
 Input and output:
  - Lib: About 5x faster reading of XYZ files: the file is read in parallel chunks directly into the memory of the returned particles
