@@ -1109,15 +1109,16 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
                 .is_some_and(|iters| iters > 0)
                 || postprocessing.output_mesh_smoothing_weights);
 
+        // Names of the attributes to interpolate (only if there are names and attributes)
+        let attributes_to_interpolate = postprocessing
+            .interpolate_attributes
+            .as_deref()
+            .filter(|names| !names.is_empty() && !attributes.is_empty());
+
         // Initialize SPH interpolator if required later
         let interpolator_required = smoothing_weights_required
-            || postprocessing.sph_normals
-            || (!attributes.is_empty()
-                && !postprocessing
-                    .interpolate_attributes
-                    .as_ref()
-                    .map(Vec::is_empty)
-                    .unwrap_or(true));
+            || (postprocessing.compute_normals && postprocessing.sph_normals)
+            || attributes_to_interpolate.is_some();
         let interpolator = if interpolator_required {
             Some(sph_interpolator(
                 particle_positions,
@@ -1130,7 +1131,8 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         };
 
         // Compute mesh vertex-vertex connectivity map if required later
-        let vertex_connectivity_required = postprocessing.normals_smoothing_iters.is_some()
+        let vertex_connectivity_required = (postprocessing.compute_normals
+            && postprocessing.normals_smoothing_iters.is_some())
             || postprocessing.mesh_smoothing_iters.is_some();
         if vertex_connectivity.is_none() && vertex_connectivity_required {
             vertex_connectivity = Some(mesh_with_data.mesh.vertex_vertex_connectivity());
@@ -1178,9 +1180,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         }
 
         // Interpolate attributes if requested
-        if let Some(attribute_names) = &postprocessing.interpolate_attributes
-            && !attributes.is_empty()
-        {
+        if let Some(attribute_names) = attributes_to_interpolate {
             interpolate_attributes(
                 &mut mesh_with_data,
                 attributes,
@@ -1346,7 +1346,7 @@ fn sph_interpolator<I: Index, R: Real>(
 
     let particle_densities = reconstruction
         .particle_densities.as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Particle densities were not returned by surface reconstruction but are required for SPH normal computation"))?
+        .ok_or_else(|| anyhow::anyhow!("Particle densities were not returned by surface reconstruction but are required for the SPH interpolation (normals, smoothing weights or attributes)"))?
         .as_slice();
     assert_eq!(
         filtered_particle_positions.len(),

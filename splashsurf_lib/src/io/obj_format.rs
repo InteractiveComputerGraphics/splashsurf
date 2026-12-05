@@ -193,9 +193,10 @@ pub mod test {
             "splashsurf_test_icosphere_normals_{}.obj",
             std::process::id()
         ));
-        mesh_to_obj(&mesh, &path)?;
-        let read_mesh = surface_mesh_from_obj::<f32, _>(&path);
-        std::fs::remove_file(&path)?;
+        let read_mesh =
+            mesh_to_obj(&mesh, &path).and_then(|()| surface_mesh_from_obj::<f32, _>(&path));
+        // Remove the file before checking the results (it does not exist if it could not be created)
+        let _ = std::fs::remove_file(&path);
         let read_mesh = read_mesh?;
 
         assert_eq!(read_mesh.vertices().len(), 42);

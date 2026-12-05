@@ -9,7 +9,7 @@ use splashsurf_lib::nalgebra::SVector;
 pub(crate) type IndexT = i64;
 
 pub(crate) fn pyerr_unsupported_scalar() -> PyErr {
-    PyTypeError::new_err("unsupported mesh scalar data type, only f32 and f64 are supported")
+    PyTypeError::new_err("unsupported scalar data type, only float32 and float64 are supported")
 }
 
 pub(crate) fn pyerr_scalar_type_mismatch() -> PyErr {

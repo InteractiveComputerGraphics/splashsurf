@@ -1124,9 +1124,10 @@ impl<R: Real> TriMesh3d<R> {
                 .for_each(|(tri_idx, tri_verts)| {
                     for &v in tri_verts {
                         let pos = counts[v].fetch_add(1, Ordering::Relaxed);
-                        assert!(pos < total);
-                        // SAFETY: the cursors hand out every position exactly once (each vertex has
-                        // as many adjacent triangles as were counted above), the position is in bounds
+                        assert!(pos < offsets[v + 1]);
+                        // SAFETY: the cursor of `v` starts at `offsets[v]` and only grows, so it hands out
+                        // every position in the range `offsets[v]..offsets[v + 1]` at most once (checked
+                        // above). The ranges of the vertices are disjoint and in bounds of the slice.
                         unsafe { *adjacent_triangles.get_mut_unchecked(pos) = tri_idx as u32 };
                     }
                 });
@@ -1149,6 +1150,7 @@ impl<R: Real> TriMesh3d<R> {
 
         // Writes the neighbors of a vertex into the output (that has space for two neighbors per adjacent
         // triangle) and returns their number
+        #[allow(clippy::manual_contains)] // See below
         let write_neighbors = |v: usize, out: &mut [u32]| -> usize {
             let mut len = 0;
             for &t in &adjacent_triangles[offsets[v]..offsets[v + 1]] {

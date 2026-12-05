@@ -246,7 +246,7 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
         };
 
         // Collapse candidates of the previous iteration
-        let mut candidates: Option<Vec<usize>> = None;
+        let mut previous_candidates: Option<Vec<usize>> = None;
 
         for _ in 0..max_iter {
             profile!("mesh displacement iteration");
@@ -265,7 +265,7 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
                             .vertex_one_ring(v0)
                             .any(|v1| nearest_grid_point[v0] == nearest_grid_point[v1])
                 };
-                let new_candidates = match candidates.take() {
+                let new_candidates = match previous_candidates.take() {
                     None => {
                         let flags = (0..mesh.vertices.len())
                             .into_par_iter()
@@ -278,7 +278,7 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
                         .filter(|&v0| is_candidate(v0))
                         .collect(),
                 };
-                candidates.insert(new_candidates)
+                previous_candidates.insert(new_candidates)
             };
 
             let mut collapse_count = 0;
