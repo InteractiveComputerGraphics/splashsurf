@@ -156,6 +156,45 @@ pub(crate) fn par_offsets_from_lengths(
     offsets
 }
 
+/// Calls `f(i, &mut data[offsets[i]..offsets[i + 1]])` for all `i` in `0..offsets.len() - 1` (parallel implementation)
+///
+/// Panics if the offsets are decreasing or exceed the length of `data`.
+pub(crate) fn par_for_each_range_mut<T: Send>(
+    data: &mut [T],
+    offsets: &[usize],
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    /// Number of consecutive ranges that are processed by one task
+    const RANGES_PER_CHUNK: usize = 1 << 12;
+    let n = offsets.len().saturating_sub(1);
+    let range_len = |i: usize| {
+        offsets[i + 1]
+            .checked_sub(offsets[i])
+            .expect("offsets have to be non-decreasing")
+    };
+
+    // Split the data into the parts of chunks of consecutive ranges
+    let mut chunks = Vec::with_capacity(n.div_ceil(RANGES_PER_CHUNK));
+    let mut rest = &mut data[offsets.first().copied().unwrap_or(0)..];
+    for start in (0..n).step_by(RANGES_PER_CHUNK) {
+        let end = (start + RANGES_PER_CHUNK).min(n);
+        let chunk_len = offsets[end]
+            .checked_sub(offsets[start])
+            .expect("offsets have to be non-decreasing");
+        let (chunk, remaining) = std::mem::take(&mut rest).split_at_mut(chunk_len);
+        chunks.push((start..end, chunk));
+        rest = remaining;
+    }
+
+    chunks.into_par_iter().for_each(|(indices, mut chunk)| {
+        for i in indices {
+            let (range, remaining) = std::mem::take(&mut chunk).split_at_mut(range_len(i));
+            f(i, range);
+            chunk = remaining;
+        }
+    });
+}
+
 /// Counts per chunk of [`COMPACTION_CHUNK_SIZE`] indices how many of the indices `0..n` are selected by `keep`
 fn par_count_kept_per_chunk(n: usize, keep: &(impl Fn(usize) -> bool + Sync)) -> Vec<usize> {
     (0..n)
@@ -521,5 +560,19 @@ mod tests {
             }
             assert_eq!(par_offsets_from_lengths(n, len), expected, "n = {n}");
         }
+    }
+
+    #[test]
+    fn test_par_for_each_range_mut() {
+        let offsets = par_offsets_from_lengths(10_000, |i| i % 5);
+        let mut data = vec![usize::MAX; offsets[10_000] + 3];
+        par_for_each_range_mut(&mut data[..], &offsets, |i, range| {
+            assert_eq!(range.len(), i % 5);
+            range.fill(i);
+        });
+        for i in 0..10_000 {
+            assert!(data[offsets[i]..offsets[i + 1]].iter().all(|&v| v == i));
+        }
+        assert!(data[offsets[10_000]..].iter().all(|&v| v == usize::MAX));
     }
 }
