@@ -68,6 +68,7 @@ pub mod halfedge_mesh;
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub mod io;
 pub mod kernel;
+pub mod limits;
 pub mod marching_cubes;
 pub mod mesh;
 pub mod neighborhood_search;

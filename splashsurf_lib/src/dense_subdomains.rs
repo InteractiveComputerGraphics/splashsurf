@@ -245,6 +245,9 @@ pub(crate) fn initialize_parameters<I: Index, R: Real>(
     )
     .context("construct final global marching cubes cell grid")?;
     trace!("Global MC Grid: {:?}", global_mc_grid);
+    // Report a grid that is too large for the SIMD level-set evaluation here instead of panicking in it
+    crate::limits::check_simd_level_set_grid(&global_mc_grid, parameters.enable_simd)
+        .context("the domain of the reconstruction is too large (are there particles far away from the fluid that should be filtered with a particle AABB?)")?;
 
     // Convert number of subdomains back to local index type
     let num_subdomains = (|| -> Option<_> {
@@ -1533,6 +1536,9 @@ fn density_grid_loop_neon_impl<const CLAMP: bool>(
         global_mc_grid.points_per_dim(),
         u32::MAX as i64 - LANES as i64
     );
+    // The reconstruction checks this limit beforehand and returns an error (see `limits::check_simd_level_set_grid`)
+    const _: () =
+        assert!(crate::limits::MAX_GRID_POINTS_PER_DIM_NEON == u32::MAX as u64 - LANES as u64);
 
     let kernel_neon = kernel::CubicSplineKernelNeonF32::new(kernel.compact_support_radius());
     // Rows with at least this squared distance to the particle are in the outer branch of the kernel
@@ -1772,6 +1778,9 @@ fn density_grid_loop_avx_impl<const CLAMP: bool>(
         global_mc_grid.points_per_dim(),
         i32::MAX as i64 - LANES as i64
     );
+    // The reconstruction checks this limit beforehand and returns an error (see `limits::check_simd_level_set_grid`)
+    const _: () =
+        assert!(crate::limits::MAX_GRID_POINTS_PER_DIM_AVX == i32::MAX as u64 - LANES as u64);
 
     let kernel_avx = kernel::CubicSplineKernelAvxF32::new(kernel.compact_support_radius());
     // Rows with at least this squared distance to the particle are in the outer branch of the kernel

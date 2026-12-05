@@ -218,6 +218,14 @@ pub(crate) fn marching_cubes_cleanup_impl<I: Index, R: Real>(
     let max_snap_distance_sq =
         max_rel_snap_distance.map(|factor| (factor * grid.cell_size()).powi(2));
 
+    // The blocks of the parallel collapses use `u32` coordinates of the grid points, the collapses on
+    // larger grids (e.g. with particles far away from the fluid) are performed sequentially
+    let blocks = blocks.filter(|_| {
+        grid.points_per_dim()
+            .iter()
+            .all(|n| n.to_u64().is_some_and(|n| n <= u64::from(u32::MAX)))
+    });
+
     let nearest_grid_point = nearest_grid_points(&mesh.vertices, grid);
 
     let (tri_mesh, vertex_map) = {
@@ -438,7 +446,7 @@ fn grid_point_coordinates<I: Index, R: Real>(
                 .expect("nearest grid point must be part of the grid");
             point.index().map(|i| {
                 i.to_u32()
-                    .expect("grid point index must be non-negative and fit into u32")
+                    .expect("grid point index must be non-negative and fit into u32 (checked for the blocks)")
             })
         })
         .collect()

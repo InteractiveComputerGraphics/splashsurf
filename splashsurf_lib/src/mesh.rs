@@ -16,7 +16,7 @@
 //!  - [`IntoVtkDataSet`] for all meshes implementing [`IntoVtkUnstructuredGridPiece`] to directly save a mesh as a VTK file
 
 use crate::utils::{UnsafeSlice, par_for_each_range_mut, par_offsets_from_lengths};
-use crate::{Aabb3d, MapType, Real, RealConvert, new_map, profile};
+use crate::{Aabb3d, MapType, Real, RealConvert, limits, new_map, profile};
 use bytemuck_derive::{Pod, Zeroable};
 use nalgebra::{Scalar, Unit, Vector3};
 use rayon::prelude::*;
@@ -279,7 +279,7 @@ impl<R: Real> PointCloud3d<R> {
 ///
 /// The neighbor indices are stored as `u32` (half the memory and memory traffic of `usize`, e.g. in the
 /// mesh smoothing), therefore the connectivity can only be built for meshes with at most
-/// [`MAX_CONNECTIVITY_VERTICES`] vertices (about 4.29 billion, the same limit as for the
+/// [`limits::MAX_CONNECTIVITY_VERTICES`] vertices (about 4.29 billion, the same limit as for the
 /// [`HalfEdgeTriMesh`](crate::halfedge_mesh::HalfEdgeTriMesh)). The offsets are stored as `usize`, so
 /// the total number of neighbors is not limited.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,9 +290,6 @@ pub struct VertexVertexConnectivity {
     neighbors: Vec<u32>,
 }
 
-/// Maximum number of vertices of a mesh for a [`VertexVertexConnectivity`] (its neighbor indices are stored as `u32`)
-pub const MAX_CONNECTIVITY_VERTICES: usize = u32::MAX as usize;
-
 /// Converts a vertex index to the neighbor index type of [`VertexVertexConnectivity`], panics if it does not fit
 #[inline(always)]
 fn connectivity_index(v: usize) -> u32 {
@@ -301,12 +298,11 @@ fn connectivity_index(v: usize) -> u32 {
     )
 }
 
-/// Panics if a mesh with the given number of vertices is too large for a [`VertexVertexConnectivity`]
+/// Panics if a mesh with the given number of vertices is too large for a [`VertexVertexConnectivity`] (see [`limits::check_vertex_connectivity`])
 fn assert_connectivity_vertex_count(num_vertices: usize) {
-    assert!(
-        num_vertices <= MAX_CONNECTIVITY_VERTICES,
-        "the mesh has too many vertices ({num_vertices}) for a vertex-vertex connectivity (at most {MAX_CONNECTIVITY_VERTICES}, the neighbor indices are stored as u32)"
-    );
+    if let Err(err) = limits::check_vertex_connectivity(num_vertices) {
+        panic!("{err}");
+    }
 }
 
 impl Default for VertexVertexConnectivity {

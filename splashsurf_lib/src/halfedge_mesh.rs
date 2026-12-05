@@ -44,6 +44,9 @@ impl HalfEdge {
 /// Marker for a missing index in a [`PackedHalfEdge`]
 const NO_INDEX: u32 = u32::MAX;
 
+// All indices of a mesh with the maximum number of elements are smaller than the marker
+const _: () = assert!(crate::limits::MAX_HALF_EDGE_MESH_ELEMENTS < NO_INDEX as usize);
+
 /// Converts an index of a vertex, triangle or half-edge to the compact representation, panics if the index is too large (see [`HalfEdgeTriMesh`])
 #[inline(always)]
 fn packed_index(i: usize) -> u32 {
@@ -109,9 +112,11 @@ impl PackedHalfEdge {
 /// methods.
 ///
 /// Internally, the half-edges are stored in a compact representation with 32-bit indices. Therefore,
-/// the number of vertices, triangles and half-edges of a mesh is limited to `u32::MAX - 1` (about 4.29
-/// billion) each, i.e. a closed mesh can have at most about 1.43 billion triangles (three half-edges per
-/// triangle). Constructing a half-edge mesh from a larger triangle mesh panics.
+/// the number of vertices, triangles and half-edges of a mesh is limited to
+/// [`MAX_HALF_EDGE_MESH_ELEMENTS`](crate::limits::MAX_HALF_EDGE_MESH_ELEMENTS) (about 4.29 billion)
+/// each, i.e. a closed mesh can have at most about 1.43 billion triangles (three half-edges per
+/// triangle). Constructing a half-edge mesh from a larger triangle mesh panics (see
+/// [`check_half_edge_mesh`](crate::limits::check_half_edge_mesh) to check this beforehand).
 #[derive(Clone, Debug, Default)]
 pub struct HalfEdgeTriMesh<R: Scalar> {
     /// All vertices in the mesh
@@ -1266,6 +1271,13 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 impl<R: Real> From<TriMesh3d<R>> for HalfEdgeTriMesh<R> {
     fn from(mesh: TriMesh3d<R>) -> Self {
         profile!("construct_half_edge_mesh");
+
+        // Fail early with a clear message if the mesh is too large for the compact indices
+        if let Err(err) =
+            crate::limits::check_half_edge_mesh(mesh.vertices.len(), mesh.triangles.len())
+        {
+            panic!("{err}");
+        }
 
         // Closed, manifold meshes (e.g. from marching cubes) can be constructed in parallel
         if let Some((half_edges, vertex_half_edge_map)) =

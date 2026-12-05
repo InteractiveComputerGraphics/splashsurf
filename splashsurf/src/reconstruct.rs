@@ -14,7 +14,7 @@ use splashsurf_lib::mesh::{
 };
 use splashsurf_lib::nalgebra::{Unit, Vector3};
 use splashsurf_lib::sph_interpolation::SphInterpolator;
-use splashsurf_lib::{Aabb3d, Index, Real, SurfaceReconstruction, profile};
+use splashsurf_lib::{Aabb3d, Index, Real, SurfaceReconstruction, limits, profile};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::TryFrom;
@@ -1008,6 +1008,51 @@ pub(crate) fn reconstruction_pipeline_from_args(
     Ok(())
 }
 
+/// Checks the size limits of all enabled post-processing steps for a mesh with the given number of vertices and triangles (see [`splashsurf_lib::limits`])
+///
+/// Some post-processing steps use data structures with 32-bit indices, which panic if the mesh is too
+/// large. This reports such a mesh with a clear error before any post-processing is performed (the
+/// steps only remove vertices and triangles, so it is enough to check the mesh of the reconstruction).
+fn check_postprocessing_limits(
+    num_vertices: usize,
+    num_triangles: usize,
+    postprocessing: &ReconstructionPostprocessingParameters,
+) -> Result<(), anyhow::Error> {
+    let disable_hint = |steps: &[(bool, &str)]| {
+        let enabled = steps
+            .iter()
+            .filter_map(|&(enabled, name)| enabled.then_some(name))
+            .collect::<Vec<_>>();
+        format!(
+            "the {} cannot be performed on this mesh and {} to be disabled",
+            enabled.join(" and the "),
+            if enabled.len() > 1 { "have" } else { "has" }
+        )
+    };
+
+    // The mesh cleanup and the barnacle decimation use a half-edge mesh (`HalfEdgeTriMesh`)
+    if postprocessing.mesh_cleanup || postprocessing.decimate_barnacles {
+        limits::check_half_edge_mesh(num_vertices, num_triangles).with_context(|| {
+            disable_hint(&[
+                (postprocessing.mesh_cleanup, "mesh cleanup"),
+                (postprocessing.decimate_barnacles, "barnacle decimation"),
+            ])
+        })?;
+    }
+    // The mesh smoothing and the normal smoothing use a vertex-vertex connectivity (`VertexVertexConnectivity`)
+    let mesh_smoothing = postprocessing.mesh_smoothing_iters.is_some();
+    let normals_smoothing = postprocessing.normals_smoothing_iters.is_some();
+    if mesh_smoothing || normals_smoothing {
+        limits::check_vertex_connectivity(num_vertices).with_context(|| {
+            disable_hint(&[
+                (mesh_smoothing, "mesh smoothing"),
+                (normals_smoothing, "normal smoothing"),
+            ])
+        })?;
+    }
+    Ok(())
+}
+
 /// Performs a surface reconstruction including optional post-processing steps
 ///
 /// This function implements the surface reconstruction pipeline used by the `reconstruct` subcommand
@@ -1063,6 +1108,11 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         Cow::Owned(std::mem::take(&mut reconstruction.mesh))
     };
     let grid = &reconstruction.grid;
+    check_postprocessing_limits(
+        raw_mesh.vertices.len(),
+        raw_mesh.triangles.len(),
+        postprocessing,
+    )?;
     let mut mesh_with_data = MeshWithData::new(raw_mesh);
 
     // Perform post-processing
@@ -1635,4 +1685,50 @@ pub(crate) fn reconstruction_pipeline_from_path<I: Index, R: Real>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use splashsurf_lib::limits::{MAX_CONNECTIVITY_VERTICES, MAX_HALF_EDGE_MESH_ELEMENTS};
+
+    #[test]
+    fn test_check_postprocessing_limits() {
+        let mut postprocessing = ReconstructionPostprocessingParameters::new();
+        let too_many_triangles = MAX_HALF_EDGE_MESH_ELEMENTS / 3 + 1;
+        // Without post-processing, a mesh of any size is accepted
+        assert!(check_postprocessing_limits(usize::MAX, usize::MAX, &postprocessing).is_ok());
+
+        postprocessing.mesh_cleanup = true;
+        assert!(check_postprocessing_limits(1000, 2000, &postprocessing).is_ok());
+        let err =
+            check_postprocessing_limits(1000, too_many_triangles, &postprocessing).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the mesh cleanup cannot be performed on this mesh and has to be disabled"
+        );
+        assert!(format!("{err:#}").contains("too large for a half-edge mesh"));
+
+        postprocessing.decimate_barnacles = true;
+        let err =
+            check_postprocessing_limits(1000, too_many_triangles, &postprocessing).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the mesh cleanup and the barnacle decimation cannot be performed on this mesh and have to be disabled"
+        );
+
+        postprocessing.mesh_cleanup = false;
+        postprocessing.decimate_barnacles = false;
+        postprocessing.normals_smoothing_iters = Some(10);
+        assert!(
+            check_postprocessing_limits(MAX_CONNECTIVITY_VERTICES, 1000, &postprocessing).is_ok()
+        );
+        let err = check_postprocessing_limits(MAX_CONNECTIVITY_VERTICES + 1, 1000, &postprocessing)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the normal smoothing cannot be performed on this mesh and has to be disabled"
+        );
+        assert!(format!("{err:#}").contains("too many vertices"));
+    }
 }
