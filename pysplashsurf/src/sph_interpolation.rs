@@ -1,4 +1,3 @@
-use numpy as np;
 use numpy::prelude::*;
 use numpy::{Element, PyArray1, PyArray2, PyUntypedArray};
 use pyo3::PyResult;
@@ -177,25 +176,14 @@ impl PySphInterpolator {
         compact_support_radius: f64,
     ) -> PyResult<Self> {
         let py = particle_positions.py();
-        let element_type = particle_positions.dtype();
-
-        if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
-            Self::new_generic::<f32>(
+        with_dtype!(py, particle_positions.dtype(), |R| {
+            Self::new_generic::<R>(
                 particle_positions,
                 particle_densities,
                 particle_rest_mass,
                 compact_support_radius,
             )
-        } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
-            Self::new_generic::<f64>(
-                particle_positions,
-                particle_densities,
-                particle_rest_mass,
-                compact_support_radius,
-            )
-        } else {
-            Err(pyerr_unsupported_scalar())
-        }
+        })
     }
 
     /// Interpolates a scalar or vectorial per particle quantity to the given points

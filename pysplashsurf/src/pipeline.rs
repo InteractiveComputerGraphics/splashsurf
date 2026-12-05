@@ -1,4 +1,3 @@
-use numpy as np;
 use numpy::prelude::*;
 use numpy::{
     Element, PyArray1, PyArray2, PyArrayDescr, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
@@ -18,7 +17,7 @@ use std::borrow::Cow;
 
 use crate::mesh::PyMeshWithData;
 use crate::reconstruction::PySurfaceReconstruction;
-use crate::utils::{IndexT, pyerr_unsupported_scalar};
+use crate::utils::{IndexT, with_dtype};
 
 /// Runs the surface reconstruction pipeline for the given particle positions with optional post-processing
 ///
@@ -253,29 +252,18 @@ pub fn reconstruction_pipeline<'py>(
         Ok((mesh_with_data, rec))
     }
 
-    if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
-        let particles = particles.cast::<PyArray2<f32>>()?;
-        let reconstruction = reconstruction_pipeline_generic_impl::<IndexT, _>(
+    with_dtype!(py, element_type, |R| {
+        let particles = particles.cast::<PyArray2<R>>()?;
+        let reconstruction = reconstruction_pipeline_generic_impl::<IndexT, R>(
             particles,
             attributes_to_interpolate,
-            &parameters
-                .try_convert()
-                .expect("failed to convert reconstruction parameters to f32"),
+            &parameters.try_convert::<R>().expect(
+                "failed to convert reconstruction parameters to the scalar type of the particles",
+            ),
             &postprocessing_args,
         )?;
         reconstruction_to_pymesh(py, reconstruction)
-    } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
-        let particles = particles.cast::<PyArray2<f64>>()?;
-        let reconstruction = reconstruction_pipeline_generic_impl::<IndexT, _>(
-            particles,
-            attributes_to_interpolate,
-            &parameters,
-            &postprocessing_args,
-        )?;
-        reconstruction_to_pymesh(py, reconstruction)
-    } else {
-        Err(pyerr_unsupported_scalar())
-    }
+    })
 }
 
 fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(

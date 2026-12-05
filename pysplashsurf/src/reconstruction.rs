@@ -4,7 +4,6 @@ use crate::uniform_grid::PyUniformGrid;
 use crate::utils;
 use anyhow::anyhow;
 use ndarray::ArrayView1;
-use numpy as np;
 use numpy::prelude::*;
 use numpy::{Element, PyArray1, PyArray2, PyUntypedArray};
 use pyo3::{Bound, prelude::*};
@@ -213,26 +212,15 @@ pub fn reconstruct_surface<'py>(
     parameters.global_neighborhood_list = global_neighborhood_list;
     parameters.weighted_neighbor_counts = weighted_neighbor_counts;
 
-    let element_type = particles.dtype();
-    if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
-        let particles = particles.cast::<PyArray2<f32>>()?.try_readonly()?;
-        let particle_positions: &[Vector3<f32>] = bytemuck::cast_slice(particles.as_slice()?);
-        let reconstruction = splashsurf_lib::reconstruct_surface::<IndexT, _>(
-            particle_positions,
-            &parameters
-                .try_convert()
-                .expect("failed to convert reconstruction parameters to f32"),
-        )
-        .map_err(|e| anyhow!(e))?;
-        PySurfaceReconstruction::try_from_generic(py, reconstruction)
-    } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
-        let particles = particles.cast::<PyArray2<f64>>()?.try_readonly()?;
-        let particle_positions: &[Vector3<f64>] = bytemuck::cast_slice(particles.as_slice()?);
+    utils::with_dtype!(py, particles.dtype(), |R| {
+        let particles = particles.cast::<PyArray2<R>>()?.try_readonly()?;
+        let particle_positions: &[Vector3<R>] = bytemuck::cast_slice(particles.as_slice()?);
+        let parameters = parameters.try_convert::<R>().expect(
+            "failed to convert reconstruction parameters to the scalar type of the particles",
+        );
         let reconstruction =
-            splashsurf_lib::reconstruct_surface::<IndexT, _>(particle_positions, &parameters)
+            splashsurf_lib::reconstruct_surface::<IndexT, R>(particle_positions, &parameters)
                 .map_err(|e| anyhow!(e))?;
         PySurfaceReconstruction::try_from_generic(py, reconstruction)
-    } else {
-        Err(utils::pyerr_unsupported_scalar())
-    }
+    })
 }

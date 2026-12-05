@@ -50,8 +50,52 @@ macro_rules! enum_impl_from {
     };
 }
 
+/// Evaluates `$body` with `$R` as a type alias of the scalar type (`f32` or `f64`) of the numpy dtype `$dtype`
+///
+/// Rust closures cannot be generic, so without this macro the bindings have to write the code for both
+/// scalar types twice. `$body` has to evaluate to a `PyResult`, other dtypes result in the error of
+/// [`pyerr_unsupported_scalar`].
+macro_rules! with_dtype {
+    ($py:expr, $dtype:expr, |$R:ident| $body:expr) => {{
+        let dtype = $dtype;
+        if dtype.is_equiv_to(&::numpy::dtype::<f32>($py)) {
+            #[allow(dead_code)]
+            type $R = f32;
+            $body
+        } else if dtype.is_equiv_to(&::numpy::dtype::<f64>($py)) {
+            #[allow(dead_code)]
+            type $R = f64;
+            $body
+        } else {
+            Err($crate::utils::pyerr_unsupported_scalar())
+        }
+    }};
+}
+
+/// Evaluates `$body` for the mesh of a wrapper with `f32` or `f64` scalars, like [`with_dtype`]
+///
+/// Binds `$mesh` to the mesh returned by `$as_f32` or else by `$as_f64` (e.g. `mesh.as_f32_mut()` and
+/// `mesh.as_f64_mut()`) and `$R` to its scalar type.
+macro_rules! with_mesh_scalar {
+    ($as_f32:expr, $as_f64:expr, |$mesh:ident: $R:ident| $body:expr) => {{
+        if let Some($mesh) = $as_f32 {
+            #[allow(dead_code)]
+            type $R = f32;
+            $body
+        } else if let Some($mesh) = $as_f64 {
+            #[allow(dead_code)]
+            type $R = f64;
+            $body
+        } else {
+            Err($crate::utils::pyerr_unsupported_scalar())
+        }
+    }};
+}
+
 pub(crate) use enum_impl_from;
 pub(crate) use enum_wrapper_impl_from;
+pub(crate) use with_dtype;
+pub(crate) use with_mesh_scalar;
 
 pub enum PyFloatVecWrapper {
     F32(Vec<f32>),

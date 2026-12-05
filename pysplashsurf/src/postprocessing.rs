@@ -1,4 +1,3 @@
-use numpy as np;
 use numpy::prelude::*;
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyUntypedArray};
 use pyo3::IntoPyObjectExt;
@@ -50,25 +49,15 @@ pub fn convert_tris_to_quads<'py>(
         let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
         let mesh = mesh.borrow(py);
 
-        if let Some(mesh) = mesh.as_f32() {
+        with_mesh_scalar!(mesh.as_f32(), mesh.as_f64(), |mesh: R| {
             let quad_mesh = splashsurf_lib::postprocessing::convert_tris_to_quads(
                 mesh,
-                non_squareness_limit as f32,
-                normal_angle_limit as f32,
-                max_interior_angle as f32,
+                non_squareness_limit as R,
+                normal_angle_limit as R,
+                max_interior_angle as R,
             );
             Ok(PyMixedTriQuadMesh3d::from(quad_mesh))
-        } else if let Some(mesh) = mesh.as_f64() {
-            let quad_mesh = splashsurf_lib::postprocessing::convert_tris_to_quads(
-                mesh,
-                non_squareness_limit,
-                normal_angle_limit,
-                max_interior_angle,
-            );
-            Ok(PyMixedTriQuadMesh3d::from(quad_mesh))
-        } else {
-            Err(pyerr_unsupported_scalar())
-        }
+        })
     }?;
 
     if let Ok(mesh) = mesh.cast::<PyMeshWithData>() {
@@ -124,8 +113,8 @@ pub fn laplacian_smoothing_parallel<'py>(
     let mut mesh = mesh.borrow_mut(py);
     let connectivity = &vertex_connectivity.borrow().connectivity;
 
-    if let Some(mesh) = mesh.as_f32_mut() {
-        let weights = weights.cast::<PyArray1<f32>>()?.try_readonly()?;
+    with_mesh_scalar!(mesh.as_f32_mut(), mesh.as_f64_mut(), |mesh: R| {
+        let weights = weights.cast::<PyArray1<R>>()?.try_readonly()?;
         let num_vertices = mesh.vertices.len();
         check_len(
             "vertex connectivity",
@@ -138,31 +127,11 @@ pub fn laplacian_smoothing_parallel<'py>(
             mesh,
             connectivity,
             iterations,
-            beta as f32,
+            beta as R,
             weights.as_slice()?,
         );
-    } else if let Some(mesh) = mesh.as_f64_mut() {
-        let weights = weights.cast::<PyArray1<f64>>()?.try_readonly()?;
-        let num_vertices = mesh.vertices.len();
-        check_len(
-            "vertex connectivity",
-            connectivity.len(),
-            num_vertices,
-            "vertex",
-        )?;
-        check_len("weights", weights.len(), num_vertices, "vertex")?;
-        splashsurf_lib::postprocessing::par_laplacian_smoothing_inplace(
-            mesh,
-            connectivity,
-            iterations,
-            beta,
-            weights.as_slice()?,
-        );
-    } else {
-        return Err(pyerr_unsupported_scalar());
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Returns a `ValueError` if an input does not have the expected number of entries (one per vertex or normal)
@@ -215,28 +184,16 @@ pub fn laplacian_smoothing_normals_parallel<'py>(
         "normal",
     )?;
 
-    let element_type = normals.dtype();
-    if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
-        let mut normals = normals.cast::<PyArray2<f32>>()?.try_readwrite()?;
-        let normals_vec3: &mut [Vector3<f32>] = bytemuck::cast_slice_mut(normals.as_slice_mut()?);
+    with_dtype!(py, normals.dtype(), |R| {
+        let mut normals = normals.cast::<PyArray2<R>>()?.try_readwrite()?;
+        let normals_vec3: &mut [Vector3<R>] = bytemuck::cast_slice_mut(normals.as_slice_mut()?);
         splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
             normals_vec3,
             connectivity,
             iterations,
         );
-    } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
-        let mut normals = normals.cast::<PyArray2<f64>>()?.try_readwrite()?;
-        let normals_vec3: &mut [Vector3<f64>] = bytemuck::cast_slice_mut(normals.as_slice_mut()?);
-        splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
-            normals_vec3,
-            connectivity,
-            iterations,
-        );
-    } else {
-        return Err(pyerr_unsupported_scalar());
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Performs specialized decimation on the given mesh to prevent "barnacles" when applying weighted Laplacian smoothing
@@ -267,19 +224,12 @@ pub fn barnacle_decimation<'py>(
     let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
     let mut mesh = mesh.borrow_mut(py);
 
-    if let Some(mesh) = mesh.as_f32_mut() {
+    with_mesh_scalar!(mesh.as_f32_mut(), mesh.as_f64_mut(), |mesh: R| {
         Ok(PyVertexVertexConnectivity::new(decimation(
             mesh,
             keep_vertices,
         )))
-    } else if let Some(mesh) = mesh.as_f64_mut() {
-        Ok(PyVertexVertexConnectivity::new(decimation(
-            mesh,
-            keep_vertices,
-        )))
-    } else {
-        Err(pyerr_unsupported_scalar())
-    }
+    })
 }
 
 /// Performs simplification on the given mesh inspired by the "Compact Contouring"/"Mesh displacement" approach by Doug Moore and Joe Warren

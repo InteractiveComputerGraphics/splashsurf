@@ -741,16 +741,9 @@ impl PyMeshWithData {
             "number of attribute values must match number of vertices in the mesh"
         );
 
-        let dtype = self.dtype(py);
-        let attribute = if dtype.is_equiv_to(&np::dtype::<f32>(py)) {
-            PyMeshAttribute::try_from_generic::<f32>(name, attribute)?
-        } else if dtype.is_equiv_to(&np::dtype::<f64>(py)) {
-            PyMeshAttribute::try_from_generic::<f64>(name, attribute)?
-        } else {
-            return Err(PyTypeError::new_err(
-                "unsupported dtype for mesh vertices (expected float32 or float64)",
-            ));
-        };
+        let attribute = utils::with_dtype!(py, self.dtype(py), |R| {
+            PyMeshAttribute::try_from_generic::<R>(name, attribute)
+        })?;
 
         self.point_attributes
             .push(attribute.into_pyobject(py)?.unbind());
@@ -777,16 +770,9 @@ impl PyMeshWithData {
             "number of attribute values must match number of cells in the mesh"
         );
 
-        let dtype = self.dtype(py);
-        let attribute = if dtype.is_equiv_to(&np::dtype::<f32>(py)) {
-            PyMeshAttribute::try_from_generic::<f32>(name, attribute)?
-        } else if dtype.is_equiv_to(&np::dtype::<f64>(py)) {
-            PyMeshAttribute::try_from_generic::<f64>(name, attribute)?
-        } else {
-            return Err(PyTypeError::new_err(
-                "unsupported dtype for mesh vertices (expected float32 or float64)",
-            ));
-        };
+        let attribute = utils::with_dtype!(py, self.dtype(py), |R| {
+            PyMeshAttribute::try_from_generic::<R>(name, attribute)
+        })?;
 
         self.cell_attributes
             .push(attribute.into_pyobject(py)?.unbind());

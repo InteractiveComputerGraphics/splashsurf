@@ -1,4 +1,3 @@
-use numpy as np;
 use numpy::prelude::*;
 use numpy::{Element, PyArray, PyArray1, PyArray2, PyUntypedArray};
 use pyo3::{PyResult, prelude::*};
@@ -59,14 +58,9 @@ impl PyAabb3d {
     #[staticmethod]
     pub fn from_points<'py>(points: &Bound<'py, PyUntypedArray>) -> PyResult<Self> {
         let py = points.py();
-        let element_type = points.dtype();
-        if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
-            Self::from_points_generic(points.cast::<PyArray2<f32>>()?)
-        } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
-            Self::from_points_generic(points.cast::<PyArray2<f64>>()?)
-        } else {
-            Err(pyerr_unsupported_scalar())
-        }
+        with_dtype!(py, points.dtype(), |R| {
+            Self::from_points_generic(points.cast::<PyArray2<R>>()?)
+        })
     }
 
     /// The min coordinate of the AABB
