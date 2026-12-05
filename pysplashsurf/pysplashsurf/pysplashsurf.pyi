@@ -305,24 +305,24 @@ class TriMesh3d:
         r"""
         The `Nx3` array of vertex positions of the mesh
         
-        The array is a view of the data of the mesh (no copy), writing to it modifies the mesh. Some
-        functions replace the data of the mesh: :py:func:`marching_cubes_cleanup` and
-        :py:func:`barnacle_decimation` (vertices and triangles) and :py:func:`laplacian_smoothing_parallel`
-        (vertices, for an odd number of iterations). Arrays obtained before such a call become invalid and
-        must not be used anymore (they refer to freed memory), obtain them again after the call. Use
-        ``np.copy`` to get an array that is independent of the mesh.
+        The array is a view of the data of the mesh (no copy): writing to it modifies the mesh and changes
+        of the mesh in place (e.g. by :py:func:`laplacian_smoothing_parallel`) are visible in it.
+        :py:func:`marching_cubes_cleanup` and :py:func:`barnacle_decimation` replace the vertices and
+        triangles of the mesh: arrays obtained before such a call become invalid and must not be used
+        anymore (they refer to freed memory), obtain them again after the call. Use ``np.copy`` to get an
+        array that is independent of the mesh.
         """
     @property
     def triangles(self) -> numpy.typing.NDArray[numpy.uint64]:
         r"""
         The `Mx3` array of vertex indices per triangle
         
-        The array is a view of the data of the mesh (no copy), writing to it modifies the mesh. Some
-        functions replace the data of the mesh: :py:func:`marching_cubes_cleanup` and
-        :py:func:`barnacle_decimation` (vertices and triangles) and :py:func:`laplacian_smoothing_parallel`
-        (vertices, for an odd number of iterations). Arrays obtained before such a call become invalid and
-        must not be used anymore (they refer to freed memory), obtain them again after the call. Use
-        ``np.copy`` to get an array that is independent of the mesh.
+        The array is a view of the data of the mesh (no copy): writing to it modifies the mesh and changes
+        of the mesh in place (e.g. by :py:func:`laplacian_smoothing_parallel`) are visible in it.
+        :py:func:`marching_cubes_cleanup` and :py:func:`barnacle_decimation` replace the vertices and
+        triangles of the mesh: arrays obtained before such a call become invalid and must not be used
+        anymore (they refer to freed memory), obtain them again after the call. Use ``np.copy`` to get an
+        array that is independent of the mesh.
         """
     def copy(self) -> TriMesh3d:
         r"""
@@ -478,10 +478,8 @@ def laplacian_smoothing_parallel(mesh: typing.Union[TriMesh3d, MeshWithData], ve
     Laplacian smoothing of mesh vertices with feature weights
     
     The smoothing is performed inplace and modifies the vertices of the given mesh.
-    For an odd number of iterations, the vertex data of the mesh is replaced: arrays of the vertices
-    obtained before the call (e.g. ``mesh.vertices``, also of the mesh of a :py:class:`MeshWithData`) are
-    views of the old data and become invalid, they must not be used anymore (they refer to freed memory).
-    Obtain the vertices again after the call or copy them before the call (``np.copy``).
+    Arrays of the vertices obtained before the call (e.g. ``mesh.vertices``) are views of the vertex data
+    of the mesh and contain the smoothed positions after the call.
     
     Parameters
     ----------

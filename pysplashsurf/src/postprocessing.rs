@@ -80,10 +80,8 @@ pub fn convert_tris_to_quads<'py>(
 /// Laplacian smoothing of mesh vertices with feature weights
 ///
 /// The smoothing is performed inplace and modifies the vertices of the given mesh.
-/// For an odd number of iterations, the vertex data of the mesh is replaced: arrays of the vertices
-/// obtained before the call (e.g. ``mesh.vertices``, also of the mesh of a :py:class:`MeshWithData`) are
-/// views of the old data and become invalid, they must not be used anymore (they refer to freed memory).
-/// Obtain the vertices again after the call or copy them before the call (``np.copy``).
+/// Arrays of the vertices obtained before the call (e.g. ``mesh.vertices``) are views of the vertex data
+/// of the mesh and contain the smoothed positions after the call.
 ///
 /// Parameters
 /// ----------

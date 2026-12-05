@@ -162,12 +162,12 @@ impl PyTriMesh3d {
 
     /// The `Nx3` array of vertex positions of the mesh
     ///
-    /// The array is a view of the data of the mesh (no copy), writing to it modifies the mesh. Some
-    /// functions replace the data of the mesh: :py:func:`marching_cubes_cleanup` and
-    /// :py:func:`barnacle_decimation` (vertices and triangles) and :py:func:`laplacian_smoothing_parallel`
-    /// (vertices, for an odd number of iterations). Arrays obtained before such a call become invalid and
-    /// must not be used anymore (they refer to freed memory), obtain them again after the call. Use
-    /// ``np.copy`` to get an array that is independent of the mesh.
+    /// The array is a view of the data of the mesh (no copy): writing to it modifies the mesh and changes
+    /// of the mesh in place (e.g. by :py:func:`laplacian_smoothing_parallel`) are visible in it.
+    /// :py:func:`marching_cubes_cleanup` and :py:func:`barnacle_decimation` replace the vertices and
+    /// triangles of the mesh: arrays obtained before such a call become invalid and must not be used
+    /// anymore (they refer to freed memory), obtain them again after the call. Use ``np.copy`` to get an
+    /// array that is independent of the mesh.
     #[getter]
     pub fn vertices<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyUntypedArray>> {
         match &this.borrow().inner {
@@ -178,12 +178,12 @@ impl PyTriMesh3d {
 
     /// The `Mx3` array of vertex indices per triangle
     ///
-    /// The array is a view of the data of the mesh (no copy), writing to it modifies the mesh. Some
-    /// functions replace the data of the mesh: :py:func:`marching_cubes_cleanup` and
-    /// :py:func:`barnacle_decimation` (vertices and triangles) and :py:func:`laplacian_smoothing_parallel`
-    /// (vertices, for an odd number of iterations). Arrays obtained before such a call become invalid and
-    /// must not be used anymore (they refer to freed memory), obtain them again after the call. Use
-    /// ``np.copy`` to get an array that is independent of the mesh.
+    /// The array is a view of the data of the mesh (no copy): writing to it modifies the mesh and changes
+    /// of the mesh in place (e.g. by :py:func:`laplacian_smoothing_parallel`) are visible in it.
+    /// :py:func:`marching_cubes_cleanup` and :py:func:`barnacle_decimation` replace the vertices and
+    /// triangles of the mesh: arrays obtained before such a call become invalid and must not be used
+    /// anymore (they refer to freed memory), obtain them again after the call. Use ``np.copy`` to get an
+    /// array that is independent of the mesh.
     #[getter]
     pub fn triangles<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray2<NumpyUsize>>> {
         match &this.borrow().inner {

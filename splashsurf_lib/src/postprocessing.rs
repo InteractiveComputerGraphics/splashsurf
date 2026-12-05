@@ -44,32 +44,37 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
     if iterations == 0 {
         return;
     }
-    let mut vertex_buffer = mesh.vertices.clone();
+    // Every iteration reads the positions from one buffer and writes the new positions into the other
+    // one (both initially contain the input positions). The buffers alternate such that the last iteration
+    // writes into the vertices of the mesh, so that the mesh keeps its storage (e.g. for views of it in
+    // the Python bindings).
+    let mut buffer = mesh.vertices.clone();
 
-    for _ in 0..iterations {
+    for iteration in 0..iterations {
         profile!("laplacian_smoothing iter");
 
-        std::mem::swap(&mut vertex_buffer, &mut mesh.vertices);
+        let (output, vertex_buffer) = if (iterations - iteration) % 2 == 1 {
+            (mesh.vertices.as_mut_slice(), buffer.as_slice())
+        } else {
+            (buffer.as_mut_slice(), mesh.vertices.as_slice())
+        };
 
-        mesh.vertices
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(i, vertex_i)| {
-                let beta_eff = beta * weights[i];
+        output.par_iter_mut().enumerate().for_each(|(i, vertex_i)| {
+            let beta_eff = beta * weights[i];
 
-                // Compute mean position of neighboring vertices
-                let neighbors = vertex_connectivity.neighbors(i);
-                let mut vertex_sum = Vector3::zeros();
-                for &j in neighbors {
-                    vertex_sum += vertex_buffer[j as usize];
-                }
-                if !neighbors.is_empty() {
-                    let n = R::from_usize(neighbors.len()).unwrap();
-                    vertex_sum /= n;
-                }
+            // Compute mean position of neighboring vertices
+            let neighbors = vertex_connectivity.neighbors(i);
+            let mut vertex_sum = Vector3::zeros();
+            for &j in neighbors {
+                vertex_sum += vertex_buffer[j as usize];
+            }
+            if !neighbors.is_empty() {
+                let n = R::from_usize(neighbors.len()).unwrap();
+                vertex_sum /= n;
+            }
 
-                *vertex_i = vertex_i.scale(R::one() - beta_eff) + vertex_sum.scale(beta_eff);
-            });
+            *vertex_i = vertex_i.scale(R::one() - beta_eff) + vertex_sum.scale(beta_eff);
+        });
     }
 }
 
@@ -1426,6 +1431,55 @@ mod tests {
     use super::*;
     use crate::utils::TestRng;
     use crate::{Parameters, reconstruct_surface};
+
+    /// The mesh keeps the storage of its vertices (e.g. for views of it in the Python bindings) and every
+    /// iteration uses the positions of the previous iteration
+    #[test]
+    fn test_laplacian_smoothing_keeps_vertex_storage() {
+        let mesh = TriMesh3d::<f64> {
+            vertices: vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.1, 0.0),
+                Vector3::new(0.2, 1.0, 0.1),
+                Vector3::new(0.1, 0.3, 1.2),
+            ],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+        };
+        let connectivity = mesh.vertex_vertex_connectivity();
+        let weights = vec![1.0; mesh.vertices.len()];
+
+        for iterations in 0..5 {
+            // Reference: with `beta = 1` every vertex is moved to the mean of its neighbors
+            let mut expected = mesh.vertices.clone();
+            for _ in 0..iterations {
+                let previous = expected.clone();
+                for (i, v) in expected.iter_mut().enumerate() {
+                    let neighbors = connectivity.neighbors(i);
+                    *v = neighbors
+                        .iter()
+                        .map(|&j| previous[j as usize])
+                        .sum::<Vector3<f64>>()
+                        / neighbors.len() as f64;
+                }
+            }
+
+            let mut smoothed = mesh.clone();
+            let storage = smoothed.vertices.as_ptr();
+            par_laplacian_smoothing_inplace(
+                &mut smoothed,
+                &connectivity,
+                iterations,
+                1.0,
+                &weights,
+            );
+            assert_eq!(
+                smoothed.vertices.as_ptr(),
+                storage,
+                "{iterations} iterations"
+            );
+            assert_eq!(smoothed.vertices, expected, "{iterations} iterations");
+        }
+    }
 
     #[test]
     fn test_normal_smoothing_ignores_zero_normals() {
