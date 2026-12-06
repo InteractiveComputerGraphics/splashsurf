@@ -190,6 +190,10 @@ jobs:
   publish:
     name: Publish to crates.io
     runs-on: ubuntu-latest
+    # The secrets of this environment are only available for runs from v* tags or main (see the environment settings)
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/splashsurf
     if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
     needs: [check_format, build_workspace, check_msrv, build_lib_all_features, build_lib_no_default_features, build_release]
     steps:
