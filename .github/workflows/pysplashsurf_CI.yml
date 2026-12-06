@@ -17,7 +17,7 @@ jobs:
     name: Check formatting of pySplashsurf crate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Check formatting of pySplashsurf crate
         run: cargo fmt -- --check
         working-directory: pysplashsurf
@@ -26,7 +26,7 @@ jobs:
     name: Run stub generator
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
       - run: |
           cargo run --bin stub_gen --no-default-features
@@ -58,13 +58,13 @@ jobs:
   #           archs: "armv7l"
   #           enable_test: false
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@v7
   #     - name: Download stub artifact
   #       uses: actions/download-artifact@v8
   #       with:
   #         name: pysplashsurf.pyi
   #         path: pysplashsurf/pysplashsurf/
-  #     - uses: actions/setup-python@v6
+  #     - uses: actions/setup-python@v7
   #       with:
   #         python-version: 3.12
   #     # QEMU is required for non-native archs
@@ -110,13 +110,13 @@ jobs:
       matrix:
         target: [x86_64, i686, aarch64, armv7]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Download stub artifact
         uses: actions/download-artifact@v8
         with:
           name: pysplashsurf.pyi
           path: pysplashsurf/pysplashsurf/
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: 3.12
       - name: Build wheels
@@ -153,13 +153,13 @@ jobs:
   #           archs: "arm64"
   #           macosx_deployment_target: "14.0"
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@v7
   #     - name: Download stub artifact
   #       uses: actions/download-artifact@v8
   #       with:
   #         name: pysplashsurf.pyi
   #         path: pysplashsurf/pysplashsurf/
-  #     - uses: actions/setup-python@v6
+  #     - uses: actions/setup-python@v7
   #       with:
   #         python-version: 3.12
   #     - name: Install cibuildwheel
@@ -190,13 +190,13 @@ jobs:
           - runner: macos-15
             target: aarch64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Download stub artifact
         uses: actions/download-artifact@v8
         with:
           name: pysplashsurf.pyi
           path: pysplashsurf/pysplashsurf/
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: 3.12
       - name: Build wheels
@@ -228,13 +228,13 @@ jobs:
   #         - archs: "x86"
   #           python-version: "win32"
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@v7
   #     - name: Download stub artifact
   #       uses: actions/download-artifact@v8
   #       with:
   #         name: pysplashsurf.pyi
   #         path: pysplashsurf/pysplashsurf/
-  #     - uses: actions/setup-python@v6
+  #     - uses: actions/setup-python@v7
   #       with:
   #         python-version: 3.12
   #     - name: Install cibuildwheel
@@ -272,13 +272,13 @@ jobs:
             target: aarch64
             py-arch: arm64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Download stub artifact
         uses: actions/download-artifact@v8
         with:
           name: pysplashsurf.pyi
           path: pysplashsurf/pysplashsurf/
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: 3.12
           architecture: ${{ matrix.py-arch }}
@@ -303,7 +303,7 @@ jobs:
     needs: generate-stub
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Download stub artifact
         uses: actions/download-artifact@v8
         with:
@@ -334,7 +334,7 @@ jobs:
         with:
           pattern: wheels-*
           merge-multiple: true
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: 3.12
       - name: Install dependencies
@@ -355,8 +355,8 @@ jobs:
     outputs:
       filename: ${{ steps.get_filename.outputs.file_name }}
     steps:
-    - uses: actions/checkout@v6
-    - uses: actions/setup-python@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
         python-version: 3.12
     - name: Build wheels
@@ -381,8 +381,8 @@ jobs:
     needs: build_wheel_dev
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
-    - uses: actions/setup-python@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
         python-version: 3.12
     - name: Download wheel
@@ -419,8 +419,8 @@ jobs:
         shell: bash -l {0}
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
-    - uses: actions/setup-python@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
         python-version: 3.12
     - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
