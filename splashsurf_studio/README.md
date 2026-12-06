@@ -67,6 +67,7 @@ All cached reconstructions can be updated manually using the "Regenerate Cache" 
 
 ## Version History
 
+ - **Version 1.1.0**: Update to `pySplashsurf 0.15.0.0` (much faster reconstruction, fixed weighted Laplacian smoothing, default smoothing weights normalization changed from 13 to 15), drop macOS on Intel (no `pySplashsurf` wheels anymore), macOS on Apple silicon requires macOS 15 or newer
  - **Version 1.0.1**: Split extension into packages per platform, remove image files from package
  - **Version 1.0.0**: Initial submission, based on `pySplashsurf 0.14.0.0`
 
