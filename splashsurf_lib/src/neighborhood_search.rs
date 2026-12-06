@@ -1,8 +1,19 @@
-//! Simple neighborhood search based on spatial hashing
+//! Neighborhood search based on spatial hashing or a dense cell grid
 //!
-//! This module provides basic sequential and parallel neighborhood search implementations using
-//! spatial hashing. The algorithms return per-particle neighborhood list with indices of all particles
-//! that are within the given radius of the particle.
+//! This module provides sequential and parallel neighborhood search implementations. The algorithms
+//! return per-particle neighborhood lists with indices of all particles that are within the given
+//! radius of the particle. All implementations use a grid of cells with the search radius as edge length,
+//! they differ in how the particles of the cells are stored:
+//!  - Spatial hashing ([`neighborhood_search_spatial_hashing`], [`neighborhood_search_spatial_hashing_parallel`],
+//!    [`neighborhood_search_spatial_hashing_flat`]): a hash map from the occupied cells to their particles.
+//!    The memory usage only depends on the number of particles, which suits sparse particles in large domains.
+//!  - Dense cell grid ([`neighborhood_search_dense_grid_flat`]): the particles are sorted by cell into a
+//!    dense array of all cells of the domain. This avoids the hashing and reads the candidates of a particle
+//!    from contiguous memory, which is considerably faster for compact particle distributions, but its
+//!    memory usage grows with the volume of the domain (it falls back to spatial hashing for very sparse inputs).
+//!
+//! The flat variants store all neighbor lists in a single [`FlatNeighborhoodList`] and give identical
+//! results (including the order of the neighbors).
 
 use crate::uniform_grid::UniformGrid;
 use crate::utils::UnsafeSlice;
@@ -234,7 +245,7 @@ pub fn neighborhood_search_spatial_hashing_filtered<I: Index, R: Real>(
 /// Stores particle neighborhood lists contiguously in memory using a second offset array
 ///
 /// The neighbors of particle `i` are `neighbors[offsets[i]..offsets[i + 1]]`. This is the output buffer
-/// of the flat neighborhood searches (e.g. [`neighborhood_search_spatial_hashing_flat`]), which fill it in
+/// of the flat neighborhood searches (e.g. [`neighborhood_search_dense_grid_flat`]), which fill it in
 /// place and reuse its allocations. Therefore, its fields are public and their consistency is not enforced.
 /// The accessors have the same names and semantics as the ones of [`VertexVertexConnectivity`](crate::mesh::VertexVertexConnectivity),
 /// which can be created from the two arrays without copying with
@@ -343,9 +354,11 @@ impl<T: AsRef<[Vec<usize>]> + ?Sized> NeighborhoodList for T {
     }
 }
 
-/// Performs a neighborhood search (sequential implementation, returning a [`FlatNeighborhoodList`])
+/// Performs a neighborhood search using spatial hashing (sequential implementation, returning a [`FlatNeighborhoodList`])
 ///
 /// Returns the indices of all neighboring particles in the given search radius per particle as a [`FlatNeighborhoodList`].
+/// See [`neighborhood_search_spatial_hashing_flat_filtered`] for the performance characteristics and
+/// [`neighborhood_search_dense_grid_flat`] for an alternative implementation with identical results.
 pub fn neighborhood_search_spatial_hashing_flat<I: Index, R: Real>(
     domain: &Aabb3d<R>,
     particle_positions: &[Vector3<R>],
@@ -363,11 +376,17 @@ pub fn neighborhood_search_spatial_hashing_flat<I: Index, R: Real>(
     )
 }
 
-/// Performs a neighborhood search (sequential implementation, with filter, returning a [`FlatNeighborhoodList`])
+/// Performs a neighborhood search using spatial hashing (sequential implementation, with filter, returning a [`FlatNeighborhoodList`])
 ///
 /// Returns the indices of all neighboring particles in the given search radius per particle as a [`FlatNeighborhoodList`].
 /// The filter specifies which particles the neighbor lists should be computed for (`true`: compute neighbors).
 /// Note that the particles that were filtered out will still appear in the neighbor lists of the particles that were not filtered out.
+///
+/// The particles are stored in a hash map from the occupied cells (with the search radius as edge length)
+/// to the particles in the cell. Its memory usage only depends on the number of particles, so it is suited
+/// for sparse particle distributions in large domains. The hash lookups and the scattered particle storage
+/// make it slower than [`neighborhood_search_dense_grid_flat_filtered`] for compact particle distributions,
+/// which gives identical results (including the order of the neighbors).
 pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
     domain: &Aabb3d<R>,
     particle_positions: &[Vector3<R>],
@@ -375,7 +394,68 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
     neighborhood_list: &mut FlatNeighborhoodList,
     filter: impl Fn(usize) -> bool,
 ) {
-    neighborhood_search_flat_filtered_impl::<I, R, true, false>(
+    profile!("neighborhood_search_spatial_hashing_flat_filtered");
+
+    let grid = init_flat_neighborhood_search(
+        domain,
+        particle_positions,
+        search_radius,
+        neighborhood_list,
+        &mut Vec::new(),
+    );
+    collect_neighbors_spatial_hashing_flat_filtered::<I, R, true, false>(
+        &grid,
+        particle_positions,
+        search_radius * search_radius,
+        neighborhood_list,
+        &mut Vec::new(),
+        filter,
+    );
+}
+
+/// Performs a neighborhood search using a dense cell grid (sequential implementation, returning a [`FlatNeighborhoodList`])
+///
+/// Returns the indices of all neighboring particles in the given search radius per particle as a [`FlatNeighborhoodList`].
+/// See [`neighborhood_search_dense_grid_flat_filtered`] for the performance characteristics and
+/// [`neighborhood_search_spatial_hashing_flat`] for an alternative implementation with identical results.
+pub fn neighborhood_search_dense_grid_flat<I: Index, R: Real>(
+    domain: &Aabb3d<R>,
+    particle_positions: &[Vector3<R>],
+    search_radius: R,
+    neighborhood_list: &mut FlatNeighborhoodList,
+) {
+    profile!("neighborhood_search_dense_grid_flat");
+
+    neighborhood_search_dense_grid_flat_filtered::<I, R>(
+        domain,
+        particle_positions,
+        search_radius,
+        neighborhood_list,
+        |_| true,
+    )
+}
+
+/// Performs a neighborhood search using a dense cell grid (sequential implementation, with filter, returning a [`FlatNeighborhoodList`])
+///
+/// Returns the indices of all neighboring particles in the given search radius per particle as a [`FlatNeighborhoodList`].
+/// The filter specifies which particles the neighbor lists should be computed for (`true`: compute neighbors).
+/// Note that the particles that were filtered out will still appear in the neighbor lists of the particles that were not filtered out.
+///
+/// The particles are sorted by their cell (with the search radius as edge length) into a dense array of
+/// all cells of the domain, so the candidates of a particle are read from a few contiguous ranges of
+/// memory without hashing. This makes it considerably faster than
+/// [`neighborhood_search_spatial_hashing_flat_filtered`] for compact particle distributions, e.g. the
+/// subdomains of the reconstruction, and gives identical results (including the order of the neighbors).
+/// Its memory usage grows with the number of cells of the domain: if the domain has many more cells than
+/// there are particles (sparse particles in a large domain), it falls back to spatial hashing.
+pub fn neighborhood_search_dense_grid_flat_filtered<I: Index, R: Real>(
+    domain: &Aabb3d<R>,
+    particle_positions: &[Vector3<R>],
+    search_radius: R,
+    neighborhood_list: &mut FlatNeighborhoodList,
+    filter: impl Fn(usize) -> bool,
+) {
+    neighborhood_search_dense_grid_flat_filtered_impl::<I, R, true, false>(
         domain,
         particle_positions,
         search_radius,
@@ -386,7 +466,7 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
     )
 }
 
-/// Performs a neighborhood search like [`neighborhood_search_spatial_hashing_flat_filtered`] and additionally stores the squared distance of every neighbor
+/// Performs a neighborhood search like [`neighborhood_search_dense_grid_flat_filtered`] and additionally stores the squared distance of every neighbor
 ///
 /// The squared distances are stored in the same order as `neighborhood_list.neighbors`, i.e. the squared
 /// distances of the neighbors of particle `i` are `squared_distances[offsets[i]..offsets[i + 1]]`.
@@ -395,7 +475,7 @@ pub fn neighborhood_search_spatial_hashing_flat_filtered<I: Index, R: Real>(
 /// If `store_indices` is `false`, only the offsets `neighborhood_list.offsets` and the squared distances
 /// are computed and `neighborhood_list.neighbors` is left empty.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances<
+pub(crate) fn neighborhood_search_dense_grid_flat_filtered_with_squared_distances<
     I: Index,
     R: Real,
 >(
@@ -409,7 +489,7 @@ pub(crate) fn neighborhood_search_spatial_hashing_flat_filtered_with_squared_dis
     filter: impl Fn(usize) -> bool,
 ) {
     if store_indices {
-        neighborhood_search_flat_filtered_impl::<I, R, true, true>(
+        neighborhood_search_dense_grid_flat_filtered_impl::<I, R, true, true>(
             domain,
             particle_positions,
             search_radius,
@@ -419,7 +499,7 @@ pub(crate) fn neighborhood_search_spatial_hashing_flat_filtered_with_squared_dis
             filter,
         )
     } else {
-        neighborhood_search_flat_filtered_impl::<I, R, false, true>(
+        neighborhood_search_dense_grid_flat_filtered_impl::<I, R, false, true>(
             domain,
             particle_positions,
             search_radius,
@@ -431,23 +511,14 @@ pub(crate) fn neighborhood_search_spatial_hashing_flat_filtered_with_squared_dis
     }
 }
 
-/// Implementation of the flat neighborhood search, stores the indices and/or the squared distances of the neighbors
-fn neighborhood_search_flat_filtered_impl<
-    I: Index,
-    R: Real,
-    const STORE_INDICES: bool,
-    const STORE_DISTANCES: bool,
->(
+/// Checks the parameters of a flat neighborhood search, clears the output and returns the grid of the search
+fn init_flat_neighborhood_search<I: Index, R: Real>(
     domain: &Aabb3d<R>,
     particle_positions: &[Vector3<R>],
     search_radius: R,
     neighborhood_list: &mut FlatNeighborhoodList,
     squared_distances: &mut Vec<R>,
-    enable_simd: bool,
-    filter: impl Fn(usize) -> bool,
-) {
-    profile!("neighborhood_search_spatial_hashing_flat_filtered");
-
+) -> UniformGrid<I, R> {
     assert!(
         search_radius > R::zero(),
         "Search radius for neighborhood search has to be positive!"
@@ -461,20 +532,43 @@ fn neighborhood_search_flat_filtered_impl<
         "Domain for neighborhood search cannot be degenerate!"
     );
 
-    let search_radius_squared = search_radius * search_radius;
+    neighborhood_list.offsets.clear();
+    neighborhood_list
+        .offsets
+        .resize(particle_positions.len() + 1, 0);
+    neighborhood_list.neighbors.clear();
+    squared_distances.clear();
 
     // Create a new grid for neighborhood search
-    let grid = UniformGrid::from_aabb(domain, search_radius)
-        .expect("Failed to construct grid for neighborhood search!");
+    UniformGrid::from_aabb(domain, search_radius)
+        .expect("Failed to construct grid for neighborhood search!")
+}
 
-    {
-        neighborhood_list.offsets.clear();
-        neighborhood_list
-            .offsets
-            .resize(particle_positions.len() + 1, 0);
-        neighborhood_list.neighbors.clear();
-        squared_distances.clear();
-    }
+/// Implementation of the dense cell grid neighborhood search, stores the indices and/or the squared distances of the neighbors
+fn neighborhood_search_dense_grid_flat_filtered_impl<
+    I: Index,
+    R: Real,
+    const STORE_INDICES: bool,
+    const STORE_DISTANCES: bool,
+>(
+    domain: &Aabb3d<R>,
+    particle_positions: &[Vector3<R>],
+    search_radius: R,
+    neighborhood_list: &mut FlatNeighborhoodList,
+    squared_distances: &mut Vec<R>,
+    enable_simd: bool,
+    filter: impl Fn(usize) -> bool,
+) {
+    profile!("neighborhood_search_dense_grid_flat_filtered");
+
+    let grid = init_flat_neighborhood_search(
+        domain,
+        particle_positions,
+        search_radius,
+        neighborhood_list,
+        squared_distances,
+    );
+    let search_radius_squared = search_radius * search_radius;
 
     // Use a dense cell grid (counting sort of the particles by cell) if the number of cells is not
     // excessive compared to the number of particles, otherwise fall back to spatial hashing
@@ -495,74 +589,95 @@ fn neighborhood_search_flat_filtered_impl<
             enable_simd,
             filter,
         );
-        return;
+    } else {
+        collect_neighbors_spatial_hashing_flat_filtered::<I, R, STORE_INDICES, STORE_DISTANCES>(
+            &grid,
+            particle_positions,
+            search_radius_squared,
+            neighborhood_list,
+            squared_distances,
+            filter,
+        );
     }
+}
 
+/// Collects neighbors using spatial hashing (map from cell -> enclosed particles)
+fn collect_neighbors_spatial_hashing_flat_filtered<
+    I: Index,
+    R: Real,
+    const STORE_INDICES: bool,
+    const STORE_DISTANCES: bool,
+>(
+    grid: &UniformGrid<I, R>,
+    particle_positions: &[Vector3<R>],
+    search_radius_squared: R,
+    neighborhood_list: &mut FlatNeighborhoodList,
+    squared_distances: &mut Vec<R>,
+    filter: impl Fn(usize) -> bool,
+) {
     // Map for spatially hashed storage of all particles (map from cell -> enclosed particles)
     let particles_per_cell =
-        sequential_generate_cell_to_particle_map_with_positions::<I, R>(&grid, particle_positions);
+        sequential_generate_cell_to_particle_map_with_positions::<I, R>(grid, particle_positions);
 
-    {
-        profile!("collect particle neighbors");
-        let mut cell_buffer = Vec::with_capacity(27);
-        let mut candidate_buffer = Vec::with_capacity(1000);
-        let mut n = 0;
-        for (particle_i, pos_i) in particle_positions.iter().enumerate() {
-            // Store start index of the current particle neighbor list
-            neighborhood_list.offsets[particle_i] = n;
+    profile!("collect particle neighbors");
+    let mut cell_buffer = Vec::with_capacity(27);
+    let mut candidate_buffer = Vec::with_capacity(1000);
+    let mut n = 0;
+    for (particle_i, pos_i) in particle_positions.iter().enumerate() {
+        // Store start index of the current particle neighbor list
+        neighborhood_list.offsets[particle_i] = n;
 
-            if !filter(particle_i) {
-                continue;
-            }
-
-            // Cell of the current particle
-            let current_cell = grid.get_cell(grid.enclosing_cell(pos_i)).unwrap();
-
-            // Collect indices of cells to check
-            cell_buffer.clear();
-            cell_buffer.extend(
-                grid.cells_adjacent_to_cell(&current_cell)
-                    .chain(std::iter::once(current_cell))
-                    .map(|c| grid.flatten_cell_index(&c)),
-            );
-
-            // Compute the total number of particles that are neighbor candidates
-            let num_candidates: usize = cell_buffer
-                .iter()
-                .filter_map(|c| particles_per_cell.get(c))
-                .map(|(indices, _)| indices.len())
-                .sum();
-            candidate_buffer.resize(num_candidates, (0, R::zero()));
-
-            // Compute distances to all neighbor candidates
-            let mut counter = 0;
-            cell_buffer
-                .iter()
-                .filter_map(|c| particles_per_cell.get(c))
-                .for_each(|(indices, positions)| {
-                    for (&particle_j, pos_j) in indices.iter().zip(positions.iter()) {
-                        candidate_buffer[counter] = (particle_j, (pos_j - pos_i).norm_squared());
-                        counter += 1;
-                    }
-                });
-
-            // Filter for particles that are actually neighbors
-            for &(idx, dist) in candidate_buffer
-                .iter()
-                .filter(|(idx, dist)| *idx != particle_i && *dist < search_radius_squared)
-            {
-                if STORE_INDICES {
-                    neighborhood_list.neighbors.push(idx);
-                }
-                if STORE_DISTANCES {
-                    squared_distances.push(dist);
-                }
-                n += 1;
-            }
+        if !filter(particle_i) {
+            continue;
         }
-        // Store end of the last neighbor list
-        *neighborhood_list.offsets.last_mut().unwrap() = n;
+
+        // Cell of the current particle
+        let current_cell = grid.get_cell(grid.enclosing_cell(pos_i)).unwrap();
+
+        // Collect indices of cells to check
+        cell_buffer.clear();
+        cell_buffer.extend(
+            grid.cells_adjacent_to_cell(&current_cell)
+                .chain(std::iter::once(current_cell))
+                .map(|c| grid.flatten_cell_index(&c)),
+        );
+
+        // Compute the total number of particles that are neighbor candidates
+        let num_candidates: usize = cell_buffer
+            .iter()
+            .filter_map(|c| particles_per_cell.get(c))
+            .map(|(indices, _)| indices.len())
+            .sum();
+        candidate_buffer.resize(num_candidates, (0, R::zero()));
+
+        // Compute distances to all neighbor candidates
+        let mut counter = 0;
+        cell_buffer
+            .iter()
+            .filter_map(|c| particles_per_cell.get(c))
+            .for_each(|(indices, positions)| {
+                for (&particle_j, pos_j) in indices.iter().zip(positions.iter()) {
+                    candidate_buffer[counter] = (particle_j, (pos_j - pos_i).norm_squared());
+                    counter += 1;
+                }
+            });
+
+        // Filter for particles that are actually neighbors
+        for &(idx, dist) in candidate_buffer
+            .iter()
+            .filter(|(idx, dist)| *idx != particle_i && *dist < search_radius_squared)
+        {
+            if STORE_INDICES {
+                neighborhood_list.neighbors.push(idx);
+            }
+            if STORE_DISTANCES {
+                squared_distances.push(dist);
+            }
+            n += 1;
+        }
     }
+    // Store end of the last neighbor list
+    *neighborhood_list.offsets.last_mut().unwrap() = n;
 }
 
 /// Calls `visit(begin, end)` for the ranges of the sorted particle storage of the dense cell grid that contain the neighbor candidates of a particle
@@ -1336,7 +1451,7 @@ pub struct NeighborhoodStats {
 }
 
 /// Computes stats (avg. neighbors, histogram) of the given neighborhood list
-pub fn compute_neigborhood_stats(neighborhood_list: &[Vec<usize>]) -> NeighborhoodStats {
+pub fn compute_neighborhood_stats(neighborhood_list: &[Vec<usize>]) -> NeighborhoodStats {
     let mut max_neighbors = 0;
     let mut total_neighbors = 0;
     let mut particles_with_neighbors = 0;
@@ -1496,7 +1611,7 @@ mod tests {
         domain.grow_uniformly(search_radius);
         let filter = |i: usize| i % 3 != 1;
 
-        // Neighbor indices only
+        // Neighbor indices only (spatial hashing as reference)
         let mut reference = FlatNeighborhoodList::default();
         neighborhood_search_spatial_hashing_flat_filtered::<i64, R>(
             &domain,
@@ -1506,10 +1621,21 @@ mod tests {
             filter,
         );
 
+        // Neighbor indices only (dense cell grid), identical including the order of the neighbors
+        let mut dense_grid = FlatNeighborhoodList::default();
+        neighborhood_search_dense_grid_flat_filtered::<i64, R>(
+            &domain,
+            &particles,
+            search_radius,
+            &mut dense_grid,
+            filter,
+        );
+        assert_eq!(dense_grid, reference);
+
         // Indices and squared distances (scalar implementation)
         let mut with_indices = FlatNeighborhoodList::default();
         let mut distances_with_indices = Vec::new();
-        neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances::<i64, R>(
+        neighborhood_search_dense_grid_flat_filtered_with_squared_distances::<i64, R>(
             &domain,
             &particles,
             search_radius,
@@ -1523,7 +1649,7 @@ mod tests {
         // Squared distances only (SIMD implementation if supported)
         let mut without_indices = FlatNeighborhoodList::default();
         let mut distances_without_indices = Vec::new();
-        neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances::<i64, R>(
+        neighborhood_search_dense_grid_flat_filtered_with_squared_distances::<i64, R>(
             &domain,
             &particles,
             search_radius,
@@ -1574,5 +1700,34 @@ mod tests {
     #[test]
     fn test_squared_distances_identical_f64() {
         check_squared_distances::<f64>(true);
+    }
+
+    #[test]
+    fn test_dense_grid_fallback_identical() {
+        let particles = test_particles::<f32>(2000);
+        let search_radius = 0.1;
+        // A domain with many more cells than particles, the dense cell grid search falls back to spatial hashing
+        let mut domain = Aabb3d::par_from_points(&particles);
+        domain.grow_uniformly(10.0);
+        let filter = |i: usize| i % 3 != 1;
+
+        let mut reference = FlatNeighborhoodList::default();
+        neighborhood_search_spatial_hashing_flat_filtered::<i64, f32>(
+            &domain,
+            &particles,
+            search_radius,
+            &mut reference,
+            filter,
+        );
+        let mut dense_grid = FlatNeighborhoodList::default();
+        neighborhood_search_dense_grid_flat_filtered::<i64, f32>(
+            &domain,
+            &particles,
+            search_radius,
+            &mut dense_grid,
+            filter,
+        );
+        assert_eq!(dense_grid, reference);
+        assert!(reference.neighbors.len() > particles.len());
     }
 }

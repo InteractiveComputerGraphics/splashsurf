@@ -217,7 +217,7 @@ With these parameters, a scene with 13353401 particles is reconstructed in less 
 [20:34:32.351][INFO]         subdomain density computation: ≈100.00%, 2.15ms avg, 1275 calls (total: 2.739s)
 [20:34:32.351][INFO]           collect subdomain data: 0.79%, 0.02ms avg, 1275 calls (total: 0.022s)
 [20:34:32.351][INFO]           initialize particle filter: 0.60%, 0.01ms avg, 1275 calls (total: 0.016s)
-[20:34:32.351][INFO]           neighborhood_search_spatial_hashing_flat_filtered: 83.41%, 1.79ms avg, 1275 calls (total: 2.285s)
+[20:34:32.351][INFO]           neighborhood_search_dense_grid_flat_filtered: 83.41%, 1.79ms avg, 1275 calls (total: 2.285s)
 [20:34:32.351][INFO]             sort particles into dense cell grid: 5.36%, 0.10ms avg, 1275 calls (total: 0.122s)
 [20:34:32.351][INFO]             collect particle neighbors: 94.43%, 1.69ms avg, 1275 calls (total: 2.157s)
 [20:34:32.351][INFO]           sequential_compute_particle_densities_filtered: 13.73%, 0.30ms avg, 1275 calls (total: 0.376s)

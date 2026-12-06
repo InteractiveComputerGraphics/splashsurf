@@ -19,6 +19,7 @@ The following changes are present in the `main` branch of the repository and are
  - Lib: `HalfEdgeTriMesh::half_edges` is no longer a public field (use the methods `half_edges`, `half_edge_at` and `num_half_edges`) and `opposite_mut` was removed. Meshes are limited to `u32::MAX - 1` vertices, triangles and half-edges (about 1.43 billion triangles for closed meshes, see `limits::MAX_HALF_EDGE_MESH_ELEMENTS`), larger meshes panic
  - Lib: `par_laplacian_smoothing_inplace` and `par_laplacian_smoothing_normals_inplace` panic with a descriptive message if the connectivity (or the weights) do not have one entry per vertex (previously an index out of bounds panic, or silently accepted for longer inputs)
  - Lib: `FlatNeighborhoodList::neighbor_ptr` was renamed to `offsets` and `FlatNeighborhoodList::to_vec_vec` takes `&self`
+ - Lib: `neighborhood_search::compute_neigborhood_stats` was renamed to `compute_neighborhood_stats` and accepts a slice of neighbor lists
  - Lib: `SphInterpolator::new` panics if the compact support radius is not positive
  - Lib: `mesh::vtk_helper::mesh_to_unstructured_grid` requires the cell type of the mesh to be `Sync`
  - Lib: The `Real` trait no longer requires `num_traits::Bounded` (it was only needed by the removed R-tree), use `RealField::max_value` and `min_value` instead
@@ -46,13 +47,14 @@ The following changes are present in the `main` branch of the repository and are
 
  - Lib: Add `Parameters::weighted_neighbor_counts` to compute per-particle weighted neighbor counts during the density computation (returned in `SurfaceReconstruction::particle_weighted_neighbor_counts`), without global neighborhood lists. `density_map::compute_weighted_neighbor_counts` and `weighted_neighbor_count_contribution` compute them from existing neighborhood lists
  - Py: Add the `weighted_neighbor_counts` argument of `reconstruct_surface` and `SurfaceReconstruction.particle_weighted_neighbor_counts`, document the returned data of `reconstruction_pipeline`
+ - Lib: Add the flat neighborhood searches `neighborhood_search_dense_grid_flat` and `neighborhood_search_dense_grid_flat_filtered` (used by the subdomain-grid reconstruction): a dense cell grid instead of spatial hashing, considerably faster for compact particle distributions, with identical results. The spatial hashing searches remain available for sparse particles in large domains
  - Lib: The new module `limits` collects the size limits of the data structures with 32-bit indices, with checks (`check_half_edge_mesh`, `check_vertex_connectivity`). The subdomain-grid reconstruction returns an error instead of panicking if the domain is too large for the SIMD level-set evaluation, and the mesh cleanup falls back to sequential collapses for very large grids
  - CLI: The `reconstruction_pipeline` checks the size limits of the enabled post-processing directly after the reconstruction and returns an error naming the steps to disable
  - Lib: `mesh::VertexVertexConnectivity` stores the neighbor lists of all vertices in a single flat array, with checked access (`get_neighbors`) and access to the flat storage (`offsets`, `flat_neighbors`, `into_offsets_and_neighbors`)
  - Py: `marching_cubes_cleanup` returns the `VertexVertexConnectivity` of the simplified mesh (like `barnacle_decimation`), so it can be reused for the smoothing
  - Lib: `FlatNeighborhoodList` has the same accessors as `VertexVertexConnectivity` and implements `Clone`, `Debug`, `PartialEq` and `Eq`
  - Lib: Add the iterator `HalfEdgeTriMesh::half_edges` and implement `PartialEq` and `Eq` for `HalfEdge`
- - Lib: `NeighborhoodList` has a provided `is_empty` method and `compute_neigborhood_stats` accepts a slice of neighbor lists
+ - Lib: `NeighborhoodList` has a provided `is_empty` method
 
 ### Performance improvements
 

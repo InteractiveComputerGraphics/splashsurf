@@ -40,7 +40,7 @@ use crate::kernel::{CubicSplineKernel, SymmetricKernel3d};
 use crate::marching_cubes::marching_cubes_lut::marching_cubes_triangulation_iter;
 use crate::mesh::{HexMesh3d, TriMesh3d};
 use crate::neighborhood_search::{
-    FlatNeighborhoodList, neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances,
+    FlatNeighborhoodList, neighborhood_search_dense_grid_flat_filtered_with_squared_distances,
     neighborhood_search_spatial_hashing_parallel,
 };
 use crate::topology::Direction;
@@ -910,7 +910,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
             // The neighborhood search stores the squared distances of the neighbors, so the densities and
             // weighted neighbor counts can be computed without accessing the particle positions again.
             // The indices of the neighbors are only stored if the global neighborhood lists are requested.
-            neighborhood_search_spatial_hashing_flat_filtered_with_squared_distances::<I, R>(
+            neighborhood_search_dense_grid_flat_filtered_with_squared_distances::<I, R>(
                 &margin_aabb,
                 subdomain_particles,
                 parameters.compact_support_radius,
