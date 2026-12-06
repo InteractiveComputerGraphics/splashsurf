@@ -83,10 +83,11 @@ impl<'a, T> UnsafeSlice<'a, T> {
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn slice_mut_unchecked(&self, start: usize, len: usize) -> &mut [T] {
         debug_assert!(start + len <= self.len(), "range out of bounds");
-        // SAFETY: as above, the caller guarantees exclusive access to the range
+        // SAFETY: as above, the caller guarantees exclusive access to the range. The pointer is
+        // obtained through `UnsafeCell::raw_get`, which permits writes through a shared reference.
         unsafe {
             let cells = self.slice.get_unchecked(start..start + len);
-            &mut *(cells as *const [UnsafeCell<T>] as *mut [T])
+            std::slice::from_raw_parts_mut(UnsafeCell::raw_get(cells.as_ptr()), len)
         }
     }
 }
