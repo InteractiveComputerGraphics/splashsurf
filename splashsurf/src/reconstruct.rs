@@ -253,7 +253,7 @@ pub(crate) struct ReconstructSubcommandArgs {
     )]
     pub mesh_smoothing_weights: Switch,
     /// Override a manual normalization value from weighted number of neighbors to mesh smoothing weights
-    #[arg(help_heading = ARGS_SMOOTHING, long, default_value = "13.0")]
+    #[arg(help_heading = ARGS_SMOOTHING, long, default_value = "15.0")]
     pub mesh_smoothing_weights_normalization: f64,
     /// Enable writing the smoothing weights as a vertex attribute to the output mesh file
     #[arg(
@@ -528,7 +528,7 @@ impl ReconstructionPostprocessingParameters {
             mesh_smoothing_iters: None,
             mesh_smoothing_weights: false,
             // Same default as the CLI argument
-            mesh_smoothing_weights_normalization: 13.0,
+            mesh_smoothing_weights_normalization: 15.0,
             generate_quads: false,
             quad_max_edge_diag_ratio: 0.0,
             quad_max_normal_angle: 0.0,

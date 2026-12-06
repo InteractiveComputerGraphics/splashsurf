@@ -406,7 +406,7 @@ Mesh smoothing:
       --mesh-smoothing-weights=<off|on>
           Enable feature weights for mesh smoothing if mesh smoothing enabled. Preserves isolated particles even under strong smoothing [default: off] [possible values: off, on]
       --mesh-smoothing-weights-normalization <MESH_SMOOTHING_WEIGHTS_NORMALIZATION>
-          Override a manual normalization value from weighted number of neighbors to mesh smoothing weights [default: 13.0]
+          Override a manual normalization value from weighted number of neighbors to mesh smoothing weights [default: 15.0]
       --output-smoothing-weights=<off|on>
           Enable writing the smoothing weights as a vertex attribute to the output mesh file [default: off] [possible values: off, on]
 

@@ -245,7 +245,7 @@ class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
     mesh_smoothing_weights_normalization: bpy.props.FloatProperty(
         name="Smoothing Weights Normalization Factor",
         description="Normalization factor for smoothing weights",
-        default=13.0,
+        default=15.0,
         update=property_callback
     )
     

@@ -218,7 +218,7 @@ def args_to_props(args: dict, props):
     props.smoothing_length = float(args.get("l", 2.0))
     props.iso_surface_threshold = float(args.get("t", 0.6))
     props.output_smoothing_weights = args.get("output-smoothing-weights", "off").lower() == "on"
-    props.mesh_smoothing_weights_normalization = float(args.get("mesh-smoothing-weights-normalization", 13.0))
+    props.mesh_smoothing_weights_normalization = float(args.get("mesh-smoothing-weights-normalization", 15.0))
     props.mesh_smoothing_iters = int(args.get("mesh-smoothing-iters", 25))
     props.normals_smoothing_iters = int(args.get("normals-smoothing-iters", 10))
     props.sph_normals = args.get("sph-normals", "off").lower() == "on"
