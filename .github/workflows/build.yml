@@ -22,7 +22,7 @@ jobs:
     name: Run cargo fmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Check format
         run: cargo fmt -- --check
 
@@ -30,7 +30,7 @@ jobs:
     name: Check and build entire workspace
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
       with:
         lfs: true
     - name: Update rust toolchain
@@ -39,7 +39,7 @@ jobs:
         rustup default stable
         rustup --version
     - name: Cache rust dependencies
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -61,7 +61,7 @@ jobs:
     name: Check minimum supported Rust version (MSRV)
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
     - name: Install MSRV toolchain (rust-version of the workspace)
       id: msrv
       run: |
@@ -73,7 +73,7 @@ jobs:
         rustup default "$MSRV"
         rustc --version
     - name: Cache rust dependencies
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -96,7 +96,7 @@ jobs:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           lfs: true
       - name: Update rust toolchain
@@ -105,7 +105,7 @@ jobs:
           rustup default stable
           rustup --version
       - name: Cache rust dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -121,7 +121,7 @@ jobs:
     name: Build splashsurf_lib with all features
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           lfs: true
       - name: Update rust toolchain
@@ -130,7 +130,7 @@ jobs:
           rustup default stable
           rustup --version
       - name: Cache rust dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -151,7 +151,7 @@ jobs:
     name: Build splashsurf_lib with no default features
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           lfs: true
       - name: Update rust toolchain
@@ -160,7 +160,7 @@ jobs:
           rustup default stable
           rustup --version
       - name: Cache rust dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -197,7 +197,7 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
     needs: [check_format, build_workspace, check_msrv, build_lib_all_features, build_lib_no_default_features, build_release]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Update rust toolchain
         run: |
           rustup update stable
