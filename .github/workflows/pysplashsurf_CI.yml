@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: moonrepo/setup-rust@v1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
       - run: |
           cargo run --bin stub_gen --no-default-features
         working-directory: pysplashsurf
@@ -120,7 +120,7 @@ jobs:
         with:
           python-version: 3.12
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
           args: --release --out wheelhouse --auditwheel repair -m pysplashsurf/Cargo.toml -i python3.12
@@ -200,7 +200,7 @@ jobs:
         with:
           python-version: 3.12
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
           args: --release --out wheelhouse -m pysplashsurf/Cargo.toml -i python3.12
@@ -283,7 +283,7 @@ jobs:
           python-version: 3.12
           architecture: ${{ matrix.py-arch }}
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
           args: --release --out wheelhouse -m pysplashsurf/Cargo.toml -i python3.12
@@ -310,7 +310,7 @@ jobs:
           name: pysplashsurf.pyi
           path: pysplashsurf/pysplashsurf/
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: sdist
           args: --out dist -m pysplashsurf/Cargo.toml
@@ -356,7 +356,7 @@ jobs:
       with:
         python-version: 3.12
     - name: Build wheels
-      uses: PyO3/maturin-action@v1
+      uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
       with:
         target: x86_64
         args: --release --out dist --auditwheel repair -m pysplashsurf/Cargo.toml -i python3.12
@@ -389,7 +389,7 @@ jobs:
     - name: Append output to file
       run: |
         echo "./dist/${{ needs.build_wheel_dev.outputs.filename }}" >> pysplashsurf/pysplashsurf/docs/requirements.txt
-    - uses: ammaraskar/sphinx-action@8.2.3
+    - uses: ammaraskar/sphinx-action@54e52bfb642e9b60ea5b6bcb05fe3f74b40d290a # 8.2.3
       with:
         docs-folder: "pysplashsurf/pysplashsurf/docs/"
     - uses: actions/upload-artifact@v7
@@ -418,7 +418,7 @@ jobs:
     - uses: actions/setup-python@v6
       with:
         python-version: 3.12
-    - uses: mamba-org/setup-micromamba@v3
+    - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
       with:
         environment-file: pysplashsurf/python_environment.yaml
         init-shell: >-
@@ -435,7 +435,7 @@ jobs:
     - name: Install splashsurf CLI
       run: cargo install splashsurf --path ./splashsurf
     - name: Run pytest
-      uses: pavelzw/pytest-action@v2
+      uses: pavelzw/pytest-action@510c5e90c360a185039bea56ce8b3e7e51a16507 # v2.2.0
       with:
         verbose: true
         emoji: false

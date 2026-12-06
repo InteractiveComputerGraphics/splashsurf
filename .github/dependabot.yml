@@ -1,0 +1,11 @@
+# Keeps the actions of the workflows up to date, including the third-party actions pinned to commit SHAs
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
