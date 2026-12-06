@@ -4,7 +4,7 @@ The following changes are present in the `main` branch of the repository and are
 
 ### Headliners
 
- - Much faster reconstruction and post-processing with lower peak memory usage: the "canyon" scene (13.4M particles) with the recommended post-processing is about 7x faster (5.6 s to 0.75 s on an Apple M5 Pro, see [BENCHMARKS](BENCHMARKS.md), and 6.4x/7.2x at the finer `-c=0.75` on the M5 Pro and an AMD Ryzen 9 5950X), the plain reconstruction is 2–2.5x faster
+ - Much faster reconstruction and post-processing with lower peak memory usage: the "canyon" scene (13.4M particles) with the recommended post-processing is 6.4x faster on an Apple M5 Pro (11.4 s to 1.78 s, see [BENCHMARKS](BENCHMARKS.md)) and 7.2x faster on an AMD Ryzen 9 5950X (28.8 s to 3.97 s), the plain reconstruction is 2–2.5x faster
  - Deterministic output: the subdomain-grid reconstruction (the default except for small domains), including the post-processing of the CLI, gives identical results for repeated runs and any number of threads
  - Python: `reconstruct_surface` now takes all lengths in absolute units as documented (breaking, see below)
  - Rust library: the vertex connectivity and the half-edge mesh use compact flat storage with 32-bit indices (breaking, with documented size limits in the new `limits` module), MSRV 1.95
