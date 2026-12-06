@@ -185,6 +185,118 @@ pub fn sequential_compute_particle_densities_filtered<
     }
 }
 
+/// Returns the contribution of a neighbor at the given squared distance to the weighted neighbor count of a particle
+///
+/// The weighted neighbor count of a particle `i` is defined as `sum_j (1 - |x_i - x_j|^2 / h^2)` over all
+/// neighbors `j` within the compact support radius `h`. It is used e.g. for the weights of the feature
+/// preserving weighted Laplacian smoothing of the reconstructed surface (see the `splashsurf` CLI).
+#[inline(always)]
+pub fn weighted_neighbor_count_contribution<R: Real>(
+    squared_distance: R,
+    squared_compact_support_radius: R,
+) -> R {
+    R::one() - (squared_distance / squared_compact_support_radius).clamp(R::zero(), R::one())
+}
+
+/// Computes the weighted neighbor counts of all particles from (global) neighborhood lists
+///
+/// The weighted neighbor count of a particle `i` is `sum_j (1 - |x_i - x_j|^2 / h^2)` over all neighbors `j` in
+/// its neighborhood list, where `h` is the compact support radius (see [`weighted_neighbor_count_contribution`]).
+/// The neighborhood lists should contain all neighbors within the compact support radius (excluding the particle
+/// itself), e.g. as returned by [`crate::neighborhood_search::neighborhood_search_spatial_hashing_parallel`] or in
+/// [`SurfaceReconstruction::particle_neighbors`](crate::SurfaceReconstruction::particle_neighbors). The result is
+/// written to `weighted_neighbor_counts` (one value per particle, previous contents are discarded).
+///
+/// The reconstruction can compute the same values more efficiently as part of the density computation, see
+/// [`Parameters::weighted_neighbor_counts`](crate::Parameters::weighted_neighbor_counts).
+pub fn compute_weighted_neighbor_counts<R: Real>(
+    particle_positions: &[Vector3<R>],
+    particle_neighbor_lists: &[Vec<usize>],
+    compact_support_radius: R,
+    enable_multi_threading: bool,
+    weighted_neighbor_counts: &mut Vec<R>,
+) {
+    profile!("compute_weighted_neighbor_counts");
+    assert_eq!(particle_positions.len(), particle_neighbor_lists.len());
+
+    let squared_support = compact_support_radius * compact_support_radius;
+    let weighted_neighbor_count = |(x_i, neighbors): (&Vector3<R>, &Vec<usize>)| {
+        neighbors
+            .iter()
+            .map(|&j| {
+                let squared_distance = (x_i - particle_positions[j]).norm_squared();
+                weighted_neighbor_count_contribution(squared_distance, squared_support)
+            })
+            .fold(R::zero(), R::add)
+    };
+
+    weighted_neighbor_counts.clear();
+    if enable_multi_threading {
+        particle_positions
+            .par_iter()
+            .zip(particle_neighbor_lists.par_iter())
+            .map(weighted_neighbor_count)
+            .collect_into_vec(weighted_neighbor_counts);
+    } else {
+        weighted_neighbor_counts.extend(
+            particle_positions
+                .iter()
+                .zip(particle_neighbor_lists.iter())
+                .map(weighted_neighbor_count),
+        );
+    }
+}
+
+/// Computes the densities (and optionally the weighted neighbor counts) of all particles selected by the filter from the squared distances to their neighbors
+///
+/// The squared distances of the neighbors of particle `i` are `squared_distances[offsets[i]..offsets[i + 1]]`
+/// (as computed by the neighborhood search). If they are bitwise identical to `(x_j - x_i).norm_squared()` and in the
+/// order of the neighborhood lists, the densities are identical to [`sequential_compute_particle_densities_filtered`]
+/// and the weighted neighbor counts are identical to [`compute_weighted_neighbor_counts`] (see
+/// [`weighted_neighbor_count_contribution`]).
+pub(crate) fn sequential_compute_particle_densities_from_squared_distances_filtered<R: Real>(
+    offsets: &[usize],
+    squared_distances: &[R],
+    compact_support_radius: R,
+    particle_rest_mass: R,
+    particle_densities: &mut Vec<R>,
+    weighted_neighbor_counts: Option<&mut Vec<R>>,
+    filter: impl Fn(usize) -> bool,
+) {
+    let num_particles = offsets.len() - 1;
+    init_density_storage(particle_densities, num_particles);
+
+    let kernel = CubicSplineKernel::new(compact_support_radius);
+    let self_contribution = kernel.evaluate(R::zero());
+
+    if let Some(weighted_neighbor_counts) = weighted_neighbor_counts {
+        profile!("sequential_compute_particle_densities_and_weighted_neighbor_counts_filtered");
+        init_density_storage(weighted_neighbor_counts, num_particles);
+        let squared_support = compact_support_radius * compact_support_radius;
+
+        for i in (0..num_particles).filter(|&i| filter(i)) {
+            let mut density = self_contribution;
+            let mut weighted_neighbor_count = R::zero();
+            for &squared_distance in &squared_distances[offsets[i]..offsets[i + 1]] {
+                density += kernel.evaluate(squared_distance.sqrt());
+                weighted_neighbor_count +=
+                    weighted_neighbor_count_contribution(squared_distance, squared_support);
+            }
+            particle_densities[i] = density * particle_rest_mass;
+            weighted_neighbor_counts[i] = weighted_neighbor_count;
+        }
+    } else {
+        profile!("sequential_compute_particle_densities_filtered");
+        for i in (0..num_particles).filter(|&i| filter(i)) {
+            let mut density = self_contribution;
+            for &squared_distance in &squared_distances[offsets[i]..offsets[i + 1]] {
+                density += kernel.evaluate(squared_distance.sqrt());
+            }
+            particle_densities[i] = density * particle_rest_mass;
+        }
+    }
+}
+
 /// Computes the individual densities of particles using a standard SPH sum, multi-threaded implementation
 #[inline(never)]
 pub fn parallel_compute_particle_densities<I: Index, R: Real>(
@@ -807,7 +919,7 @@ pub fn sparse_density_map_to_hex_mesh<I: Index, R: Real>(
 
     // Add all cells to the mesh
     mesh.cells.reserve(cells.len());
-    for (_, cell_vertices) in cells.iter() {
+    for cell_vertices in cells.values() {
         mesh.cells.push([
             cell_vertices[0].unwrap(),
             cell_vertices[1].unwrap(),

@@ -105,7 +105,7 @@ For small numbers of fluid particles (i.e., in the low thousands or less) the do
 In this case, you can try to disable the domain decomposition. The reconstruction will then use a global approach parallelized using thread-local hashmaps.
 For larger quantities of particles, the decomposition approach is always expected to be faster.
 
-Due to the use of hash maps and multi-threading (if enabled), the output of this implementation is not deterministic.
+With the subdomain-grid approach (the default), the output including all post-processing is deterministic, i.e. it is identical for repeated runs and does not depend on the number of threads. Due to the use of hash maps and multi-threading (if enabled), the output of the global approach (`--subdomain-grid=off`) is not deterministic. Note that the global approach is also used automatically if the domain is not larger than about one subdomain (at most 20% larger than `--subdomain-cubes` along every axis). To always use the subdomain-grid approach, e.g. for deterministic output of small inputs, pass `--subdomain-grid-auto-disable=off`.
 
 As shown below, the tool can handle the output of large simulations.
 However, it was not tested with a wide range of parameters and may not be totally robust against corner-cases or extreme parameters.
@@ -185,67 +185,73 @@ splashsurf reconstruct particles.vtk -r=0.025 -l=2.0 -c=0.5 -t=0.6 --mesh-smooth
 ### Benchmark example
 For example:
 ```
-splashsurf reconstruct canyon_13353401_particles.xyz -r=0.011 -c=1.5 -l=2.0 -t=0.6
+splashsurf reconstruct canyon_13353401_particles.xyz -r=0.011 -c=0.75 -l=2.0 -t=0.6
 ```
-With these parameters, a scene with 13353401 particles is reconstructed in less than 3 seconds on an Apple M4 Pro (14 cores). The output is a mesh with 6069264 triangles.
+With these parameters, a scene with 13353401 particles is reconstructed in less than 1.3 seconds on an Apple M5 Pro (18 cores). The output is a mesh with 24555344 triangles.
 ```
-[17:34:31.034][INFO] target/release/splashsurf v0.14.0 (splashsurf)
-[17:34:31.034][INFO] Called with command line: target/release/splashsurf reconstruct /Users/floeschner/Downloads/canyon_13353401_particles.xyz -r=0.011 -c=1.5 -l=2.0 -t=0.6 --output-dir=out
-[17:34:31.034][INFO] Using single precision (f32) for surface reconstruction.
-[17:34:31.034][INFO] Reading particle dataset from "/Users/floeschner/Downloads/canyon_13353401_particles.xyz"...
-[17:34:31.093][INFO] Successfully read dataset with 13353401 particle positions.
-[17:34:31.093][INFO] Vectorization enabled with support detected for NEON instructions.
-[17:34:31.098][INFO] Bounding box of particles with margin for levelset evaluation: [-25.006098, -5.014629, -40.06346] to [24.499493, 18.30621, 39.775795]
-[17:34:31.098][INFO] The ghost margin volume per subdomain is 42.38% of the subdomain volume
-[17:34:31.098][INFO] The ghost margin per subdomain is 3.03 MC cells or 0.05 subdomains wide
-[17:34:31.098][INFO] Number of subdomains: 82156 (47x23x76)
-[17:34:31.098][INFO] Number of MC cells per subdomain: 262144 (64x64x64)
-[17:34:31.098][INFO] Number of MC cells globally: 21536702464 (3008x1472x4864)
-[17:34:31.098][INFO] Starting classification of particles into subdomains.
-[17:34:31.180][INFO] Starting computation of global density vector.
-[17:34:32.645][INFO] Largest subdomain has 167861 particles.
-[17:34:32.645][INFO] Subdomains with 8393 or less particles will be considered sparse.
-[17:34:32.645][INFO] Starting reconstruction (level-set evaluation and local triangulation).
-[17:34:33.259][INFO] Starting stitching of subdomain meshes to global mesh.
-[17:34:33.316][INFO] Global mesh has 3037970 vertices and 6069264 triangles.
-[17:34:33.400][INFO] Writing mesh with 3037970 vertices and 6069264 cells to "out/canyon_13353401_particles_surface.vtk"...
-[17:34:33.494][INFO] Successfully wrote mesh to file.
-[17:34:33.501][INFO] Successfully finished processing all inputs.
-[17:34:33.501][INFO] Timings:
-[17:34:33.501][INFO] reconstruct subcommand: 100.00%, 2467.24ms avg, 1 call (total: 2.467s)
-[17:34:33.501][INFO]   surface reconstruction: 99.99%, 2467.07ms avg, 1 call (total: 2.467s)
-[17:34:33.501][INFO]     loading particle positions: 2.37%, 58.58ms avg, 1 call (total: 0.059s)
-[17:34:33.501][INFO]     compute minimum enclosing aabb: 0.23%, 5.62ms avg, 1 call (total: 0.006s)
-[17:34:33.501][INFO]     surface reconstruction subdomain-grid: 93.31%, 2301.96ms avg, 1 call (total: 2.302s)
-[17:34:33.501][INFO]       decomposition: 3.53%, 81.29ms avg, 1 call (total: 0.081s)
-[17:34:33.501][INFO]         classifying particles: 32.92%, 26.76ms avg, 1 call (total: 0.027s)
-[17:34:33.501][INFO]         merging TL per cell particle counters: 0.17%, 0.14ms avg, 1 call (total: 0.000s)
-[17:34:33.501][INFO]         initializing flat subdomain data and index mapping: 0.07%, 0.06ms avg, 1 call (total: 0.000s)
-[17:34:33.501][INFO]         copying particles to subdomains: 52.60%, 42.76ms avg, 1 call (total: 0.043s)
-[17:34:33.501][INFO]         sort subdomain particles: 14.17%, 11.52ms avg, 1 call (total: 0.012s)
-[17:34:33.501][INFO]       compute_global_density_vector: 63.66%, 1465.39ms avg, 1 call (total: 1.465s)
-[17:34:33.501][INFO]         subdomain density computation: ≈100.00%, 15.09ms avg, 1275 calls (total: 19.238s)
-[17:34:33.501][INFO]           collect subdomain data: 0.57%, 0.09ms avg, 1275 calls (total: 0.110s)
-[17:34:33.501][INFO]           initialize particle filter: 0.10%, 0.02ms avg, 1275 calls (total: 0.019s)
-[17:34:33.501][INFO]           neighborhood_search_spatial_hashing_flat_filtered: 85.88%, 12.96ms avg, 1275 calls (total: 16.522s)
-[17:34:33.501][INFO]             sequential_generate_cell_to_particle_map_with_positions: 5.29%, 0.69ms avg, 1275 calls (total: 0.875s)
-[17:34:33.501][INFO]             collect particle neighbors: 92.97%, 12.05ms avg, 1275 calls (total: 15.360s)
-[17:34:33.501][INFO]           sequential_compute_particle_densities_filtered: 12.91%, 1.95ms avg, 1275 calls (total: 2.484s)
-[17:34:33.501][INFO]           update global density values: 0.53%, 0.08ms avg, 1275 calls (total: 0.102s)
-[17:34:33.501][INFO]       reconstruction: 26.66%, 613.62ms avg, 1 call (total: 0.614s)
-[17:34:33.501][INFO]         subdomain reconstruction (dense): ≈86.17%, 22.84ms avg, 313 calls (total: 7.148s)
-[17:34:33.501][INFO]           density grid loop (neon): 79.79%, 18.22ms avg, 313 calls (total: 5.704s)
-[17:34:33.501][INFO]           mc triangulation loop: 19.68%, 4.49ms avg, 313 calls (total: 1.407s)
-[17:34:33.501][INFO]         subdomain reconstruction (sparse): ≈13.83%, 1.19ms avg, 962 calls (total: 1.147s)
-[17:34:33.501][INFO]           density grid loop (sparse): 52.93%, 0.63ms avg, 962 calls (total: 0.607s)
-[17:34:33.501][INFO]           mc triangulation loop: 46.21%, 0.55ms avg, 962 calls (total: 0.530s)
-[17:34:33.501][INFO]       stitching: 2.00%, 46.06ms avg, 1 call (total: 0.046s)
-[17:34:33.501][INFO]         surface patch offset scan: 0.04%, 0.02ms avg, 1 call (total: 0.000s)
-[17:34:33.501][INFO]         copy interior verts/tris and deduplicate exterior verts: 82.90%, 38.18ms avg, 1 call (total: 0.038s)
-[17:34:33.501][INFO]     postprocessing: 0.00%, 0.02ms avg, 1 call (total: 0.000s)
-[17:34:33.501][INFO]     write surface mesh to file: 3.82%, 94.24ms avg, 1 call (total: 0.094s)
-[17:34:33.501][INFO]       write_vtk: 99.90%, 94.15ms avg, 1 call (total: 0.094s)
+[13:32:14.809][INFO] target/release/splashsurf v0.14.2 (splashsurf)
+[13:32:14.809][INFO] Called with command line: target/release/splashsurf reconstruct canyon_13353401_particles.xyz -r=0.011 -c=0.75 -l=2.0 -t=0.6 --output-dir=out
+[13:32:14.809][INFO] Using single precision (f32) for surface reconstruction.
+[13:32:14.809][INFO] Reading particle dataset from "canyon_13353401_particles.xyz"...
+[13:32:14.819][INFO] Successfully read dataset with 13353401 particle positions.
+[13:32:14.819][INFO] Vectorization enabled with support detected for NEON instructions.
+[13:32:14.820][INFO] Bounding box of particles with margin for levelset evaluation: [-25.006098, -5.014629, -40.06346] to [24.499493, 18.30621, 39.775795]
+[13:32:14.820][INFO] Using subdomain grid: max domain extent (9691) > cubes per subdomain + 20% (76).
+[13:32:14.820][INFO] The ghost margin volume per subdomain is 81.03% of the subdomain volume
+[13:32:14.820][INFO] The ghost margin per subdomain is 6.06 MC cells or 0.09 subdomains wide
+[13:32:14.820][INFO] Number of subdomains: 642960 (94x45x152)
+[13:32:14.820][INFO] Number of MC cells per subdomain: 262144 (64x64x64)
+[13:32:14.820][INFO] Number of MC cells globally: 168548106240 (6016x2880x9728)
+[13:32:14.820][INFO] Starting classification of particles into subdomains.
+[13:32:14.856][INFO] Starting computation of global density vector.
+[13:32:15.013][INFO] Largest subdomain has 29220 particles.
+[13:32:15.013][INFO] Subdomains with 1461 or less particles will be considered sparse.
+[13:32:15.013][INFO] Starting reconstruction (level-set evaluation and local triangulation).
+[13:32:15.808][INFO] Starting stitching of subdomain meshes to global mesh.
+[13:32:15.872][INFO] Global mesh has 12281070 vertices and 24555344 triangles.
+[13:32:15.872][INFO] Writing mesh with 12281070 vertices and 24555344 cells to "out/canyon_13353401_particles_surface.vtk"...
+[13:32:16.073][INFO] Successfully wrote mesh to file.
+[13:32:16.073][INFO] Successfully finished processing all inputs.
+[13:32:16.073][INFO] Timings:
+[13:32:16.073][INFO] reconstruct subcommand: 100.00%, 1264.33ms avg, 1 call (total: 1.264s)
+[13:32:16.073][INFO]   surface reconstruction: 100.00%, 1264.30ms avg, 1 call (total: 1.264s)
+[13:32:16.073][INFO]     loading particle positions: 0.80%, 10.16ms avg, 1 call (total: 0.010s)
+[13:32:16.073][INFO]     compute minimum enclosing aabb: 0.10%, 1.26ms avg, 1 call (total: 0.001s)
+[13:32:16.073][INFO]     surface reconstruction subdomain-grid: 83.19%, 1051.78ms avg, 1 call (total: 1.052s)
+[13:32:16.073][INFO]       decomposition: 3.39%, 35.70ms avg, 1 call (total: 0.036s)
+[13:32:16.073][INFO]         classifying particles: 46.18%, 16.49ms avg, 1 call (total: 0.016s)
+[13:32:16.073][INFO]         initializing flat subdomain data and index mapping: 2.40%, 0.86ms avg, 1 call (total: 0.001s)
+[13:32:16.073][INFO]         copying particles to subdomains: 51.36%, 18.33ms avg, 1 call (total: 0.018s)
+[13:32:16.073][INFO]       compute_global_density_vector: 14.93%, 157.00ms avg, 1 call (total: 0.157s)
+[13:32:16.073][INFO]         subdomain density computation: ≈100.00%, 0.72ms avg, 3886 calls (total: 2.800s)
+[13:32:16.073][INFO]           collect subdomain data: 1.41%, 0.01ms avg, 3886 calls (total: 0.039s)
+[13:32:16.073][INFO]           initialize particle filter: 0.94%, 0.01ms avg, 3886 calls (total: 0.026s)
+[13:32:16.073][INFO]           neighborhood_search_dense_grid_flat_filtered: 79.79%, 0.57ms avg, 3886 calls (total: 2.234s)
+[13:32:16.073][INFO]             sort particles into dense cell grid: 5.96%, 0.03ms avg, 3886 calls (total: 0.133s)
+[13:32:16.073][INFO]             collect particle neighbors: 93.71%, 0.54ms avg, 3886 calls (total: 2.093s)
+[13:32:16.073][INFO]           sequential_compute_particle_densities_filtered: 14.59%, 0.11ms avg, 3886 calls (total: 0.408s)
+[13:32:16.073][INFO]           update global density values: 3.12%, 0.02ms avg, 3886 calls (total: 0.087s)
+[13:32:16.073][INFO]       reconstruction: 75.53%, 794.45ms avg, 1 call (total: 0.794s)
+[13:32:16.073][INFO]         subdomain reconstruction (sparse): ≈6.61%, 0.44ms avg, 2126 calls (total: 0.936s)
+[13:32:16.073][INFO]           density grid loop (sparse): 75.44%, 0.33ms avg, 2126 calls (total: 0.706s)
+[13:32:16.073][INFO]           mc triangulation loop: 21.96%, 0.10ms avg, 2126 calls (total: 0.205s)
+[13:32:16.073][INFO]         subdomain reconstruction (dense): ≈93.39%, 7.51ms avg, 1760 calls (total: 13.220s)
+[13:32:16.073][INFO]           density grid loop (neon): 87.15%, 6.55ms avg, 1760 calls (total: 11.521s)
+[13:32:16.073][INFO]           mc triangulation loop: 12.37%, 0.93ms avg, 1760 calls (total: 1.635s)
+[13:32:16.073][INFO]       stitching: 6.02%, 63.29ms avg, 1 call (total: 0.063s)
+[13:32:16.073][INFO]         surface patch offset scan: 0.04%, 0.03ms avg, 1 call (total: 0.000s)
+[13:32:16.073][INFO]         copy interior verts/tris: 45.54%, 28.83ms avg, 1 call (total: 0.029s)
+[13:32:16.073][INFO]         deduplicate exterior verts: 42.60%, 26.96ms avg, 1 call (total: 0.027s)
+[13:32:16.073][INFO]         copy exterior tris: 11.36%, 7.19ms avg, 1 call (total: 0.007s)
+[13:32:16.073][INFO]     postprocessing: 0.00%, 0.00ms avg, 1 call (total: 0.000s)
+[13:32:16.073][INFO]     write surface mesh to file: 15.90%, 201.02ms avg, 1 call (total: 0.201s)
+[13:32:16.073][INFO]       write_vtk: 99.98%, 200.98ms avg, 1 call (total: 0.201s)
+[13:32:16.073][INFO]         convert to vtk data set: 15.13%, 30.41ms avg, 1 call (total: 0.030s)
+[13:32:16.073][INFO]         encode vtk file: 57.37%, 115.30ms avg, 1 call (total: 0.115s)
+[13:32:16.073][INFO]         write file: 27.49%, 55.25ms avg, 1 call (total: 0.055s)
+[13:32:16.073][INFO] Finished at 2026-12-06T13:32:16.073920+01:00.
 ```
+With the recommended post-processing settings from the [weighted surface smoothing](#weighted-surface-smoothing) section (`--mesh-smoothing-weights=on --mesh-smoothing-iters=15 --normals=on --normals-smoothing-iters=10`), the full pipeline for this scene takes about 1.8 seconds on the same machine (see [BENCHMARKS.md](BENCHMARKS.md) for the full timing log and its history over different versions).
 
 ### Sequences of files
 
@@ -373,9 +379,9 @@ Advanced parameters:
 
 Domain decomposition parameters:
       --subdomain-grid=<off|on>
-          Enable automatic spatial decomposition using a regular grid-based approach (for efficient multithreading) if the domain is large enough [default: on] [possible values: off, on]
+          Enable automatic spatial decomposition using a regular grid-based approach (for efficient multithreading) if the domain is large enough. The output of this approach (including all post-processing) is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multiple threads [default: on] [possible values: off, on]
       --subdomain-grid-auto-disable=<off|on>
-          Whether to automatically disable the spatial decomposition if the domain is too small [default: on] [possible values: off, on]
+          Whether to automatically disable the spatial decomposition if the domain is too small (at most 20% larger than the subdomain size along every axis). The global approach used in this case can be faster for small domains, but its output can vary between runs with multiple threads [default: on] [possible values: off, on]
       --subdomain-cubes <SUBDOMAIN_CUBES>
           Each subdomain will be a cube consisting of this number of MC grid cells along each coordinate axis [default: 64]
 

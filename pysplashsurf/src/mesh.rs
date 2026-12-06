@@ -11,7 +11,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict};
 use pyo3_stub_gen::derive::*;
-use splashsurf_lib::mesh::TriangleCell;
+use splashsurf_lib::mesh::{TriangleCell, VertexVertexConnectivity};
 use splashsurf_lib::{
     Real,
     mesh::{
@@ -63,27 +63,76 @@ pub fn get_triangle_mesh_generic<'py>(mesh: &Bound<'py, PyAny>) -> Option<Py<PyT
 #[pyclass]
 #[pyo3(name = "VertexVertexConnectivity")]
 pub struct PyVertexVertexConnectivity {
-    pub(crate) connectivity: Vec<Vec<usize>>,
+    pub(crate) connectivity: VertexVertexConnectivity,
 }
 
 impl PyVertexVertexConnectivity {
-    pub fn new(connectivity: Vec<Vec<usize>>) -> Self {
+    pub fn new(connectivity: VertexVertexConnectivity) -> Self {
         Self { connectivity }
     }
+}
+
+/// Converts flat connectivity storage into a pair of numpy arrays without copying
+fn flat_connectivity_to_numpy<'py>(
+    py: Python<'py>,
+    offsets: Vec<usize>,
+    neighbors: Vec<u32>,
+) -> (Bound<'py, PyArray1<NumpyUsize>>, Bound<'py, PyArray1<u32>>) {
+    let offsets = bytemuck::allocation::cast_vec::<usize, NumpyUsize>(offsets);
+    (
+        PyArray::from_vec(py, offsets),
+        PyArray::from_vec(py, neighbors),
+    )
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyVertexVertexConnectivity {
-    /// Returns a copy of the wrapped connectivity data
-    pub fn copy_connectivity(&self) -> Vec<Vec<usize>> {
-        self.connectivity.clone()
+    /// Returns the number of vertices
+    pub fn __len__(&self) -> usize {
+        self.connectivity.len()
     }
 
-    /// Returns the wrapped connectivity data by moving it out of this object (zero copy)
+    /// Returns a copy of the wrapped connectivity data as a list of neighbor lists
+    ///
+    /// For large meshes, prefer `copy_flat_connectivity`, which avoids creating a Python list per vertex.
+    pub fn copy_connectivity(&self) -> Vec<Vec<usize>> {
+        self.connectivity.to_vec_vec()
+    }
+
+    /// Returns the wrapped connectivity data as a list of neighbor lists by moving it out of this object
+    ///
+    /// For large meshes, prefer `take_flat_connectivity`, which avoids creating a Python list per vertex.
     pub fn take_connectivity(&mut self) -> Vec<Vec<usize>> {
-        // TODO: Check if this is actually zero-copy with the conversion to Python lists
-        std::mem::take(&mut self.connectivity)
+        std::mem::take(&mut self.connectivity).to_vec_vec()
+    }
+
+    /// Returns a copy of the wrapped connectivity data as flat numpy arrays `(offsets, neighbors)`
+    ///
+    /// The neighbors of vertex `i` are `neighbors[offsets[i]:offsets[i + 1]]`. `offsets` has one more
+    /// entry than the number of vertices (unsigned integers of the platform's pointer width), `neighbors` stores all
+    /// neighbor lists contiguously (`uint32`).
+    pub fn copy_flat_connectivity<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> (Bound<'py, PyArray1<NumpyUsize>>, Bound<'py, PyArray1<u32>>) {
+        flat_connectivity_to_numpy(
+            py,
+            self.connectivity.offsets().to_vec(),
+            self.connectivity.flat_neighbors().to_vec(),
+        )
+    }
+
+    /// Returns the wrapped connectivity data as flat numpy arrays `(offsets, neighbors)` by moving it out of this object (without copying)
+    ///
+    /// See `copy_flat_connectivity` for the layout of the arrays.
+    pub fn take_flat_connectivity<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> (Bound<'py, PyArray1<NumpyUsize>>, Bound<'py, PyArray1<u32>>) {
+        let (offsets, neighbors) =
+            std::mem::take(&mut self.connectivity).into_offsets_and_neighbors();
+        flat_connectivity_to_numpy(py, offsets, neighbors)
     }
 }
 
@@ -162,6 +211,13 @@ impl PyTriMesh3d {
     }
 
     /// The `Nx3` array of vertex positions of the mesh
+    ///
+    /// The array is a view of the data of the mesh (no copy): writing to it modifies the mesh and changes
+    /// of the mesh in place (e.g. by :py:func:`laplacian_smoothing_parallel`) are visible in it.
+    /// :py:func:`marching_cubes_cleanup` and :py:func:`barnacle_decimation` replace the vertices and
+    /// triangles of the mesh: arrays obtained before such a call become invalid and must not be used
+    /// anymore (they refer to freed memory), obtain them again after the call. Use ``np.copy`` to get an
+    /// array that is independent of the mesh.
     #[getter]
     pub fn vertices<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyUntypedArray>> {
         match &this.borrow().inner {
@@ -171,6 +227,13 @@ impl PyTriMesh3d {
     }
 
     /// The `Mx3` array of vertex indices per triangle
+    ///
+    /// The array is a view of the data of the mesh (no copy): writing to it modifies the mesh and changes
+    /// of the mesh in place (e.g. by :py:func:`laplacian_smoothing_parallel`) are visible in it.
+    /// :py:func:`marching_cubes_cleanup` and :py:func:`barnacle_decimation` replace the vertices and
+    /// triangles of the mesh: arrays obtained before such a call become invalid and must not be used
+    /// anymore (they refer to freed memory), obtain them again after the call. Use ``np.copy`` to get an
+    /// array that is independent of the mesh.
     #[getter]
     pub fn triangles<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray2<NumpyUsize>>> {
         match &this.borrow().inner {
@@ -257,6 +320,9 @@ impl PyMixedTriQuadMesh3d {
     }
 
     /// The `Nx3` array of vertex positions of the mesh
+    ///
+    /// The array is a view of the data of the mesh (no copy), writing to it modifies the mesh. Use
+    /// ``np.copy`` to get an array that is independent of the mesh.
     #[getter]
     pub fn vertices<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyUntypedArray>> {
         match &this.borrow().inner {
@@ -432,6 +498,9 @@ impl PyMeshAttribute {
     }
 
     /// View of the attribute data as a numpy array
+    ///
+    /// The array is a view of the data of the attribute (no copy), writing to it modifies the attribute.
+    /// Use ``np.copy`` to get an array that is independent of the attribute.
     #[getter]
     pub fn data<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyUntypedArray>> {
         use utils::{view_scalar_generic, view_vec_generic};
@@ -480,7 +549,7 @@ impl PyMeshWithData {
         })
     }
 
-    pub fn try_from_mesh_with_data<'py, R: Real + Element, M: Mesh3d<R> + 'static>(
+    pub fn try_from_mesh_with_data<R: Real + Element, M: Mesh3d<R> + 'static>(
         py: Python<'_>,
         mesh_with_data: MeshWithData<R, M>,
     ) -> PyResult<Self> {
@@ -505,7 +574,7 @@ impl PyMeshWithData {
             Err(utils::pyerr_only_tri_and_tri_quad_mesh())
         }?;
 
-        fn try_convert_attribute_vec<'a, In: Real + Element, Out: Real + Element>(
+        fn try_convert_attribute_vec<In: Real + Element, Out: Real + Element>(
             py: Python<'_>,
             attributes: &mut Vec<OwnedMeshAttribute<In>>,
             dest: &mut Vec<Py<PyMeshAttribute>>,
@@ -526,7 +595,7 @@ impl PyMeshWithData {
                     })
                     .collect::<Vec<Py<PyMeshAttribute>>>()
             })
-            .and_then(|a| Some(*dest = a))
+            .map(|a| *dest = a)
         }
 
         if std::any::TypeId::of::<R>() == std::any::TypeId::of::<f32>() {
@@ -742,16 +811,9 @@ impl PyMeshWithData {
             "number of attribute values must match number of vertices in the mesh"
         );
 
-        let dtype = self.dtype(py);
-        let attribute = if dtype.is_equiv_to(&np::dtype::<f32>(py)) {
-            PyMeshAttribute::try_from_generic::<f32>(name, attribute)?
-        } else if dtype.is_equiv_to(&np::dtype::<f64>(py)) {
-            PyMeshAttribute::try_from_generic::<f64>(name, attribute)?
-        } else {
-            return Err(PyTypeError::new_err(
-                "unsupported dtype for mesh vertices (expected float32 or float64)",
-            ));
-        };
+        let attribute = utils::with_dtype!(py, self.dtype(py), |R| {
+            PyMeshAttribute::try_from_generic::<R>(name, attribute)
+        })?;
 
         self.point_attributes
             .push(attribute.into_pyobject(py)?.unbind());
@@ -778,16 +840,9 @@ impl PyMeshWithData {
             "number of attribute values must match number of cells in the mesh"
         );
 
-        let dtype = self.dtype(py);
-        let attribute = if dtype.is_equiv_to(&np::dtype::<f32>(py)) {
-            PyMeshAttribute::try_from_generic::<f32>(name, attribute)?
-        } else if dtype.is_equiv_to(&np::dtype::<f64>(py)) {
-            PyMeshAttribute::try_from_generic::<f64>(name, attribute)?
-        } else {
-            return Err(PyTypeError::new_err(
-                "unsupported dtype for mesh vertices (expected float32 or float64)",
-            ));
-        };
+        let attribute = utils::with_dtype!(py, self.dtype(py), |R| {
+            PyMeshAttribute::try_from_generic::<R>(name, attribute)
+        })?;
 
         self.cell_attributes
             .push(attribute.into_pyobject(py)?.unbind());

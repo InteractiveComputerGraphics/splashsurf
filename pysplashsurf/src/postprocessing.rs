@@ -1,4 +1,3 @@
-use numpy as np;
 use numpy::prelude::*;
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyUntypedArray};
 use pyo3::IntoPyObjectExt;
@@ -50,25 +49,15 @@ pub fn convert_tris_to_quads<'py>(
         let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
         let mesh = mesh.borrow(py);
 
-        if let Some(mesh) = mesh.as_f32() {
+        with_mesh_scalar!(mesh.as_f32(), mesh.as_f64(), |mesh: R| {
             let quad_mesh = splashsurf_lib::postprocessing::convert_tris_to_quads(
                 mesh,
-                non_squareness_limit as f32,
-                normal_angle_limit as f32,
-                max_interior_angle as f32,
+                non_squareness_limit as R,
+                normal_angle_limit as R,
+                max_interior_angle as R,
             );
             Ok(PyMixedTriQuadMesh3d::from(quad_mesh))
-        } else if let Some(mesh) = mesh.as_f64() {
-            let quad_mesh = splashsurf_lib::postprocessing::convert_tris_to_quads(
-                mesh,
-                non_squareness_limit,
-                normal_angle_limit,
-                max_interior_angle,
-            );
-            Ok(PyMixedTriQuadMesh3d::from(quad_mesh))
-        } else {
-            Err(pyerr_unsupported_scalar())
-        }
+        })
     }?;
 
     if let Ok(mesh) = mesh.cast::<PyMeshWithData>() {
@@ -91,6 +80,8 @@ pub fn convert_tris_to_quads<'py>(
 /// Laplacian smoothing of mesh vertices with feature weights
 ///
 /// The smoothing is performed inplace and modifies the vertices of the given mesh.
+/// Arrays of the vertices obtained before the call (e.g. ``mesh.vertices``) are views of the vertex data
+/// of the mesh and contain the smoothed positions after the call.
 ///
 /// Parameters
 /// ----------
@@ -120,32 +111,42 @@ pub fn laplacian_smoothing_parallel<'py>(
     let py = mesh.py();
 
     // Try to extract the triangle mesh;
-    let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
+    let mesh = get_triangle_mesh_generic(mesh).ok_or_else(pyerr_only_triangle_mesh)?;
     let mut mesh = mesh.borrow_mut(py);
+    let connectivity = &vertex_connectivity.borrow().connectivity;
 
-    if let Some(mesh) = mesh.as_f32_mut() {
-        let weights = weights.cast::<PyArray1<f32>>()?.try_readonly()?;
+    with_mesh_scalar!(mesh.as_f32_mut(), mesh.as_f64_mut(), |mesh: R| {
+        let weights = weights.cast::<PyArray1<R>>()?.try_readonly()?;
+        let num_vertices = mesh.vertices.len();
+        check_len(
+            "vertex connectivity",
+            connectivity.len(),
+            num_vertices,
+            "vertex",
+        )?;
+        check_len("weights", weights.len(), num_vertices, "vertex")?;
         splashsurf_lib::postprocessing::par_laplacian_smoothing_inplace(
             mesh,
-            &vertex_connectivity.borrow().connectivity,
+            connectivity,
             iterations,
-            beta as f32,
+            beta as R,
             weights.as_slice()?,
         );
-    } else if let Some(mesh) = mesh.as_f64_mut() {
-        let weights = weights.cast::<PyArray1<f64>>()?.try_readonly()?;
-        splashsurf_lib::postprocessing::par_laplacian_smoothing_inplace(
-            mesh,
-            &vertex_connectivity.borrow().connectivity,
-            iterations,
-            beta,
-            weights.as_slice()?,
-        );
+        Ok(())
+    })
+}
+
+/// Returns a `ValueError` if an input does not have the expected number of entries (one per vertex or normal)
+///
+/// The library functions panic in this case, which would surface as a `PanicException` in Python.
+fn check_len(name: &str, len: usize, expected: usize, per: &str) -> PyResult<()> {
+    if len == expected {
+        Ok(())
     } else {
-        return Err(pyerr_unsupported_scalar());
+        Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "the {name} has {len} entries but {expected} are required (one per {per})"
+        )))
     }
-
-    Ok(())
 }
 
 /// Laplacian smoothing of a normal field
@@ -170,28 +171,31 @@ pub fn laplacian_smoothing_normals_parallel<'py>(
     iterations: usize,
 ) -> PyResult<()> {
     let py = normals.py();
-    let element_type = normals.dtype();
-    if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
-        let mut normals = normals.cast::<PyArray2<f32>>()?.try_readwrite()?;
-        let normals_vec3: &mut [Vector3<f32>] = bytemuck::cast_slice_mut(normals.as_slice_mut()?);
-        splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
-            normals_vec3,
-            &vertex_connectivity.borrow().connectivity,
-            iterations,
-        );
-    } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
-        let mut normals = normals.cast::<PyArray2<f64>>()?.try_readwrite()?;
-        let normals_vec3: &mut [Vector3<f64>] = bytemuck::cast_slice_mut(normals.as_slice_mut()?);
-        splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
-            normals_vec3,
-            &vertex_connectivity.borrow().connectivity,
-            iterations,
-        );
-    } else {
-        return Err(pyerr_unsupported_scalar());
+    let connectivity = &vertex_connectivity.borrow().connectivity;
+    if normals.shape().len() != 2 || normals.shape()[1] != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "the normals must be an array of shape (N, 3) but have shape {:?}",
+            normals.shape()
+        )));
     }
+    let num_normals = normals.shape()[0];
+    check_len(
+        "vertex connectivity",
+        connectivity.len(),
+        num_normals,
+        "normal",
+    )?;
 
-    Ok(())
+    with_dtype!(py, normals.dtype(), |R| {
+        let mut normals = normals.cast::<PyArray2<R>>()?.try_readwrite()?;
+        let normals_vec3: &mut [Vector3<R>] = bytemuck::cast_slice_mut(normals.as_slice_mut()?);
+        splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
+            normals_vec3,
+            connectivity,
+            iterations,
+        );
+        Ok(())
+    })
 }
 
 /// Performs specialized decimation on the given mesh to prevent "barnacles" when applying weighted Laplacian smoothing
@@ -199,6 +203,10 @@ pub fn laplacian_smoothing_normals_parallel<'py>(
 /// The decimation is performed inplace and modifies the given mesh.
 /// Returns the vertex-vertex connectivity of the decimated mesh which can be used for other
 /// post-processing steps.
+/// Arrays obtained from the mesh before the call (e.g. ``mesh.vertices`` and ``mesh.triangles``, also
+/// of the mesh of a :py:class:`MeshWithData`) are views of its old data, which is replaced by this
+/// function: they become invalid and must not be used anymore (they refer to freed memory). Obtain the
+/// arrays again after the call or copy them before the call (``np.copy``).
 ///
 /// Parameters
 /// ----------
@@ -210,7 +218,6 @@ pub fn laplacian_smoothing_normals_parallel<'py>(
 #[pyfunction]
 #[pyo3(name = "barnacle_decimation")]
 #[pyo3(signature = (mesh, *, keep_vertices))]
-#[gen_stub(override_return_type(type_repr="typing.Union[TriMesh3d, MeshWithData]", imports=()))]
 pub fn barnacle_decimation<'py>(
     #[gen_stub(override_type(type_repr="typing.Union[TriMesh3d, MeshWithData]", imports=()))]
     mesh: Bound<'py, PyAny>,
@@ -223,24 +230,23 @@ pub fn barnacle_decimation<'py>(
     let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
     let mut mesh = mesh.borrow_mut(py);
 
-    if let Some(mesh) = mesh.as_f32_mut() {
+    with_mesh_scalar!(mesh.as_f32_mut(), mesh.as_f64_mut(), |mesh: R| {
         Ok(PyVertexVertexConnectivity::new(decimation(
             mesh,
             keep_vertices,
         )))
-    } else if let Some(mesh) = mesh.as_f64_mut() {
-        Ok(PyVertexVertexConnectivity::new(decimation(
-            mesh,
-            keep_vertices,
-        )))
-    } else {
-        Err(pyerr_unsupported_scalar())
-    }
+    })
 }
 
 /// Performs simplification on the given mesh inspired by the "Compact Contouring"/"Mesh displacement" approach by Doug Moore and Joe Warren
 ///
 /// The simplification is performed inplace and modifies the given mesh.
+/// Returns the vertex-vertex connectivity of the simplified mesh which can be used for other
+/// post-processing steps (e.g. smoothing).
+/// Arrays obtained from the mesh before the call (e.g. ``mesh.vertices`` and ``mesh.triangles``, also
+/// of the mesh of a :py:class:`MeshWithData`) are views of its old data, which is replaced by this
+/// function: they become invalid and must not be used anymore (they refer to freed memory). Obtain the
+/// arrays again after the call or copy them before the call (``np.copy``).
 /// The method is designed specifically for meshes generated by Marching Cubes.
 /// See Moore and Warren: `Mesh Displacement: An Improved Contouring Method for Trivariate Data <https://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.49.5214&rep=rep1&type=pdf>`_ (1991)
 /// or Moore and Warren: "Compact Isocontours from Sampled Data" in "Graphics Gems III" (1992).
@@ -261,7 +267,6 @@ pub fn barnacle_decimation<'py>(
 #[pyfunction]
 #[pyo3(name = "marching_cubes_cleanup")]
 #[pyo3(signature = (mesh, grid, *, max_rel_snap_dist = None, max_iter = 5, keep_vertices = false))]
-#[gen_stub(override_return_type(type_repr="typing.Union[TriMesh3d, MeshWithData]", imports=()))]
 pub fn marching_cubes_cleanup<'py>(
     #[gen_stub(override_type(type_repr="typing.Union[TriMesh3d, MeshWithData]", imports=()))]
     mesh: &Bound<'py, PyAny>,
@@ -269,22 +274,22 @@ pub fn marching_cubes_cleanup<'py>(
     max_rel_snap_dist: Option<f64>,
     max_iter: usize,
     keep_vertices: bool,
-) -> PyResult<()> {
+) -> PyResult<PyVertexVertexConnectivity> {
     use splashsurf_lib::postprocessing::marching_cubes_cleanup as cleanup;
     let py = mesh.py();
     let max_rel_snap_dist_f32 = max_rel_snap_dist.map(|d| d as f32);
 
     // Try to extract the triangle mesh;
-    let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(pyerr_only_triangle_mesh)?;
+    let mesh = get_triangle_mesh_generic(mesh).ok_or_else(pyerr_only_triangle_mesh)?;
     let mut mesh = mesh.borrow_mut(py);
 
-    if let (Some(grid), Some(mesh)) = (grid.as_f32(), mesh.as_f32_mut()) {
-        cleanup(mesh, grid, max_rel_snap_dist_f32, max_iter, keep_vertices);
+    let connectivity = if let (Some(grid), Some(mesh)) = (grid.as_f32(), mesh.as_f32_mut()) {
+        cleanup(mesh, grid, max_rel_snap_dist_f32, max_iter, keep_vertices)
     } else if let (Some(grid), Some(mesh)) = (grid.as_f64(), mesh.as_f64_mut()) {
-        cleanup(mesh, grid, max_rel_snap_dist, max_iter, keep_vertices);
+        cleanup(mesh, grid, max_rel_snap_dist, max_iter, keep_vertices)
     } else {
         return Err(pyerr_scalar_type_mismatch());
-    }
+    };
 
-    Ok(())
+    Ok(PyVertexVertexConnectivity::new(connectivity))
 }

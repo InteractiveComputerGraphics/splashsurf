@@ -15,15 +15,14 @@
 //!  - [`IntoVtkUnstructuredGridPiece`] to convert basic meshes and meshes with attached attributes to the
 //!  - [`IntoVtkDataSet`] for all meshes implementing [`IntoVtkUnstructuredGridPiece`] to directly save a mesh as a VTK file
 
-use crate::{Aabb3d, MapType, Real, RealConvert, new_map, profile};
+use crate::utils::{UnsafeSlice, par_for_each_range_mut, par_offsets_from_lengths};
+use crate::{Aabb3d, MapType, Real, RealConvert, limits, new_map, profile};
 use bytemuck_derive::{Pod, Zeroable};
 use nalgebra::{Scalar, Unit, Vector3};
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
-use thread_local::ThreadLocal;
 #[cfg(feature = "vtk_extras")]
 use vtkio::model::{Attribute, UnstructuredGridPiece};
 
@@ -54,6 +53,14 @@ pub fn tri_normal<RIn: Real, RComp: Real>(
     let b = b.convert::<RComp>();
     let c = c.convert::<RComp>();
     ((b - a).cross(&(c - a))).normalize()
+}
+
+/// Normalizes the given vertex normal direction, directions with zero length (i.e. vertices without a defined normal) stay zero
+fn normalize_or_zero<R: Real>(normal: &mut Unit<Vector3<R>>) {
+    let norm = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+    if norm > R::zero() {
+        *normal.as_mut_unchecked() /= norm;
+    }
 }
 
 /// Computes the angle at vertex `b` of the given triangle
@@ -262,6 +269,245 @@ impl<R: Real> PointCloud3d<R> {
     }
 }
 
+/// Vertex-vertex connectivity of a mesh: the neighbor vertices of every vertex
+///
+/// The neighbor lists of all vertices are stored contiguously in a single flat array (instead of a
+/// separate `Vec` per vertex, which is costly to create and to free for large meshes). The neighbors
+/// of vertex `i` are `neighbors[offsets[i]..offsets[i + 1]]`. The particle neighborhood lists
+/// [`FlatNeighborhoodList`](crate::neighborhood_search::FlatNeighborhoodList) use the same layout and
+/// accessors (with `usize` neighbor indices).
+///
+/// The neighbor indices are stored as `u32` (half the memory and memory traffic of `usize`, e.g. in the
+/// mesh smoothing), therefore the connectivity can only be built for meshes with at most
+/// [`limits::MAX_CONNECTIVITY_VERTICES`] vertices (about 4.29 billion, the same limit as for the
+/// [`HalfEdgeTriMesh`](crate::halfedge_mesh::HalfEdgeTriMesh)). The offsets are stored as `usize`, so
+/// the total number of neighbors is not limited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexVertexConnectivity {
+    /// Offsets of the neighbor lists of all vertices (one more entry than the number of vertices)
+    offsets: Vec<usize>,
+    /// Neighbor lists of all vertices
+    neighbors: Vec<u32>,
+}
+
+/// Converts a vertex index to the neighbor index type of [`VertexVertexConnectivity`], panics if it does not fit
+#[inline(always)]
+fn connectivity_index(v: usize) -> u32 {
+    u32::try_from(v).expect(
+        "vertex index does not fit into the u32 neighbor indices of the vertex-vertex connectivity",
+    )
+}
+
+/// Panics if a mesh with the given number of vertices is too large for a [`VertexVertexConnectivity`] (see [`limits::check_vertex_connectivity`])
+fn assert_connectivity_vertex_count(num_vertices: usize) {
+    if let Err(err) = limits::check_vertex_connectivity(num_vertices) {
+        panic!("{err}");
+    }
+}
+
+impl Default for VertexVertexConnectivity {
+    fn default() -> Self {
+        Self {
+            offsets: vec![0],
+            neighbors: Vec::new(),
+        }
+    }
+}
+
+impl VertexVertexConnectivity {
+    /// Constructs the connectivity from the offsets of the neighbor lists and the flat neighbor storage
+    ///
+    /// The offsets have to start with zero, be non-decreasing and end with the length of `neighbors`.
+    /// Panics if this is not the case.
+    pub fn from_offsets_and_neighbors(offsets: Vec<usize>, neighbors: Vec<u32>) -> Self {
+        assert_eq!(offsets.first(), Some(&0), "offsets have to start with zero");
+        assert_eq!(
+            offsets.last(),
+            Some(&neighbors.len()),
+            "the last offset has to be the number of neighbors"
+        );
+        assert!(
+            offsets.windows(2).all(|w| w[0] <= w[1]),
+            "offsets have to be non-decreasing"
+        );
+        Self { offsets, neighbors }
+    }
+
+    /// Returns the number of vertices
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// Returns whether the connectivity contains no vertices
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the neighbor vertices of the given vertex
+    #[inline(always)]
+    pub fn neighbors(&self, vertex: usize) -> &[u32] {
+        &self.neighbors[self.offsets[vertex]..self.offsets[vertex + 1]]
+    }
+
+    /// Returns the neighbor vertices of the given vertex or `None` if the vertex index is out of bounds
+    #[inline]
+    pub fn get_neighbors(&self, vertex: usize) -> Option<&[u32]> {
+        let start = *self.offsets.get(vertex)?;
+        let end = *self.offsets.get(vertex + 1)?;
+        Some(&self.neighbors[start..end])
+    }
+
+    /// Iterator over the neighbor lists of all vertices
+    pub fn iter(&self) -> VertexVertexConnectivityIter<'_> {
+        VertexVertexConnectivityIter {
+            offsets: self.offsets.windows(2),
+            neighbors: &self.neighbors,
+        }
+    }
+
+    /// Returns the offsets of the neighbor lists of all vertices (one more entry than the number of vertices)
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets
+    }
+
+    /// Returns the flat storage of the neighbor lists of all vertices
+    pub fn flat_neighbors(&self) -> &[u32] {
+        &self.neighbors
+    }
+
+    /// Converts the connectivity into a separate `Vec` of neighbors per vertex
+    pub fn to_vec_vec(&self) -> Vec<Vec<usize>> {
+        self.iter()
+            .map(|n| n.iter().map(|&j| j as usize).collect())
+            .collect()
+    }
+
+    /// Returns the offsets and the flat storage of the neighbor lists without copying (see [`Self::offsets`] and [`Self::flat_neighbors`])
+    pub fn into_offsets_and_neighbors(self) -> (Vec<usize>, Vec<u32>) {
+        (self.offsets, self.neighbors)
+    }
+}
+
+impl std::ops::Index<usize> for VertexVertexConnectivity {
+    type Output = [u32];
+
+    /// Returns the neighbor vertices of the given vertex (see [`VertexVertexConnectivity::neighbors`])
+    #[inline(always)]
+    fn index(&self, vertex: usize) -> &[u32] {
+        self.neighbors(vertex)
+    }
+}
+
+/// Iterator over the neighbor lists of all vertices of a [`VertexVertexConnectivity`]
+#[derive(Clone, Debug)]
+pub struct VertexVertexConnectivityIter<'a> {
+    offsets: std::slice::Windows<'a, usize>,
+    neighbors: &'a [u32],
+}
+
+impl<'a> Iterator for VertexVertexConnectivityIter<'a> {
+    type Item = &'a [u32];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.offsets.next().map(|w| &self.neighbors[w[0]..w[1]])
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.offsets.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for VertexVertexConnectivityIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.offsets
+            .next_back()
+            .map(|w| &self.neighbors[w[0]..w[1]])
+    }
+}
+
+impl ExactSizeIterator for VertexVertexConnectivityIter<'_> {}
+
+impl std::iter::FusedIterator for VertexVertexConnectivityIter<'_> {}
+
+impl<'a> IntoIterator for &'a VertexVertexConnectivity {
+    type Item = &'a [u32];
+    type IntoIter = VertexVertexConnectivityIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl From<Vec<Vec<usize>>> for VertexVertexConnectivity {
+    /// Converts separate neighbor lists per vertex into the flat representation (copies the lists)
+    ///
+    /// Panics if a neighbor index does not fit into `u32`.
+    fn from(lists: Vec<Vec<usize>>) -> Self {
+        Self::from(lists.as_slice())
+    }
+}
+
+impl<L: AsRef<[usize]>> FromIterator<L> for VertexVertexConnectivity {
+    /// Collects neighbor lists of consecutive vertices into the flat representation
+    ///
+    /// Panics if a neighbor index does not fit into `u32`.
+    fn from_iter<T: IntoIterator<Item = L>>(lists: T) -> Self {
+        let lists = lists.into_iter();
+        let mut connectivity = Self::default();
+        connectivity.offsets.reserve(lists.size_hint().0);
+        for list in lists {
+            connectivity
+                .neighbors
+                .extend(list.as_ref().iter().map(|&j| connectivity_index(j)));
+            connectivity.offsets.push(connectivity.neighbors.len());
+        }
+        connectivity
+    }
+}
+
+impl From<&[Vec<usize>]> for VertexVertexConnectivity {
+    /// Converts separate neighbor lists per vertex into the flat representation
+    ///
+    /// Panics if a neighbor index does not fit into `u32`.
+    fn from(lists: &[Vec<usize>]) -> Self {
+        let mut offsets = Vec::with_capacity(lists.len() + 1);
+        offsets.push(0);
+        let mut n = 0;
+        for list in lists {
+            n += list.len();
+            offsets.push(n);
+        }
+        let mut neighbors = Vec::with_capacity(n);
+        for list in lists {
+            neighbors.extend(list.iter().map(|&j| connectivity_index(j)));
+        }
+        Self { offsets, neighbors }
+    }
+}
+
+/// Returns the neighbors of all vertices in the order of their first occurrence in the cells
+fn sequential_vertex_vertex_connectivity<C: CellConnectivity>(
+    num_vertices: usize,
+    cells: &[C],
+) -> VertexVertexConnectivity {
+    assert_connectivity_vertex_count(num_vertices);
+    let mut connectivity_map: Vec<Vec<usize>> = vec![Vec::with_capacity(4); num_vertices];
+    for cell in cells {
+        for &i in cell.vertices() {
+            for &j in cell.vertices() {
+                if i != j && !connectivity_map[i].contains(&j) {
+                    connectivity_map[i].push(j);
+                }
+            }
+        }
+    }
+
+    VertexVertexConnectivity::from(connectivity_map.as_slice())
+}
+
 /// Basic functionality that is provided by all meshes of the library
 ///
 /// Meshes consist of vertices and cells. Cells identify their associated vertices using indices
@@ -287,22 +533,9 @@ where
     ) -> Self;
 
     /// Returns a mapping of all mesh vertices to the set of their connected neighbor vertices
-    fn vertex_vertex_connectivity(&self) -> Vec<Vec<usize>> {
+    fn vertex_vertex_connectivity(&self) -> VertexVertexConnectivity {
         profile!("vertex_vertex_connectivity");
-
-        let mut connectivity_map: Vec<Vec<usize>> =
-            vec![Vec::with_capacity(4); self.vertices().len()];
-        for cell in self.cells() {
-            for &i in cell.vertices() {
-                for &j in cell.vertices() {
-                    if i != j && !connectivity_map[i].contains(&j) {
-                        connectivity_map[i].push(j);
-                    }
-                }
-            }
-        }
-
-        connectivity_map
+        sequential_vertex_vertex_connectivity(self.vertices().len(), self.cells())
     }
 
     /// Returns a mapping of all mesh vertices to the set of the cells they belong to
@@ -546,6 +779,14 @@ impl<R: Real> Mesh3d<R> for TriMesh3d<R> {
         self.triangle_cells()
     }
 
+    /// Returns a mapping of all mesh vertices to the set of their connected neighbor vertices (parallel implementation)
+    fn vertex_vertex_connectivity(&self) -> VertexVertexConnectivity {
+        profile!("vertex_vertex_connectivity");
+        self.par_vertex_vertex_connectivity().unwrap_or_else(|| {
+            sequential_vertex_vertex_connectivity(self.vertices.len(), self.cells())
+        })
+    }
+
     fn from_vertices_and_connectivity(
         vertices: Vec<Vector3<R>>,
         triangles: Vec<Self::Cell>,
@@ -639,6 +880,10 @@ impl<R: Real, MeshT: Mesh3d<R> + Clone> Mesh3d<R> for std::borrow::Cow<'_, MeshT
 
     fn cells(&self) -> &[MeshT::Cell] {
         (*self.as_ref()).cells()
+    }
+
+    fn vertex_vertex_connectivity(&self) -> VertexVertexConnectivity {
+        (*self.as_ref()).vertex_vertex_connectivity()
     }
 
     fn from_vertices_and_connectivity(vertices: Vec<Vector3<R>>, cells: Vec<Self::Cell>) -> Self {
@@ -796,45 +1041,152 @@ impl<R: Real> TriMesh3d<R> {
     }
 
     /// Same as [`Self::vertex_normal_directions_inplace`] but assumes that the output is already zeroed
+    ///
+    /// The result is deterministic and bit-identical to the sequential version: every vertex sums the
+    /// normals of its adjacent triangles in the order of the triangle indices.
     fn par_vertex_normal_directions_inplace_assume_zeroed(
         &self,
         normal_directions: &mut [Vector3<R>],
     ) {
         assert_eq!(normal_directions.len(), self.vertices.len());
 
-        let tl_normals = ThreadLocal::new();
-        let init_tl_normals = || RefCell::new(vec![Vector3::zeros(); normal_directions.len()]);
+        // The adjacent triangles are stored with 32-bit indices
+        let Some((offsets, adjacent_triangles)) = self.par_vertex_adjacent_triangles() else {
+            self.vertex_normal_directions_inplace_assume_zeroed(normal_directions);
+            return;
+        };
 
-        self.triangles.par_chunks(256).for_each(|tri_chunk| {
-            let mut tl_normals_ref = tl_normals.get_or(init_tl_normals).borrow_mut();
-            let tl_normals = &mut *tl_normals_ref;
-
-            for tri_verts in tri_chunk.iter() {
+        // Normals of all triangles (weighted by twice their area)
+        let triangle_normals = self
+            .triangles
+            .par_iter()
+            .with_min_len(1024)
+            .map(|tri_verts| {
                 let v0 = &self.vertices[tri_verts[0]];
                 let v1 = &self.vertices[tri_verts[1]];
                 let v2 = &self.vertices[tri_verts[2]];
-                let normal = (v1 - v0).cross(&(v2 - v1));
-
-                tl_normals[tri_verts[0]] += normal;
-                tl_normals[tri_verts[1]] += normal;
-                tl_normals[tri_verts[2]] += normal;
-            }
-        });
-
-        let tl_normals = tl_normals
-            .into_iter()
-            .map(|cell| cell.into_inner())
+                (v1 - v0).cross(&(v2 - v1))
+            })
             .collect::<Vec<_>>();
 
+        // Sum the normals of the adjacent triangles of each vertex in the order of their indices
         normal_directions
             .par_iter_mut()
-            .with_min_len(256)
+            .with_min_len(1024)
             .enumerate()
-            .for_each(|(i, out_normal)| {
-                for tl_normals in tl_normals.iter() {
-                    *out_normal += tl_normals[i];
+            .for_each(|(v, out_normal)| {
+                for &t in &adjacent_triangles[offsets[v]..offsets[v + 1]] {
+                    *out_normal += triangle_normals[t as usize];
                 }
             });
+    }
+
+    /// Returns the indices of the adjacent triangles of each vertex in ascending order (parallel implementation)
+    ///
+    /// The adjacent triangles of vertex `v` are `adjacent_triangles[offsets[v]..offsets[v + 1]]` (a triangle
+    /// appears once per occurrence of the vertex). Returns `None` if the triangle indices do not fit into `u32`.
+    fn par_vertex_adjacent_triangles(&self) -> Option<(Vec<usize>, Vec<u32>)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        if self.triangles.len() > u32::MAX as usize {
+            return None;
+        }
+        let num_vertices = self.vertices.len();
+
+        // Count the adjacent triangles of each vertex
+        let counts = (0..num_vertices)
+            .into_par_iter()
+            .map(|_| AtomicUsize::new(0))
+            .collect::<Vec<_>>();
+        self.triangles
+            .par_iter()
+            .with_min_len(1024)
+            .for_each(|tri_verts| {
+                for &v in tri_verts {
+                    counts[v].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        let offsets = par_offsets_from_lengths(num_vertices, |v| counts[v].load(Ordering::Relaxed));
+        let total = offsets[num_vertices];
+
+        // Fill in the adjacent triangles of each vertex (in arbitrary order), the counters are reused as cursors
+        counts
+            .par_iter()
+            .zip(offsets.par_iter())
+            .for_each(|(c, &start)| c.store(start, Ordering::Relaxed));
+        let mut adjacent_triangles = vec![0_u32; total];
+        {
+            let adjacent_triangles = UnsafeSlice::new(&mut adjacent_triangles);
+            self.triangles
+                .par_iter()
+                .with_min_len(1024)
+                .enumerate()
+                .for_each(|(tri_idx, tri_verts)| {
+                    for &v in tri_verts {
+                        let pos = counts[v].fetch_add(1, Ordering::Relaxed);
+                        assert!(pos < offsets[v + 1]);
+                        // SAFETY: the cursor of `v` starts at `offsets[v]` and only grows, so it hands out
+                        // every position in the range `offsets[v]..offsets[v + 1]` at most once (checked
+                        // above). The ranges of the vertices are disjoint and in bounds of the slice.
+                        unsafe { *adjacent_triangles.get_mut_unchecked(pos) = tri_idx as u32 };
+                    }
+                });
+        }
+
+        // Sort the adjacent triangles of each vertex
+        par_for_each_range_mut(&mut adjacent_triangles, &offsets, |_, triangles| {
+            triangles.sort_unstable()
+        });
+
+        Some((offsets, adjacent_triangles))
+    }
+
+    /// Parallel implementation of [`Mesh3d::vertex_vertex_connectivity`], the neighbors of each vertex are
+    /// in the order of their first occurrence in its adjacent triangles (in the order of the triangle indices)
+    fn par_vertex_vertex_connectivity(&self) -> Option<VertexVertexConnectivity> {
+        let num_vertices = self.vertices.len();
+        assert_connectivity_vertex_count(num_vertices);
+        let (offsets, adjacent_triangles) = self.par_vertex_adjacent_triangles()?;
+
+        // Writes the neighbors of a vertex into the output (that has space for two neighbors per adjacent
+        // triangle) and returns their number
+        #[allow(clippy::manual_contains)] // See below
+        let write_neighbors = |v: usize, out: &mut [u32]| -> usize {
+            let mut len = 0;
+            for &t in &adjacent_triangles[offsets[v]..offsets[v + 1]] {
+                for &j in &self.triangles[t as usize] {
+                    // Lossless: all vertex indices are smaller than the number of vertices (the adjacent
+                    // triangles were counted per vertex index), which fits into `u32` (checked above)
+                    let j = j as u32;
+                    // A plain loop instead of `contains`, which was slower for these short `u32` lists
+                    if j as usize != v && !out[..len].iter().any(|&n| n == j) {
+                        out[len] = j;
+                        len += 1;
+                    }
+                }
+            }
+            len
+        };
+
+        let counts = (0..num_vertices)
+            .into_par_iter()
+            .with_min_len(1024)
+            .map_init(Vec::new, |buffer, v| {
+                buffer.resize(2 * (offsets[v + 1] - offsets[v]), 0);
+                write_neighbors(v, buffer)
+            })
+            .collect::<Vec<_>>();
+        let neighbor_offsets = par_offsets_from_lengths(num_vertices, |v| counts[v]);
+
+        let mut neighbors = vec![0; neighbor_offsets[num_vertices]];
+        par_for_each_range_mut(&mut neighbors, &neighbor_offsets, |v, out| {
+            assert_eq!(write_neighbors(v, out), out.len());
+        });
+
+        Some(VertexVertexConnectivity::from_offsets_and_neighbors(
+            neighbor_offsets,
+            neighbors,
+        ))
     }
 
     /// Computes the mesh's vertex normal directions inplace using an area weighted average of the adjacent triangle faces
@@ -877,11 +1229,7 @@ impl<R: Real> TriMesh3d<R> {
         }
 
         // ...then actually normalize them.
-        for normal in normals.iter_mut() {
-            let norm = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-            *normal.as_mut_unchecked() /= norm;
-            //normal.renormalize();
-        }
+        normals.iter_mut().for_each(normalize_or_zero);
     }
 
     /// Same as [`Self::par_vertex_normals_inplace`] but assumes that the output is already zeroed
@@ -897,15 +1245,15 @@ impl<R: Real> TriMesh3d<R> {
 
         // ...then actually normalize them.
         normals.par_chunks_mut(256).for_each(|normal_chunk| {
-            for normal in normal_chunk.iter_mut() {
-                let norm = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-                *normal.as_mut_unchecked() /= norm;
-                //normal.renormalize();
-            }
+            normal_chunk.iter_mut().for_each(normalize_or_zero);
         });
     }
 
     /// Computes the mesh's vertex normals inplace using an area weighted average of the adjacent triangle faces
+    ///
+    /// Vertices without a defined normal get the zero vector: this is the case if the normals of the adjacent
+    /// triangles sum to zero, e.g. if all adjacent triangles are degenerate or if they cancel each other out
+    /// (like two triangles back to back) or if the vertex has no adjacent triangles.
     ///
     /// The method will panic if the length of the output slice is different from the number of vertices of the mesh.
     ///
@@ -921,6 +1269,8 @@ impl<R: Real> TriMesh3d<R> {
     }
 
     /// Computes the mesh's vertex normals using an area weighted average of the adjacent triangle faces
+    ///
+    /// Vertices without a defined normal get the zero vector, see [`Self::vertex_normals_inplace`].
     pub fn vertex_normals(&self) -> Vec<Unit<Vector3<R>>> {
         let mut normals = vec![Unit::new_unchecked(Vector3::zeros()); self.vertices.len()];
         self.vertex_normals_inplace_assume_zeroed(normals.as_mut_slice());
@@ -928,6 +1278,10 @@ impl<R: Real> TriMesh3d<R> {
     }
 
     /// Computes the mesh's vertex normals inplace using an area weighted average of the adjacent triangle faces (parallelized version)
+    ///
+    /// Vertices without a defined normal get the zero vector: this is the case if the normals of the adjacent
+    /// triangles sum to zero, e.g. if all adjacent triangles are degenerate or if they cancel each other out
+    /// (like two triangles back to back) or if the vertex has no adjacent triangles.
     ///
     /// The method will panic if the length of the output slice is different from the number of vertices of the mesh.
     ///
@@ -945,6 +1299,8 @@ impl<R: Real> TriMesh3d<R> {
     }
 
     /// Computes the mesh's vertex normals using an area weighted average of the adjacent triangle faces (parallelized version)
+    ///
+    /// Vertices without a defined normal get the zero vector, see [`Self::vertex_normals_inplace`].
     pub fn par_vertex_normals(&self) -> Vec<Unit<Vector3<R>>> {
         let mut normals = vec![Unit::new_unchecked(Vector3::zeros()); self.vertices.len()];
         self.par_vertex_normals_inplace_assume_zeroed(normals.as_mut_slice());
@@ -1108,6 +1464,76 @@ impl<R: Real> TriMesh3d<R> {
 mod tri_mesh_tests {
     use super::*;
 
+    #[test]
+    fn test_par_vertex_vertex_connectivity_matches_sequential() {
+        // Pseudo-random triangles (including degenerate ones), more triangles than vertices and unused
+        // vertices, so that the per-vertex lists have varying lengths and orders
+        let num_vertices = 20_000;
+        let mut state = 12345_u64;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        let triangles = (0..50_000)
+            .map(|_| {
+                let v0 = next(num_vertices - 10);
+                // Mostly local triangles, sometimes with repeated vertices
+                [v0, v0 + next(8), v0 + next(8)]
+            })
+            .collect::<Vec<_>>();
+        let mesh = TriMesh3d::<f32> {
+            vertices: vec![Vector3::zeros(); num_vertices],
+            triangles,
+        };
+
+        let parallel = mesh.vertex_vertex_connectivity();
+        let sequential = sequential_vertex_vertex_connectivity(num_vertices, mesh.cells());
+        assert_eq!(parallel.len(), num_vertices);
+        for v in 0..num_vertices {
+            assert_eq!(parallel.neighbors(v), sequential.neighbors(v), "vertex {v}");
+        }
+        // Also through the wrappers of the mesh
+        let wrapped = MeshWithData::new(std::borrow::Cow::Borrowed(&mesh));
+        assert_eq!(
+            wrapped
+                .vertex_vertex_connectivity()
+                .neighbors(num_vertices / 2),
+            sequential.neighbors(num_vertices / 2)
+        );
+    }
+
+    #[test]
+    fn test_vertex_normals_zero_without_defined_normal() {
+        // Two triangles back to back (normals cancel), a triangle with coincident vertices and an unused vertex
+        let mesh = TriMesh3d::<f64> {
+            vertices: vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(2.0, 0.0, 0.0),
+                Vector3::new(2.0, 0.0, 0.0),
+                Vector3::new(3.0, 1.0, 0.0),
+                Vector3::new(5.0, 5.0, 5.0),
+                // A regular triangle
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 1.0),
+                Vector3::new(0.0, 1.0, 1.0),
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 1], [3, 4, 5], [7, 8, 9]],
+        };
+        for normals in [mesh.vertex_normals(), mesh.par_vertex_normals()] {
+            for (i, n) in normals.iter().enumerate() {
+                if i < 7 {
+                    assert_eq!(n.into_inner(), Vector3::zeros(), "vertex {i}");
+                } else {
+                    assert_eq!(n.into_inner(), Vector3::new(0.0, 0.0, 1.0), "vertex {i}");
+                }
+            }
+        }
+    }
+
     fn mesh_one_tri() -> TriMesh3d<f64> {
         TriMesh3d::<f64> {
             vertices: vec![
@@ -1246,6 +1672,10 @@ impl<R: Real, MeshT: Mesh3d<R>> Mesh3d<R> for MeshWithData<R, MeshT> {
 
     fn cells(&self) -> &[MeshT::Cell] {
         self.mesh.cells()
+    }
+
+    fn vertex_vertex_connectivity(&self) -> VertexVertexConnectivity {
+        self.mesh.vertex_vertex_connectivity()
     }
 
     fn from_vertices_and_connectivity(
@@ -1414,7 +1844,7 @@ impl<R: Real> OwnedMeshAttribute<R> {
                 Attribute::scalars(&self.name, 1).with_data(real_vec.clone().into_owned())
             }
             OwnedAttributeData::Vector3Real(vec3r_vec) => Attribute::scalars(&self.name, 3)
-                .with_data(vec3r_vec.iter().flatten().copied().collect::<Vec<R>>()),
+                .with_data(bytemuck::cast_slice::<Vector3<R>, R>(vec3r_vec).to_vec()),
         }
     }
 }
@@ -1531,6 +1961,7 @@ impl_into_vtk!(PointCloud3d);
 #[cfg(feature = "vtk_extras")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vtk_extras")))]
 pub mod vtk_helper {
+    use rayon::prelude::*;
     use vtkio::IOBuffer;
     use vtkio::model::{
         Attributes, CellType, Cells, DataSet, UnstructuredGridPiece, VertexNumbers,
@@ -1614,17 +2045,36 @@ pub mod vtk_helper {
     where
         R: Real,
         MeshT: Mesh3d<R> + 'a,
-        <MeshT as Mesh3d<R>>::Cell: HasVtkCellType,
+        <MeshT as Mesh3d<R>>::Cell: HasVtkCellType + Sync,
     {
-        let points = {
-            let mut points: Vec<R> = Vec::with_capacity(mesh.vertices().len() * 3);
-            points.extend(mesh.vertices().iter().flat_map(|p| p.as_slice()));
-            points
-        };
+        let points = mesh
+            .vertices()
+            .par_iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect::<Vec<_>>()
+            .into_flattened();
 
-        let vertices = {
-            let mut vertices =
-                Vec::with_capacity(mesh.cells().len() * (MeshT::Cell::expected_num_vertices() + 1));
+        // Legacy cell connectivity: number of vertices of the cell followed by its vertex indices
+        let expected_num_vertices = MeshT::Cell::expected_num_vertices();
+        let vertices = if mesh
+            .cells()
+            .par_iter()
+            .all(|c| c.num_vertices() == expected_num_vertices)
+        {
+            // All cells have the same number of vertices: fill the connectivity in parallel
+            let mut vertices = vec![0_u32; mesh.cells().len() * (expected_num_vertices + 1)];
+            vertices
+                .par_chunks_mut(expected_num_vertices + 1)
+                .zip(mesh.cells().par_iter())
+                .for_each(|(out, cell)| {
+                    out[0] = expected_num_vertices as u32;
+                    for (o, &v) in out[1..].iter_mut().zip(cell.vertices()) {
+                        *o = v as u32;
+                    }
+                });
+            vertices
+        } else {
+            let mut vertices = Vec::with_capacity(mesh.cells().len() * (expected_num_vertices + 1));
             for cell in mesh.cells().iter() {
                 vertices.push(cell.num_vertices() as u32);
                 cell.vertices()
@@ -1635,8 +2085,11 @@ pub mod vtk_helper {
             vertices
         };
 
-        let mut cell_types = Vec::with_capacity(mesh.cells().len());
-        cell_types.extend(mesh.cells().iter().map(|c| c.vtk_cell_type()));
+        let cell_types = mesh
+            .cells()
+            .par_iter()
+            .map(|c| c.vtk_cell_type())
+            .collect::<Vec<_>>();
 
         new_unstructured_grid_piece(points, vertices, cell_types)
     }

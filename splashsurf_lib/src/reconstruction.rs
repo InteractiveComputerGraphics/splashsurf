@@ -1,7 +1,9 @@
 use crate::dense_subdomains::{
-    compute_global_densities_and_neighbors, decomposition, initialize_parameters,
-    reconstruct_subdomains, stitching, subdomain_classification::GhostMarginClassifier,
+    GlobalDensitiesAndNeighbors, compute_global_densities_and_neighbors, decomposition,
+    initialize_parameters, reconstruct_subdomains, stitching,
+    subdomain_classification::GhostMarginClassifier,
 };
+use crate::density_map::compute_weighted_neighbor_counts;
 use crate::mesh::TriMesh3d;
 use crate::uniform_grid::UniformGrid;
 use crate::workspace::LocalReconstructionWorkspace;
@@ -31,10 +33,15 @@ pub(crate) fn reconstruct_surface_subdomain_grid<I: Index, R: Real>(
     let subdomains =
         decomposition::<I, R, GhostMarginClassifier<I>>(&internal_parameters, particle_positions)?;
 
-    let (particle_densities, particle_neighbors) = compute_global_densities_and_neighbors(
+    let GlobalDensitiesAndNeighbors {
+        densities: particle_densities,
+        weighted_neighbor_counts: particle_weighted_neighbor_counts,
+        neighbors: particle_neighbors,
+    } = compute_global_densities_and_neighbors(
         &internal_parameters,
         particle_positions,
         &subdomains,
+        parameters.enable_simd,
     );
 
     let surface_patches = reconstruct_subdomains(
@@ -54,10 +61,10 @@ pub(crate) fn reconstruct_surface_subdomain_grid<I: Index, R: Real>(
 
     output_surface.mesh = global_mesh;
     output_surface.particle_densities = Some(particle_densities);
-    if parameters.global_neighborhood_list {
-        // The global neighborhood list is only non-empty if requested from the user (requires merging)
-        output_surface.particle_neighbors = Some(particle_neighbors);
-    }
+    output_surface.particle_weighted_neighbor_counts = particle_weighted_neighbor_counts;
+    // The global neighborhood lists are only computed if requested (requires merging). Reset them otherwise,
+    // so that a reused output does not keep the lists of a previous reconstruction.
+    output_surface.particle_neighbors = particle_neighbors;
     Ok(())
 }
 
@@ -95,6 +102,8 @@ pub(crate) fn reconstruct_surface_global<I: Index, R: Real>(
 
     // Clear the current mesh, as reconstruction will be appended to output
     output_surface.mesh.clear();
+    // The global reconstruction does not use a subdomain grid (clear it if the output is reused)
+    output_surface.subdomain_grid = None;
     // Perform global reconstruction without domain decomposition
     reconstruct_single_surface_append(
         &mut *workspace,
@@ -107,6 +116,27 @@ pub(crate) fn reconstruct_surface_global<I: Index, R: Real>(
     output_surface.particle_densities = Some(std::mem::take(&mut workspace.particle_densities));
     output_surface.particle_neighbors =
         Some(std::mem::take(&mut workspace.particle_neighbor_lists));
+
+    // Weighted neighbor counts from the (global) neighborhood lists
+    output_surface.particle_weighted_neighbor_counts = if parameters.weighted_neighbor_counts {
+        let mut weighted_neighbor_counts = output_surface
+            .particle_weighted_neighbor_counts
+            .take()
+            .unwrap_or_default();
+        compute_weighted_neighbor_counts(
+            particle_positions,
+            output_surface
+                .particle_neighbors
+                .as_deref()
+                .unwrap_or_default(),
+            parameters.compact_support_radius,
+            parameters.enable_multi_threading,
+            &mut weighted_neighbor_counts,
+        );
+        Some(weighted_neighbor_counts)
+    } else {
+        None
+    };
 
     Ok(())
 }

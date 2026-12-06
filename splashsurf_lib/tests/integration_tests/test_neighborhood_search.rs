@@ -2,7 +2,7 @@ use nalgebra::Vector3;
 use splashsurf_lib::Aabb3d;
 use splashsurf_lib::neighborhood_search::*;
 
-fn sort_neighborhood_lists(neighborhood_list: &mut Vec<Vec<usize>>) {
+fn sort_neighborhood_lists(neighborhood_list: &mut [Vec<usize>]) {
     for neighbors in neighborhood_list.iter_mut() {
         neighbors.sort_unstable();
     }
@@ -149,6 +149,33 @@ fn test_neighborhood_search_spatial_hashing_flat_simple() {
 }
 
 #[test]
+fn test_neighborhood_search_dense_grid_flat_simple() {
+    let search_radius: f32 = 0.3;
+
+    for (particles, mut solution) in generate_simple_test_cases(search_radius) {
+        let mut nl = FlatNeighborhoodList::default();
+        let mut domain = Aabb3d::from_points(particles.as_slice());
+        domain.grow_uniformly(search_radius);
+        neighborhood_search_dense_grid_flat::<i32, f32>(
+            &domain,
+            particles.as_slice(),
+            search_radius,
+            &mut nl,
+        );
+        let mut nl = nl.to_vec_vec();
+
+        sort_neighborhood_lists(&mut nl);
+        sort_neighborhood_lists(&mut solution);
+
+        assert_eq!(
+            nl, solution,
+            "neighborhood_search_dense_grid_flat failed. Search radius: {}, input: {:?}",
+            search_radius, particles
+        );
+    }
+}
+
+#[test]
 fn test_neighborhood_search_spatial_hashing_parallel_simple() {
     let search_radius: f32 = 0.3;
 
@@ -194,6 +221,7 @@ mod tests_from_files {
         let mut nl_hashed = Vec::new();
         let mut nl_hashed_par = Vec::new();
         let mut nl_hashed_flat = FlatNeighborhoodList::default();
+        let mut nl_dense_grid_flat = FlatNeighborhoodList::default();
 
         neighborhood_search_naive(particles.as_slice(), search_radius, &mut nl_naive);
         neighborhood_search_spatial_hashing::<i64, f32>(
@@ -213,6 +241,17 @@ mod tests_from_files {
             particles.as_slice(),
             search_radius,
             &mut nl_hashed_flat,
+        );
+        neighborhood_search_dense_grid_flat::<i64, f32>(
+            &domain,
+            particles.as_slice(),
+            search_radius,
+            &mut nl_dense_grid_flat,
+        );
+        assert_eq!(
+            nl_dense_grid_flat, nl_hashed_flat,
+            "result of neighborhood_search_dense_grid_flat does not match neighborhood_search_spatial_hashing_flat, file: {:?}",
+            file
         );
 
         sort_neighborhood_lists(&mut nl_naive);
@@ -253,6 +292,7 @@ mod tests_from_files {
         let mut nl_hashed = Vec::new();
         let mut nl_hashed_par = Vec::new();
         let mut nl_hashed_flat = FlatNeighborhoodList::default();
+        let mut nl_dense_grid_flat = FlatNeighborhoodList::default();
 
         neighborhood_search_naive(particles.as_slice(), search_radius, &mut nl_naive);
         neighborhood_search_spatial_hashing::<i64, f32>(
@@ -272,6 +312,17 @@ mod tests_from_files {
             particles.as_slice(),
             search_radius,
             &mut nl_hashed_flat,
+        );
+        neighborhood_search_dense_grid_flat::<i64, f32>(
+            &domain,
+            particles.as_slice(),
+            search_radius,
+            &mut nl_dense_grid_flat,
+        );
+        assert_eq!(
+            nl_dense_grid_flat, nl_hashed_flat,
+            "result of neighborhood_search_dense_grid_flat does not match neighborhood_search_spatial_hashing_flat, file: {:?}",
+            file
         );
 
         sort_neighborhood_lists(&mut nl_naive);
@@ -312,6 +363,7 @@ mod tests_from_files {
         let mut nl_hashed = Vec::new();
         let mut nl_hashed_par = Vec::new();
         let mut nl_hashed_flat = FlatNeighborhoodList::default();
+        let mut nl_dense_grid_flat = FlatNeighborhoodList::default();
 
         neighborhood_search_naive(particles.as_slice(), search_radius, &mut nl_naive);
         neighborhood_search_spatial_hashing::<i64, f32>(
@@ -331,6 +383,17 @@ mod tests_from_files {
             particles.as_slice(),
             search_radius,
             &mut nl_hashed_flat,
+        );
+        neighborhood_search_dense_grid_flat::<i64, f32>(
+            &domain,
+            particles.as_slice(),
+            search_radius,
+            &mut nl_dense_grid_flat,
+        );
+        assert_eq!(
+            nl_dense_grid_flat, nl_hashed_flat,
+            "result of neighborhood_search_dense_grid_flat does not match neighborhood_search_spatial_hashing_flat, file: {:?}",
+            file
         );
 
         sort_neighborhood_lists(&mut nl_naive);
@@ -355,4 +418,25 @@ mod tests_from_files {
             file
         );
     }
+}
+
+#[test]
+fn test_flat_neighborhood_list_accessors() {
+    let lists = vec![vec![1, 2], vec![], vec![0]];
+    let nl = FlatNeighborhoodList {
+        offsets: vec![0, 2, 2, 3],
+        neighbors: vec![1, 2, 0],
+    };
+
+    assert_eq!(nl.len(), 3);
+    assert!(!nl.is_empty());
+    assert!(FlatNeighborhoodList::default().is_empty());
+    assert_eq!(nl.neighbors(0), &[1, 2]);
+    assert_eq!(&nl[2], &[0]);
+    assert_eq!(nl.get_neighbors(1), Some(&[][..]));
+    assert_eq!(nl.get_neighbors(3), None);
+    assert_eq!(nl.iter().len(), 3);
+    assert_eq!(nl.iter().collect::<Vec<_>>(), [&[1, 2][..], &[], &[0]]);
+    assert_eq!(nl.to_vec_vec(), lists);
+    assert_eq!(NeighborhoodList::neighbors(&nl, 0), &[1, 2]);
 }

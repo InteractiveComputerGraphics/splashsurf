@@ -71,8 +71,8 @@ impl PyUniformGrid {
     #[getter]
     pub fn npoints_per_dim(&self) -> [IndexT; 3] {
         match &self.inner {
-            PyUniformGridData::F32(grid) => grid.points_per_dim().clone(),
-            PyUniformGridData::F64(grid) => grid.points_per_dim().clone(),
+            PyUniformGridData::F32(grid) => *grid.points_per_dim(),
+            PyUniformGridData::F64(grid) => *grid.points_per_dim(),
         }
     }
 
@@ -80,8 +80,8 @@ impl PyUniformGrid {
     #[getter]
     pub fn ncells_per_dim(&self) -> [IndexT; 3] {
         match &self.inner {
-            PyUniformGridData::F32(grid) => grid.cells_per_dim().clone(),
-            PyUniformGridData::F64(grid) => grid.cells_per_dim().clone(),
+            PyUniformGridData::F32(grid) => *grid.cells_per_dim(),
+            PyUniformGridData::F64(grid) => *grid.cells_per_dim(),
         }
     }
 }

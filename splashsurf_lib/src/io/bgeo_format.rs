@@ -371,24 +371,22 @@ mod parser {
                 count(parse_attr_def, header.num_point_attrib as usize).parse(input)?;
 
             // Add the "position" attribute which should always be present
-            let special_attribute_definitions = {
-                let mut special_attribute_definitions = Vec::new();
-                special_attribute_definitions.push(AttribDefinition {
+            let special_attribute_definitions = vec![
+                AttribDefinition {
                     name: String::from("position"),
                     size: 3,
                     attr_type: BgeoAttributeType::Vector,
                     default_values: vec![0, 0, 0],
-                });
+                },
                 // TODO: This additional float value appears between positions and ids in splishsplash BGEO files
                 //  Not sure what this is exactly
-                special_attribute_definitions.push(AttribDefinition {
+                AttribDefinition {
                     name: String::from("unknown"),
                     size: 1,
                     attr_type: BgeoAttributeType::Float,
                     default_values: vec![0],
-                });
-                special_attribute_definitions
-            };
+                },
+            ];
 
             // Parse the point attribute data
             let (input, (mut special_attribute_data, attribute_data)) = parse_points(

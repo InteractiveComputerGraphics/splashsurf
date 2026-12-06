@@ -1,4 +1,3 @@
-use numpy as np;
 use numpy::prelude::*;
 use numpy::{
     Element, PyArray1, PyArray2, PyArrayDescr, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
@@ -18,7 +17,7 @@ use std::borrow::Cow;
 
 use crate::mesh::PyMeshWithData;
 use crate::reconstruction::PySurfaceReconstruction;
-use crate::utils::{IndexT, pyerr_unsupported_scalar};
+use crate::utils::{IndexT, with_dtype};
 
 /// Runs the surface reconstruction pipeline for the given particle positions with optional post-processing
 ///
@@ -52,8 +51,10 @@ use crate::utils::{IndexT, pyerr_unsupported_scalar};
 ///    Flag to enable SIMD vectorization for the reconstruction if supported by the CPU architecture.
 /// subdomain_grid
 ///     Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
+///     The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
 /// subdomain_grid_auto_disable
-///     Flag to automatically disable the subdomain grid if the global domain is too small.
+///     Flag to automatically disable the subdomain grid if the global domain is too small (at most 20% larger than one subdomain along every axis).
+///     The global approach used in this case can be faster for small domains, but its output is not deterministic with multi-threading.
 /// subdomain_num_cubes_per_dim
 ///     Number of marching cubes voxels along each coordinate axis in each subdomain if the subdomain grid is enabled.
 /// check_mesh_closed
@@ -104,6 +105,15 @@ use crate::utils::{IndexT, pyerr_unsupported_scalar};
 ///     Upper corner [x,y,z] of the axis-aligned bounding box for the mesh, triangles fully outside this box will be removed.
 /// mesh_aabb_clamp_vertices
 ///     Flag to clamp the vertices of the mesh to the AABB in addition to removing triangles outside the AABB.
+///
+/// Returns
+/// -------
+/// tuple[MeshWithData, SurfaceReconstruction]
+///     The post-processed mesh with its attributes, and the raw reconstruction before any post-processing.
+///     The mesh of the raw reconstruction is empty unless `output_raw_mesh` is enabled. The particle data of the raw
+///     reconstruction is filled depending on the settings: `particle_weighted_neighbor_counts` is only set if
+///     `mesh_smoothing_weights` is enabled, and `particle_neighbors` is only set if the global approach without
+///     subdomain grid was used (also when it is selected automatically by `subdomain_grid_auto_disable`).
 ///
 #[gen_stub_pyfunction]
 #[pyfunction]
@@ -187,18 +197,18 @@ pub fn reconstruction_pipeline<'py>(
         SpatialDecomposition::None
     };
 
-    let parameters = splashsurf_lib::Parameters {
+    let mut parameters = splashsurf_lib::Parameters::new(
         particle_radius,
-        rest_density,
-        compact_support_radius: 2.0 * smoothing_length * particle_radius,
-        cube_size: cube_size * particle_radius,
-        iso_surface_threshold,
-        particle_aabb,
-        enable_multi_threading: multi_threading,
-        enable_simd: simd,
-        spatial_decomposition,
-        global_neighborhood_list: false,
-    };
+        2.0 * smoothing_length * particle_radius,
+        cube_size * particle_radius,
+    );
+    parameters.rest_density = rest_density;
+    parameters.iso_surface_threshold = iso_surface_threshold;
+    parameters.particle_aabb = particle_aabb;
+    parameters.enable_multi_threading = multi_threading;
+    parameters.enable_simd = simd;
+    parameters.spatial_decomposition = spatial_decomposition;
+    // The weighted neighbor counts are enabled by the pipeline if required for post-processing
 
     let postprocessing_args = splashsurf::reconstruct::ReconstructionPostprocessingParameters {
         check_mesh_closed,
@@ -242,29 +252,18 @@ pub fn reconstruction_pipeline<'py>(
         Ok((mesh_with_data, rec))
     }
 
-    if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
-        let particles = particles.cast::<PyArray2<f32>>()?;
-        let reconstruction = reconstruction_pipeline_generic_impl::<IndexT, _>(
+    with_dtype!(py, element_type, |R| {
+        let particles = particles.cast::<PyArray2<R>>()?;
+        let reconstruction = reconstruction_pipeline_generic_impl::<IndexT, R>(
             particles,
             attributes_to_interpolate,
-            &parameters
-                .try_convert()
-                .expect("failed to convert reconstruction parameters to f32"),
+            &parameters.try_convert::<R>().expect(
+                "failed to convert reconstruction parameters to the scalar type of the particles",
+            ),
             &postprocessing_args,
         )?;
         reconstruction_to_pymesh(py, reconstruction)
-    } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
-        let particles = particles.cast::<PyArray2<f64>>()?;
-        let reconstruction = reconstruction_pipeline_generic_impl::<IndexT, _>(
-            particles,
-            attributes_to_interpolate,
-            &parameters,
-            &postprocessing_args,
-        )?;
-        reconstruction_to_pymesh(py, reconstruction)
-    } else {
-        Err(pyerr_unsupported_scalar())
-    }
+    })
 }
 
 fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
@@ -302,7 +301,7 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
             attr_views.push(AttributePyView::FloatVec3(value.readonly()));
             attr_names.push(key_str);
         } else {
-            println!("Failed to cast attribute {} to valid type", &key_str);
+            println!("Failed to cast attribute {} to valid type", key_str);
         }
     }
 
@@ -313,14 +312,14 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
         .map(|(name, view)| -> Result<MeshAttribute<R>, anyhow::Error> {
             let data = match view {
                 AttributePyView::U64(view) => {
-                    AttributeData::ScalarU64(Cow::Borrowed(view.as_slice()?.into()))
+                    AttributeData::ScalarU64(Cow::Borrowed(view.as_slice()?))
                 }
                 AttributePyView::Float(view) => {
-                    AttributeData::ScalarReal(Cow::Borrowed(view.as_slice()?.into()))
+                    AttributeData::ScalarReal(Cow::Borrowed(view.as_slice()?))
                 }
                 AttributePyView::FloatVec3(view) => {
                     let vec3_slice: &[Vector3<R>] = bytemuck::cast_slice(view.as_slice()?);
-                    AttributeData::Vector3Real(Cow::Borrowed(vec3_slice.into()))
+                    AttributeData::Vector3Real(Cow::Borrowed(vec3_slice))
                 }
             };
             Ok(MeshAttribute::new(name, data))
@@ -334,7 +333,7 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
     splashsurf::reconstruct::reconstruction_pipeline(
         particle_positions,
         &attributes,
-        &parameters,
+        parameters,
         &postprocessing_args,
     )
 }

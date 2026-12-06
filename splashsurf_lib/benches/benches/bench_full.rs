@@ -94,18 +94,8 @@ pub fn surface_reconstruction_dam_break(c: &mut Criterion) {
     let compact_support_radius = 4.0 * particle_radius;
     let cube_size = 0.3 * particle_radius;
 
-    let parameters = Parameters {
-        particle_radius,
-        rest_density: 1000.0,
-        compact_support_radius,
-        cube_size,
-        iso_surface_threshold: 0.6,
-        particle_aabb: None,
-        enable_multi_threading: true,
-        enable_simd: true,
-        spatial_decomposition: SpatialDecomposition::None,
-        global_neighborhood_list: false,
-    };
+    let mut parameters = Parameters::new(particle_radius, compact_support_radius, cube_size);
+    parameters.spatial_decomposition = SpatialDecomposition::None;
 
     let mut group = c.benchmark_group("full surface reconstruction");
     group.sample_size(20);
@@ -154,18 +144,8 @@ pub fn surface_reconstruction_double_dam_break(c: &mut Criterion) {
     let compact_support_radius = 4.0 * particle_radius;
     let cube_size = 0.3 * particle_radius;
 
-    let parameters = Parameters {
-        particle_radius,
-        rest_density: 1000.0,
-        compact_support_radius,
-        cube_size,
-        iso_surface_threshold: 0.6,
-        particle_aabb: None,
-        enable_multi_threading: true,
-        enable_simd: true,
-        spatial_decomposition: SpatialDecomposition::None,
-        global_neighborhood_list: false,
-    };
+    let mut parameters = Parameters::new(particle_radius, compact_support_radius, cube_size);
+    parameters.spatial_decomposition = SpatialDecomposition::None;
 
     let mut group = c.benchmark_group("full surface reconstruction");
     group.sample_size(60);
@@ -214,18 +194,8 @@ pub fn surface_reconstruction_double_dam_break_inplace(c: &mut Criterion) {
     let compact_support_radius = 4.0 * particle_radius;
     let cube_size = 0.3 * particle_radius;
 
-    let parameters = Parameters {
-        particle_radius,
-        rest_density: 1000.0,
-        compact_support_radius,
-        cube_size,
-        iso_surface_threshold: 0.6,
-        particle_aabb: None,
-        enable_multi_threading: true,
-        enable_simd: true,
-        spatial_decomposition: SpatialDecomposition::None,
-        global_neighborhood_list: false,
-    };
+    let mut parameters = Parameters::new(particle_radius, compact_support_radius, cube_size);
+    parameters.spatial_decomposition = SpatialDecomposition::None;
 
     let mut group = c.benchmark_group("full surface reconstruction");
     group.sample_size(60);

@@ -1,4 +1,3 @@
-use numpy as np;
 use numpy::prelude::*;
 use numpy::{PyArray2, PyUntypedArray};
 use pyo3::exceptions::PyIndexError;
@@ -74,30 +73,18 @@ pub fn neighborhood_search_spatial_hashing_parallel<'py>(
     let mut nl: Vec<Vec<usize>> = Vec::new();
 
     let py = particle_positions.py();
-    let element_type = particle_positions.dtype();
-    if element_type.is_equiv_to(&np::dtype::<f32>(py)) {
-        let particle_positions = particle_positions.cast::<PyArray2<f32>>()?.try_readonly()?;
-        let particles: &[Vector3<f32>] = bytemuck::cast_slice(particle_positions.as_slice()?);
+    with_dtype!(py, particle_positions.dtype(), |R| {
+        let particle_positions = particle_positions.cast::<PyArray2<R>>()?.try_readonly()?;
+        let particles: &[Vector3<R>] = bytemuck::cast_slice(particle_positions.as_slice()?);
 
-        splashsurf_lib::neighborhood_search::neighborhood_search_spatial_hashing_parallel::<i64, f32>(
+        splashsurf_lib::neighborhood_search::neighborhood_search_spatial_hashing_parallel::<i64, R>(
             &domain.borrow().inner(),
             particles,
-            search_radius as f32,
+            search_radius as R,
             &mut nl,
         );
-    } else if element_type.is_equiv_to(&np::dtype::<f64>(py)) {
-        let particle_positions = particle_positions.cast::<PyArray2<f64>>()?.try_readonly()?;
-        let particles: &[Vector3<f64>] = bytemuck::cast_slice(particle_positions.as_slice()?);
-
-        splashsurf_lib::neighborhood_search::neighborhood_search_spatial_hashing_parallel::<i64, f64>(
-            &domain.borrow().inner(),
-            particles,
-            search_radius,
-            &mut nl,
-        );
-    } else {
-        return Err(pyerr_unsupported_scalar());
-    }
+        Ok(())
+    })?;
 
     Ok(nl.into())
 }

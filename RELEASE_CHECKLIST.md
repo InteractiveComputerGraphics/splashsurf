@@ -1,8 +1,9 @@
  - [ ] Update `CHANGELOG.md` with the new version and changes
  - [ ] Update `README.md` with any relevant changes
-   - [ ] Update the CLI arguments in the `All command line options` section
-   - [ ] Update the benchmark output in the `Benchmark example` section
-   - [ ] Update the `splashsurf` create `README.md` with these changes (copy and paste content to `splashsurf/README.md`)
+   - [ ] Check if any commits since the last release possibly affected the CLI (e.g. review `git log <last-tag>..HEAD -- splashsurf/src`). If so, update the `All command line options` section with the current output of `splashsurf reconstruct --help` and `splashsurf convert --help` (release build)
+   - [ ] Check if any commits since the last release possibly affected performance (e.g. changes to the reconstruction code in `splashsurf_lib/src`, dependency updates or build settings). If so, re-run the command from the `Benchmark example` section on the canyon scene with a release build and update the timings, the log output and the hardware description in the text
+     - [ ] Also run the command from `BENCHMARKS.md` (recommended post-processing settings at `-c=0.75`, 10 runs after a few minutes of warm-up runs, ideally interleaved with runs of the binary of the previous entry) and add a new entry with the run closest to the median at the top of `BENCHMARKS.md`, preferably on the same machine as the previous entry
+   - [ ] Update the `splashsurf` crate `README.md` with these changes (copy and paste content to `splashsurf/README.md`)
  - [ ] Update version numbers of crates/packages:
    - [ ] Update version number of crate `splashsurf_lib` in `splashsurf_lib/Cargo.toml`
    - [ ] Update version number of dependency `splashsurf_lib` in crate `splashsurf` in `splashsurf/Cargo.toml`

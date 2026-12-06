@@ -80,6 +80,9 @@ class MeshAttribute:
     def data(self) -> numpy.typing.NDArray[typing.Any]:
         r"""
         View of the attribute data as a numpy array
+        
+        The array is a view of the data of the attribute (no copy), writing to it modifies the attribute.
+        Use ``np.copy`` to get an array that is independent of the attribute.
         """
 
 @typing.final
@@ -175,6 +178,9 @@ class MixedTriQuadMesh3d:
     def vertices(self) -> numpy.typing.NDArray[typing.Any]:
         r"""
         The `Nx3` array of vertex positions of the mesh
+        
+        The array is a view of the data of the mesh (no copy), writing to it modifies the mesh. Use
+        ``np.copy`` to get an array that is independent of the mesh.
         """
     def copy(self) -> MixedTriQuadMesh3d:
         r"""
@@ -263,7 +269,20 @@ class SurfaceReconstruction:
     @property
     def particle_neighbors(self) -> typing.Optional[NeighborhoodLists]:
         r"""
-        The global neighborhood lists per particle (`None` if they were only computed locally)
+        The global neighborhood lists per particle, if requested with `global_neighborhood_list`
+        
+        Contains the indices of all other particles within the compact support radius. The global approach without
+        subdomain grid always returns them, otherwise they are `None` if not requested. If an AABB was set, the lists
+        refer to the particles inside of it.
+        """
+    @property
+    def particle_weighted_neighbor_counts(self) -> typing.Optional[numpy.typing.NDArray[typing.Any]]:
+        r"""
+        The global array of per particle weighted neighbor counts (`None` if they were not requested)
+        
+        The weighted neighbor count of particle `i` is `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j`
+        within the compact support radius `h` of the SPH kernel (twice the smoothing length). If an AABB was set,
+        the values refer to the particles inside of it (see `particle_inside_aabb`), like the densities.
         """
     @property
     def mesh(self) -> TriMesh3d:
@@ -285,11 +304,25 @@ class TriMesh3d:
     def vertices(self) -> numpy.typing.NDArray[typing.Any]:
         r"""
         The `Nx3` array of vertex positions of the mesh
+        
+        The array is a view of the data of the mesh (no copy): writing to it modifies the mesh and changes
+        of the mesh in place (e.g. by :py:func:`laplacian_smoothing_parallel`) are visible in it.
+        :py:func:`marching_cubes_cleanup` and :py:func:`barnacle_decimation` replace the vertices and
+        triangles of the mesh: arrays obtained before such a call become invalid and must not be used
+        anymore (they refer to freed memory), obtain them again after the call. Use ``np.copy`` to get an
+        array that is independent of the mesh.
         """
     @property
     def triangles(self) -> numpy.typing.NDArray[numpy.uint64]:
         r"""
         The `Mx3` array of vertex indices per triangle
+        
+        The array is a view of the data of the mesh (no copy): writing to it modifies the mesh and changes
+        of the mesh in place (e.g. by :py:func:`laplacian_smoothing_parallel`) are visible in it.
+        :py:func:`marching_cubes_cleanup` and :py:func:`barnacle_decimation` replace the vertices and
+        triangles of the mesh: arrays obtained before such a call become invalid and must not be used
+        anymore (they refer to freed memory), obtain them again after the call. Use ``np.copy`` to get an
+        array that is independent of the mesh.
         """
     def copy(self) -> TriMesh3d:
         r"""
@@ -339,13 +372,35 @@ class VertexVertexConnectivity:
     r"""
     Vertex-vertex connectivity of a mesh
     """
+    def __len__(self) -> builtins.int:
+        r"""
+        Returns the number of vertices
+        """
     def copy_connectivity(self) -> builtins.list[builtins.list[builtins.int]]:
         r"""
-        Returns a copy of the wrapped connectivity data
+        Returns a copy of the wrapped connectivity data as a list of neighbor lists
+        
+        For large meshes, prefer `copy_flat_connectivity`, which avoids creating a Python list per vertex.
         """
     def take_connectivity(self) -> builtins.list[builtins.list[builtins.int]]:
         r"""
-        Returns the wrapped connectivity data by moving it out of this object (zero copy)
+        Returns the wrapped connectivity data as a list of neighbor lists by moving it out of this object
+        
+        For large meshes, prefer `take_flat_connectivity`, which avoids creating a Python list per vertex.
+        """
+    def copy_flat_connectivity(self) -> tuple[numpy.typing.NDArray[numpy.uint64], numpy.typing.NDArray[numpy.uint32]]:
+        r"""
+        Returns a copy of the wrapped connectivity data as flat numpy arrays `(offsets, neighbors)`
+        
+        The neighbors of vertex `i` are `neighbors[offsets[i]:offsets[i + 1]]`. `offsets` has one more
+        entry than the number of vertices (unsigned integers of the platform's pointer width), `neighbors` stores all
+        neighbor lists contiguously (`uint32`).
+        """
+    def take_flat_connectivity(self) -> tuple[numpy.typing.NDArray[numpy.uint64], numpy.typing.NDArray[numpy.uint32]]:
+        r"""
+        Returns the wrapped connectivity data as flat numpy arrays `(offsets, neighbors)` by moving it out of this object (without copying)
+        
+        See `copy_flat_connectivity` for the layout of the arrays.
         """
 
 @typing.final
@@ -362,13 +417,17 @@ class MeshType(enum.Enum):
     3D mixed triangle and quad mesh
     """
 
-def barnacle_decimation(mesh: typing.Union[TriMesh3d, MeshWithData], *, keep_vertices: builtins.bool) -> typing.Union[TriMesh3d, MeshWithData]:
+def barnacle_decimation(mesh: typing.Union[TriMesh3d, MeshWithData], *, keep_vertices: builtins.bool) -> VertexVertexConnectivity:
     r"""
     Performs specialized decimation on the given mesh to prevent "barnacles" when applying weighted Laplacian smoothing
     
     The decimation is performed inplace and modifies the given mesh.
     Returns the vertex-vertex connectivity of the decimated mesh which can be used for other
     post-processing steps.
+    Arrays obtained from the mesh before the call (e.g. ``mesh.vertices`` and ``mesh.triangles``, also
+    of the mesh of a :py:class:`MeshWithData`) are views of its old data, which is replaced by this
+    function: they become invalid and must not be used anymore (they refer to freed memory). Obtain the
+    arrays again after the call or copy them before the call (``np.copy``).
     
     Parameters
     ----------
@@ -441,6 +500,8 @@ def laplacian_smoothing_parallel(mesh: typing.Union[TriMesh3d, MeshWithData], ve
     Laplacian smoothing of mesh vertices with feature weights
     
     The smoothing is performed inplace and modifies the vertices of the given mesh.
+    Arrays of the vertices obtained before the call (e.g. ``mesh.vertices``) are views of the vertex data
+    of the mesh and contain the smoothed positions after the call.
     
     Parameters
     ----------
@@ -493,11 +554,17 @@ def marching_cubes(values: numpy.typing.NDArray[typing.Any], *, iso_surface_thre
        An optional translation vector [tx, ty, tz] applied to the entire mesh after scaling.
     """
 
-def marching_cubes_cleanup(mesh: typing.Union[TriMesh3d, MeshWithData], grid: UniformGrid, *, max_rel_snap_dist: typing.Optional[builtins.float] = None, max_iter: builtins.int = 5, keep_vertices: builtins.bool = False) -> typing.Union[TriMesh3d, MeshWithData]:
+def marching_cubes_cleanup(mesh: typing.Union[TriMesh3d, MeshWithData], grid: UniformGrid, *, max_rel_snap_dist: typing.Optional[builtins.float] = None, max_iter: builtins.int = 5, keep_vertices: builtins.bool = False) -> VertexVertexConnectivity:
     r"""
     Performs simplification on the given mesh inspired by the "Compact Contouring"/"Mesh displacement" approach by Doug Moore and Joe Warren
     
     The simplification is performed inplace and modifies the given mesh.
+    Returns the vertex-vertex connectivity of the simplified mesh which can be used for other
+    post-processing steps (e.g. smoothing).
+    Arrays obtained from the mesh before the call (e.g. ``mesh.vertices`` and ``mesh.triangles``, also
+    of the mesh of a :py:class:`MeshWithData`) are views of its old data, which is replaced by this
+    function: they become invalid and must not be used anymore (they refer to freed memory). Obtain the
+    arrays again after the call or copy them before the call (``np.copy``).
     The method is designed specifically for meshes generated by Marching Cubes.
     See Moore and Warren: `Mesh Displacement: An Improved Contouring Method for Trivariate Data <https://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.49.5214&rep=rep1&type=pdf>`_ (1991)
     or Moore and Warren: "Compact Isocontours from Sampled Data" in "Graphics Gems III" (1992).
@@ -531,11 +598,12 @@ def neighborhood_search_spatial_hashing_parallel(particle_positions: numpy.typin
         The radius per particle where other particles are considered neighbors.
     """
 
-def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle_radius: builtins.float, rest_density: builtins.float = 1000.0, smoothing_length: builtins.float, cube_size: builtins.float, iso_surface_threshold: builtins.float = 0.6, aabb_min: typing.Optional[typing.Sequence[builtins.float]] = None, aabb_max: typing.Optional[typing.Sequence[builtins.float]] = None, multi_threading: builtins.bool = True, simd: builtins.bool = True, global_neighborhood_list: builtins.bool = False, subdomain_grid: builtins.bool = True, subdomain_grid_auto_disable: builtins.bool = True, subdomain_num_cubes_per_dim: builtins.int = 64) -> SurfaceReconstruction:
+def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle_radius: builtins.float, rest_density: builtins.float = 1000.0, compact_support_radius: builtins.float, cube_size: builtins.float, iso_surface_threshold: builtins.float = 0.6, aabb_min: typing.Optional[typing.Sequence[builtins.float]] = None, aabb_max: typing.Optional[typing.Sequence[builtins.float]] = None, multi_threading: builtins.bool = True, simd: builtins.bool = True, global_neighborhood_list: builtins.bool = False, weighted_neighbor_counts: builtins.bool = False, subdomain_grid: builtins.bool = True, subdomain_grid_auto_disable: builtins.bool = True, subdomain_num_cubes_per_dim: builtins.int = 64) -> SurfaceReconstruction:
     r"""
     Performs a surface reconstruction from the given particles without additional post-processing
     
-    Note that all parameters use absolute distance units and are not relative to the particle radius.
+    Note that all lengths use absolute distance units and are not relative to the particle radius (unlike the
+    parameters of `reconstruction_pipeline` and the CLI, which are given in multiples of the particle radius).
     
     Parameters
     ----------
@@ -545,8 +613,8 @@ def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle
         Particle radius.
     rest_density
         Rest density of the fluid.
-    smoothing_length
-        Smoothing length of the SPH kernel in absolute distance units (compact support radius of SPH kernel will be twice the smoothing length).
+    compact_support_radius
+        Compact support radius of the SPH kernel in absolute distance units (twice the smoothing length, e.g. `4.0 * particle_radius`).
     cube_size
         Size of the cubes (voxels) used for the marching cubes grid in absolute distance units.
     iso_surface_threshold
@@ -559,10 +627,16 @@ def reconstruct_surface(particles: numpy.typing.NDArray[typing.Any], *, particle
         Flag to enable multi-threading for the reconstruction and post-processing steps.
     simd
        Flag to enable SIMD vectorization for the reconstruction if supported by the CPU architecture.
+    global_neighborhood_list
+        Flag to return the global neighborhood lists of all particles.
+    weighted_neighbor_counts
+        Flag to return the per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all other particles `j` within the compact support radius `h` of the SPH kernel. They are computed together with the densities.
     subdomain_grid
         Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
+        The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
     subdomain_grid_auto_disable
-        Flag to automatically disable the subdomain grid if the global domain is too small.
+        Flag to automatically disable the subdomain grid if the global domain is too small (at most 20% larger than one subdomain along every axis).
+        The global approach used in this case can be faster for small domains, but its output is not deterministic with multi-threading.
     subdomain_num_cubes_per_dim
         Number of marching cubes voxels along each coordinate axis in each subdomain if the subdomain grid is enabled.
     """
@@ -601,8 +675,10 @@ def reconstruction_pipeline(particles: numpy.typing.NDArray[typing.Any], *, attr
        Flag to enable SIMD vectorization for the reconstruction if supported by the CPU architecture.
     subdomain_grid
         Flag to enable spatial decomposition by dividing the domain into subdomains with dense marching cube grids for efficient multi-threading.
+        The output of this approach is deterministic, i.e. identical for repeated runs and any number of threads, while the output of the global approach used otherwise can vary between runs with multi-threading.
     subdomain_grid_auto_disable
-        Flag to automatically disable the subdomain grid if the global domain is too small.
+        Flag to automatically disable the subdomain grid if the global domain is too small (at most 20% larger than one subdomain along every axis).
+        The global approach used in this case can be faster for small domains, but its output is not deterministic with multi-threading.
     subdomain_num_cubes_per_dim
         Number of marching cubes voxels along each coordinate axis in each subdomain if the subdomain grid is enabled.
     check_mesh_closed
@@ -653,4 +729,13 @@ def reconstruction_pipeline(particles: numpy.typing.NDArray[typing.Any], *, attr
         Upper corner [x,y,z] of the axis-aligned bounding box for the mesh, triangles fully outside this box will be removed.
     mesh_aabb_clamp_vertices
         Flag to clamp the vertices of the mesh to the AABB in addition to removing triangles outside the AABB.
+    
+    Returns
+    -------
+    tuple[MeshWithData, SurfaceReconstruction]
+        The post-processed mesh with its attributes, and the raw reconstruction before any post-processing.
+        The mesh of the raw reconstruction is empty unless `output_raw_mesh` is enabled. The particle data of the raw
+        reconstruction is filled depending on the settings: `particle_weighted_neighbor_counts` is only set if
+        `mesh_smoothing_weights` is enabled, and `particle_neighbors` is only set if the global approach without
+        subdomain grid was used (also when it is selected automatically by `subdomain_grid_auto_disable`).
     """

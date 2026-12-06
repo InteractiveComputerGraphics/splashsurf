@@ -39,11 +39,13 @@ pub fn try_convert_scalar_slice_to_vectors<
     f: F,
 ) -> Result<Vec<SVector<ScalarTo, N>>, anyhow::Error> {
     {
-        if values.len() % N != 0 {
+        if !values.len().is_multiple_of(N) {
             Err(anyhow!("input slice length is not a multiple of {}", N))
         } else {
             values
-                .chunks_exact(N)
+                .as_chunks::<N>()
+                .0
+                .iter()
                 .map(|v| {
                     let mut v_out = SVector::zeros();
                     for i in 0..N {
@@ -65,21 +67,6 @@ pub fn try_convert_scalar_slice_to_vectors<
         "failed to convert scalar slice to vectors of length {}",
         N
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use num_traits::FromPrimitive;
-    #[test]
-    fn test_try_convert_scalar_slice() {
-        let values = vec![1, -1];
-        assert!(super::try_convert_scalar_slice(&values, u64::from_i32).is_err());
-        let values = vec![1, -1];
-        assert_eq!(
-            super::try_convert_scalar_slice(&values, f32::from_i64).unwrap(),
-            vec![1.0, -1.0]
-        );
-    }
 }
 
 /// "Convert" an empty vector to preserve allocated memory if size and alignment matches
@@ -110,5 +97,20 @@ impl<Iter: Iterator> IteratorExt for Iter {
             vec.push(item?);
             Ok(vec)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use num_traits::FromPrimitive;
+    #[test]
+    fn test_try_convert_scalar_slice() {
+        let values = vec![1, -1];
+        assert!(super::try_convert_scalar_slice(&values, u64::from_i32).is_err());
+        let values = vec![1, -1];
+        assert_eq!(
+            super::try_convert_scalar_slice(&values, f32::from_i64).unwrap(),
+            vec![1.0, -1.0]
+        );
     }
 }

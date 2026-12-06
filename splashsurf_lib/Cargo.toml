@@ -6,7 +6,7 @@ keywords = ["sph", "particle", "surface", "reconstruction", "marching-cubes"]
 categories = ["graphics", "science", "simulation", "visualization", "rendering"]
 readme = "README.md"
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 
 documentation = "https://docs.rs/splashsurf_lib"
 authors.workspace = true
@@ -56,7 +56,6 @@ bitflags = "2.4"
 bytemuck = { version = "1.9", features = ["extern_crate_alloc"] }
 bytemuck_derive = "1.3"
 numeric_literals = "0.2"
-rstar = "0.13"
 
 # IO
 vtkio = { version = "0.7.0-rc2", optional = true }

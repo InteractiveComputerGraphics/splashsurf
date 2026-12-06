@@ -23,8 +23,8 @@ def marching_cubes_calls(dtype):
         particles,
         particle_radius=0.025,
         rest_density=1000.0,
-        smoothing_length=2.0,
-        cube_size=0.5,
+        compact_support_radius=4.0 * 0.025,
+        cube_size=0.5 * 0.025,
         iso_surface_threshold=0.6,
     )
     mesh = reconstruction.mesh
@@ -32,12 +32,36 @@ def marching_cubes_calls(dtype):
     print("# of vertices before:", verts_before)
 
     mesh_with_data = pysplashsurf.MeshWithData(mesh)
-    pysplashsurf.marching_cubes_cleanup(mesh_with_data, reconstruction.grid)
+    connectivity = pysplashsurf.marching_cubes_cleanup(
+        mesh_with_data, reconstruction.grid
+    )
 
     mesh = mesh_with_data.mesh
     verts_after = len(mesh.vertices)
     print("# of vertices after:", verts_after)
     assert verts_after < verts_before
+
+    # The cleanup returns the vertex-vertex connectivity of the simplified mesh
+    neighbors = connectivity.copy_connectivity()
+    assert len(connectivity) == verts_after
+    assert len(neighbors) == verts_after
+    assert all(len(n) > 0 for n in neighbors)
+
+    # The flat numpy arrays contain the same neighbor lists
+    offsets, flat_neighbors = connectivity.copy_flat_connectivity()
+    assert offsets.shape == (verts_after + 1,)
+    assert offsets[0] == 0 and offsets[-1] == len(flat_neighbors)
+    assert flat_neighbors.dtype == np.uint32
+    assert all(
+        flat_neighbors[offsets[i] : offsets[i + 1]].tolist() == neighbors[i]
+        for i in range(verts_after)
+    )
+
+    # Taking the flat arrays moves them out of the connectivity
+    taken_offsets, taken_neighbors = connectivity.take_flat_connectivity()
+    assert np.array_equal(taken_offsets, offsets)
+    assert np.array_equal(taken_neighbors, flat_neighbors)
+    assert len(connectivity) == 0
 
 
 def test_marching_cubes_calls_f32():

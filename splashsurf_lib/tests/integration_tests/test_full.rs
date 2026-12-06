@@ -27,18 +27,12 @@ fn params_with_aabb<R: Real>(
     let compact_support_radius = particle_radius * compact_support_radius;
     let cube_size = particle_radius * cube_size;
 
-    let mut parameters = Parameters {
-        particle_radius,
-        rest_density: R::from_float(1000.0),
-        compact_support_radius,
-        cube_size,
-        iso_surface_threshold,
-        particle_aabb: domain_aabb,
-        enable_multi_threading: false,
-        enable_simd: false,
-        spatial_decomposition: SpatialDecomposition::None,
-        global_neighborhood_list: false,
-    };
+    let mut parameters = Parameters::new(particle_radius, compact_support_radius, cube_size);
+    parameters.iso_surface_threshold = iso_surface_threshold;
+    parameters.particle_aabb = domain_aabb;
+    parameters.enable_multi_threading = false;
+    parameters.enable_simd = false;
+    parameters.spatial_decomposition = SpatialDecomposition::None;
 
     match strategy {
         Strategy::Global => {}

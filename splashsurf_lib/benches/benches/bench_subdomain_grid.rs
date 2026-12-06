@@ -14,26 +14,18 @@ fn parameters_canyon() -> Parameters<f32> {
     let compact_support_radius = 4.0 * particle_radius;
     let cube_size = 1.5 * particle_radius;
 
-    Parameters {
-        particle_radius,
-        rest_density: 1000.0,
-        compact_support_radius,
-        cube_size,
-        iso_surface_threshold: 0.6,
-        particle_aabb: None,
-        enable_multi_threading: true,
-        enable_simd: true,
-        spatial_decomposition: SpatialDecomposition::UniformGrid(GridDecompositionParameters {
+    let mut parameters = Parameters::new(particle_radius, compact_support_radius, cube_size);
+    parameters.spatial_decomposition =
+        SpatialDecomposition::UniformGrid(GridDecompositionParameters {
             subdomain_num_cubes_per_dim: 32,
             auto_disable: false,
-        }),
-        global_neighborhood_list: false,
-    }
+        });
+    parameters
 }
 
 pub fn grid_canyon(c: &mut Criterion) {
     let particle_positions: Vec<Vector3<f32>> =
-        if let Some(particle_positions) = particles_from_file(CANYON_PATH).ok() {
+        if let Ok(particle_positions) = particles_from_file(CANYON_PATH) {
             particle_positions
         } else {
             eprintln!(
@@ -98,7 +90,7 @@ pub fn grid_canyon(c: &mut Criterion) {
 
 pub fn grid_optimal_num_cubes_canyon(c: &mut Criterion) {
     let particle_positions: Vec<Vector3<f32>> =
-        if let Some(particle_positions) = particles_from_file(CANYON_PATH).ok() {
+        if let Ok(particle_positions) = particles_from_file(CANYON_PATH) {
             particle_positions
         } else {
             eprintln!(

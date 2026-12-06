@@ -137,7 +137,7 @@ pub fn marching_cubes<R: Real, L: MarchingCubesLevelSet<R> + Send + Sync>(
     println!();
 
     info!("Merging thread local results...");
-    for (vertices, triangles) in vertices.into_iter().zip(triangles.into_iter()) {
+    for (vertices, triangles) in vertices.into_iter().zip(triangles) {
         let vertex_offset = mesh.vertices.len();
 
         let vertices = vertices.into_inner();
@@ -280,22 +280,21 @@ fn reconstruct() -> Result<(), anyhow::Error> {
     };
 
     let n_grid_points = grid.points_per_dim().iter().product::<I>() as usize;
-    let mut function_values = vec![0.0; n_grid_points];
-    let mut function_values_vol_frac = vec![0.0; n_grid_points];
+    // There is no atomic f32, so the values are accumulated in the bit representations of `AtomicU32`
+    // (the zero bit pattern is 0.0)
+    let new_atomic_values = || {
+        (0..n_grid_points)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+    };
+    let atomic_function_values = new_atomic_values();
+    let atomic_function_values_vol_frac = new_atomic_values();
     {
         profile!("evaluate_levelset_function");
 
         {
-            // There is no atomic f32, so we have to rely on u32 and convert the bit-representations
-            let function_values = unsafe {
-                std::mem::transmute::<&mut [f32], &[AtomicU32]>(function_values.as_mut_slice())
-            };
-
-            let function_values_vol_frac = unsafe {
-                std::mem::transmute::<&mut [f32], &[AtomicU32]>(
-                    function_values_vol_frac.as_mut_slice(),
-                )
-            };
+            let function_values = &atomic_function_values;
+            let function_values_vol_frac = &atomic_function_values_vol_frac;
 
             particles
                 .par_iter()
@@ -338,24 +337,19 @@ fn reconstruct() -> Result<(), anyhow::Error> {
                                             particle_rest_mass / particle_densities[particle_idx];
                                         let kernel_r = kernel.evaluate(r);
 
-                                        let _ = function_values[index].fetch_update(
+                                        function_values[index].update(
                                             Ordering::Relaxed,
                                             Ordering::Relaxed,
-                                            |val| {
-                                                let val_f32 = f32::from_bits(val);
-                                                Some((val_f32 + vol * kernel_r).to_bits())
-                                            },
+                                            |val| (f32::from_bits(val) + vol * kernel_r).to_bits(),
                                         );
 
-                                        let _ = function_values_vol_frac[index].fetch_update(
+                                        function_values_vol_frac[index].update(
                                             Ordering::Relaxed,
                                             Ordering::Relaxed,
                                             |val| {
-                                                let val_f32 = f32::from_bits(val);
-                                                Some(
-                                                    (val_f32 + particle_rest_volume * kernel_r)
-                                                        .to_bits(),
-                                                )
+                                                (f32::from_bits(val)
+                                                    + particle_rest_volume * kernel_r)
+                                                    .to_bits()
                                             },
                                         );
                                     }
@@ -369,11 +363,19 @@ fn reconstruct() -> Result<(), anyhow::Error> {
                 });
         }
     };
+    let into_f32_values = |values: Vec<AtomicU32>| {
+        values
+            .into_iter()
+            .map(|v| f32::from_bits(v.into_inner()))
+            .collect::<Vec<_>>()
+    };
+    let function_values = into_f32_values(atomic_function_values);
+    let function_values_vol_frac = into_f32_values(atomic_function_values_vol_frac);
 
     if args.output_levelset {
         profile!("output_levelset");
 
-        let [ni, nj, nk] = grid.points_per_dim().clone();
+        let [ni, nj, nk] = *grid.points_per_dim();
 
         let mut points_flat = Vec::with_capacity(3 * (ni * nj * nk) as usize);
         for i in 0..ni {
@@ -429,7 +431,7 @@ fn reconstruct() -> Result<(), anyhow::Error> {
 }
 
 fn main() -> Result<(), anyhow::Error> {
-    let _ = fern::Dispatch::new()
+    fern::Dispatch::new()
         .format(|out, message, record| {
             out.finish(format_args!(
                 "[{}][{}] {}",
@@ -448,7 +450,7 @@ fn main() -> Result<(), anyhow::Error> {
     splashsurf_lib::profiling::write_to_string()
         .unwrap()
         .split("\n")
-        .filter(|l| l.len() > 0)
+        .filter(|l| !l.is_empty())
         .for_each(|l| info!("  {}", l));
     Ok(())
 }

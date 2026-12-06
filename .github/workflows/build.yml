@@ -11,6 +11,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # All runners support SIMD (AVX2+FMA or NEON), so tests must not skip their SIMD code
+  SPLASHSURF_REQUIRE_SIMD_TESTS: 1
 
 jobs:
   check_format:
@@ -51,6 +53,36 @@ jobs:
       run: cargo build
     - name: Run tests
       run: cargo test
+
+  check_msrv:
+    name: Check minimum supported Rust version (MSRV)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - name: Install MSRV toolchain (rust-version of the workspace)
+      id: msrv
+      run: |
+        MSRV=$(grep -m1 '^rust-version' Cargo.toml | cut -d '"' -f 2)
+        echo "MSRV: $MSRV"
+        test -n "$MSRV"
+        echo "msrv=$MSRV" >> "$GITHUB_OUTPUT"
+        rustup toolchain install "$MSRV" --profile minimal
+        rustup default "$MSRV"
+        rustc --version
+    - name: Cache rust dependencies
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-msrv-${{ steps.msrv.outputs.msrv }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+    - name: Check workspace incl. pySplashsurf (all targets)
+      run: cargo check --locked --workspace --all-targets
+    - name: Check library with all features
+      run: cargo check --locked --package splashsurf_lib --all-features --all-targets
+    - name: Check library without default features
+      run: cargo check --locked --package splashsurf_lib --no-default-features
 
   build_release:
     name: Build & test release mode (${{ matrix.runner }})
@@ -143,7 +175,7 @@ jobs:
     name: Publish to crates.io
     runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-    needs: [check_format, build_workspace, build_lib_all_features, build_lib_no_default_features, build_release]
+    needs: [check_format, build_workspace, check_msrv, build_lib_all_features, build_lib_no_default_features, build_release]
     steps:
       - uses: actions/checkout@v6
       - name: Update rust toolchain

@@ -5,6 +5,12 @@
 //!
 //! Entry points are the [`reconstruct_surface`] or [`reconstruct_surface_inplace`] functions.
 //!
+//! With the default spatial decomposition ([`SpatialDecomposition::UniformGrid`]), the reconstruction is
+//! deterministic, i.e. its output is identical for repeated runs and does not depend on the number of threads.
+//! The same holds for the post-processing functions used by the `splashsurf` CLI. For small domains, the
+//! global approach ([`SpatialDecomposition::None`]) is used by default instead, whose output is not
+//! deterministic with multi-threading (see [`GridDecompositionParameters::auto_disable`]).
+//!
 //! ## Feature flags
 //! The following features are all non-default features to reduce the amount of additional dependencies.
 //!
@@ -62,6 +68,7 @@ pub mod halfedge_mesh;
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub mod io;
 pub mod kernel;
+pub mod limits;
 pub mod marching_cubes;
 pub mod mesh;
 pub mod neighborhood_search;
@@ -120,11 +127,18 @@ fn new_parallel_map<K: Eq + Hash, V>() -> ParallelMapType<K, V> {
 #[derive(Clone, Debug)]
 pub enum SpatialDecomposition {
     /// No spatial decomposition is used, i.e. the surface reconstruction is done globally
+    ///
+    /// The global approach uses thread-local hash maps. With multi-threading, its output (e.g. the order
+    /// of the vertices and triangles) can therefore vary between runs.
     None,
     /// Use a uniform grid of subdomains with contiguous (dense) marching cubes grids per subdomain
     ///
     /// Only subdomains containing at least one particle will be processed.
     /// The small contiguous grid per subdomain make this approach very cache efficient.
+    ///
+    /// The output of this approach is deterministic, i.e. it is identical for repeated runs and does not
+    /// depend on the number of threads. Note that the global approach ([`SpatialDecomposition::None`])
+    /// is used instead for small domains if [`GridDecompositionParameters::auto_disable`] is enabled.
     UniformGrid(GridDecompositionParameters),
 }
 
@@ -141,8 +155,17 @@ pub struct GridDecompositionParameters {
     /// Each uniform subdomain will be a cube consisting of this number of MC cube cells along each coordinate axis
     pub subdomain_num_cubes_per_dim: u32,
     /// Whether to automatically disable spatial decomposition if the domain is too small
+    ///
+    /// If enabled, the global approach ([`SpatialDecomposition::None`]) is used if the domain is at most
+    /// 20% larger than the subdomain size along every axis. It can be faster for small domains, but its
+    /// output is not deterministic with multi-threading. Disable it to always use the deterministic
+    /// subdomain grid approach.
     pub auto_disable: bool,
 }
+
+/// With [`GridDecompositionParameters::auto_disable`], the subdomain grid is only used if the domain is larger than
+/// this factor times the subdomain size along any axis
+const AUTO_DISABLE_SUBDOMAIN_MARGIN_FACTOR: f64 = 1.2;
 
 impl Default for GridDecompositionParameters {
     fn default() -> Self {
@@ -154,7 +177,13 @@ impl Default for GridDecompositionParameters {
 }
 
 /// Parameters for the surface reconstruction
+///
+/// Create the parameters with [`Parameters::new`] or [`Parameters::new_relative`] and adjust the public
+/// fields afterwards. The struct is marked as `#[non_exhaustive]`, so that new parameters can be added
+/// without breaking existing code, which means that it cannot be created with a struct expression
+/// outside of this crate.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Parameters<R: Scalar> {
     /// Radius per particle (used to calculate the particle volume)
     pub particle_radius: R,
@@ -186,6 +215,10 @@ pub struct Parameters<R: Scalar> {
     /// Depending on the settings of the reconstruction, neighborhood lists are only computed locally
     /// in subdomains. Enabling this flag joins this data over all particles which can add a small overhead.
     pub global_neighborhood_list: bool,
+    /// Whether to compute and return per particle weighted neighbor counts from the reconstruction
+    /// (see [`SurfaceReconstruction::particle_weighted_neighbor_counts`]).
+    /// They are computed during the density computation which adds a small overhead.
+    pub weighted_neighbor_counts: bool,
 }
 
 impl<R: Real> Parameters<R> {
@@ -206,6 +239,7 @@ impl<R: Real> Parameters<R> {
             enable_simd: true,
             spatial_decomposition: Default::default(),
             global_neighborhood_list: false,
+            weighted_neighbor_counts: false,
         }
     }
 
@@ -238,6 +272,7 @@ impl<R: Real> Parameters<R> {
             enable_simd: self.enable_simd,
             spatial_decomposition: self.spatial_decomposition.clone(),
             global_neighborhood_list: self.global_neighborhood_list,
+            weighted_neighbor_counts: self.weighted_neighbor_counts,
         })
     }
 }
@@ -253,8 +288,24 @@ pub struct SurfaceReconstruction<I: Scalar, R: Scalar + Send + Default> {
     pub particle_densities: Option<Vec<R>>,
     /// If an AABB was specified to restrict the reconstruction, this stores per input particle whether they were inside
     pub particle_inside_aabb: Option<Vec<bool>>,
-    /// Per particles neighbor lists
+    /// Per particle neighbor lists: indices of all other particles within the compact support radius
+    ///
+    /// Returned if requested with [`Parameters::global_neighborhood_list`]. The global approach without spatial
+    /// decomposition (see [`SpatialDecomposition::None`]) computes them anyway and always returns them.
+    /// Like the densities, the lists and the indices in them refer to the particles inside the
+    /// [`Parameters::particle_aabb`] (see `particle_inside_aabb`) if an AABB was specified.
     pub particle_neighbors: Option<Vec<Vec<usize>>>,
+    /// Per particle weighted neighbor counts `sum_j (1 - |x_i - x_j|^2 / h^2)` over all neighbors `j` within the
+    /// compact support radius `h` (the particle itself does not contribute)
+    ///
+    /// Only computed if requested with [`Parameters::weighted_neighbor_counts`]. Like the densities, the values
+    /// refer to the particles inside the [`Parameters::particle_aabb`] (in their original order, see
+    /// `particle_inside_aabb`) if an AABB was specified. See also
+    /// [`density_map::compute_weighted_neighbor_counts`] to compute them from neighborhood lists.
+    ///
+    /// Useful as a cheap measure of how "deep" a particle is inside the fluid, e.g. used for the feature
+    /// preserving weighted smoothing of the reconstructed surface.
+    pub particle_weighted_neighbor_counts: Option<Vec<R>>,
     /// Surface mesh that is the result of the surface reconstruction
     pub mesh: TriMesh3d<R>,
     /// Workspace with allocated memory for subsequent surface reconstructions
@@ -269,6 +320,7 @@ impl<I: Index, R: Real> Default for SurfaceReconstruction<I, R> {
             subdomain_grid: None,
             particle_densities: None,
             particle_neighbors: None,
+            particle_weighted_neighbor_counts: None,
             particle_inside_aabb: None,
             mesh: TriMesh3d::default(),
             workspace: ReconstructionWorkspace::default(),
@@ -421,7 +473,7 @@ pub fn reconstruct_surface_inplace<I: Index, R: Real>(
     match &parameters.spatial_decomposition {
         SpatialDecomposition::UniformGrid(p) => {
             let use_decomposition = if p.auto_disable {
-                // Enable spatial decomposition if the domain has more cubes than the subdomain size + 20% margin
+                // Enable spatial decomposition if the domain has more cubes than the subdomain size + margin
                 let max_cubes = output_surface
                     .grid
                     .cells_per_dim()
@@ -429,13 +481,22 @@ pub fn reconstruct_surface_inplace<I: Index, R: Real>(
                     .copied()
                     .max()
                     .unwrap_or(I::one());
-                let subdomain_cubes_with_margin =
-                    (1.2 * p.subdomain_num_cubes_per_dim as f64) as u32;
+                let subdomain_cubes_with_margin = (AUTO_DISABLE_SUBDOMAIN_MARGIN_FACTOR
+                    * p.subdomain_num_cubes_per_dim as f64)
+                    as u32;
                 let use_decomposition =
                     max_cubes.to_u32().unwrap_or(u32::MAX) > subdomain_cubes_with_margin;
                 info!(
-                    "Enabling decomposition: {}. Max domain extent ({}) > cubes per subdomain + 20% ({})",
-                    use_decomposition, max_cubes, subdomain_cubes_with_margin
+                    "{} subdomain grid: max domain extent ({}) {} cubes per subdomain + {}% ({}).",
+                    if use_decomposition {
+                        "Using"
+                    } else {
+                        "Automatically disabling"
+                    },
+                    max_cubes,
+                    if use_decomposition { ">" } else { "<=" },
+                    ((AUTO_DISABLE_SUBDOMAIN_MARGIN_FACTOR - 1.0) * 100.0).round(),
+                    subdomain_cubes_with_margin
                 );
                 use_decomposition
             } else {

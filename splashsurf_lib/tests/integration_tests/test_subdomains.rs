@@ -15,23 +15,16 @@ macro_rules! generate_single_particle_test {
             let particle_positions = vec![Vector3::new(0.0, 0.0, 0.0)];
 
             let particle_radius = 0.025;
-            let parameters = splashsurf_lib::Parameters {
+            let mut parameters = splashsurf_lib::Parameters::new(
                 particle_radius,
-                compact_support_radius: 4.0 * particle_radius,
-                cube_size: $cube_size_rel * particle_radius,
-                iso_surface_threshold: 0.6,
-                particle_aabb: None,
-                enable_multi_threading: true,
-                enable_simd: true,
-                spatial_decomposition: splashsurf_lib::SpatialDecomposition::UniformGrid(
-                    GridDecompositionParameters {
-                        subdomain_num_cubes_per_dim: 64,
-                        auto_disable: false,
-                    },
-                ),
-                rest_density: 1000.0,
-                global_neighborhood_list: false,
-            };
+                4.0 * particle_radius,
+                $cube_size_rel * particle_radius,
+            );
+            parameters.spatial_decomposition =
+                splashsurf_lib::SpatialDecomposition::UniformGrid(GridDecompositionParameters {
+                    subdomain_num_cubes_per_dim: 64,
+                    auto_disable: false,
+                });
 
             let reconstruction =
                 splashsurf_lib::reconstruct_surface::<i64, f32>(&particle_positions, &parameters)?;

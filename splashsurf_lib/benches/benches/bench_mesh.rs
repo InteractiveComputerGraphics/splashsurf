@@ -15,21 +15,12 @@ fn reconstruct_particles<P: AsRef<Path>>(particle_file: P) -> SurfaceReconstruct
     let compact_support_radius = 4.0 * particle_radius;
     let cube_size = 1.5 * particle_radius;
 
-    let parameters = Parameters {
-        particle_radius,
-        rest_density: 1000.0,
-        compact_support_radius,
-        cube_size,
-        iso_surface_threshold: 0.6,
-        particle_aabb: None,
-        enable_multi_threading: true,
-        enable_simd: true,
-        spatial_decomposition: SpatialDecomposition::UniformGrid(GridDecompositionParameters {
+    let mut parameters = Parameters::new(particle_radius, compact_support_radius, cube_size);
+    parameters.spatial_decomposition =
+        SpatialDecomposition::UniformGrid(GridDecompositionParameters {
             subdomain_num_cubes_per_dim: 64,
             auto_disable: false,
-        }),
-        global_neighborhood_list: false,
-    };
+        });
 
     reconstruct_surface::<i64, _>(particle_positions.as_slice(), &parameters).unwrap()
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 /*
 if subdomain_particles.len() > 6800 {
     println!("{}", subdomain_particles.len());
-    let arguments = DensityGridLoopParameters {
+    let arguments = GridLoopInput {
         levelset_grid: levelset_grid.clone(),
         subdomain_particles: subdomain_particles.clone(),
         subdomain_particle_densities: subdomain_particle_densities.clone(),
@@ -34,8 +34,9 @@ if subdomain_particles.len() > 6800 {
 }
  */
 
+/// Input data of the level-set evaluation of a subdomain, serialized from a reconstruction (see above)
 #[derive(Clone, Serialize, Deserialize)]
-pub struct DensityGridLoopParameters<I: Scalar, R: Scalar> {
+pub struct GridLoopInput<I: Scalar, R: Scalar> {
     pub levelset_grid: Vec<R>,
     pub subdomain_particles: Vec<Vector3<R>>,
     pub subdomain_particle_densities: Vec<R>,
@@ -48,8 +49,22 @@ pub struct DensityGridLoopParameters<I: Scalar, R: Scalar> {
     pub compact_support_radius: R,
 }
 
+impl GridLoopInput<i64, f32> {
+    /// Returns the parameters of the level-set evaluation referencing this input
+    fn parameters(&self) -> dense_subdomains::DensityGridLoopParameters<'_, i64, f32> {
+        dense_subdomains::DensityGridLoopParameters {
+            subdomain_mc_grid: &self.subdomain_mc_grid,
+            subdomain_ijk: self.subdomain_ijk,
+            global_mc_grid: &self.global_mc_grid,
+            cube_radius: self.cube_radius,
+            squared_support_with_margin: self.squared_support_with_margin,
+            particle_rest_mass: self.particle_rest_mass,
+        }
+    }
+}
+
 pub fn grid_loop_no_simd(c: &mut Criterion) {
-    let params: DensityGridLoopParameters<i64, f32> = serde_json::from_reader(
+    let input: GridLoopInput<i64, f32> = serde_json::from_reader(
         std::fs::File::open("../data/density_grid_loop_subdomain_33.json").unwrap(),
     )
     .unwrap();
@@ -61,18 +76,13 @@ pub fn grid_loop_no_simd(c: &mut Criterion) {
 
     group.bench_function("grid_loop_no_simd", |b| {
         b.iter(|| {
-            let kernel = CubicSplineKernel::new(params.compact_support_radius);
-            let mut params = params.clone();
+            let kernel = CubicSplineKernel::new(input.compact_support_radius);
+            let mut levelset_grid = input.levelset_grid.clone();
             dense_subdomains::density_grid_loop_scalar(
-                params.levelset_grid.as_mut_slice(),
-                params.subdomain_particles.as_slice(),
-                params.subdomain_particle_densities.as_slice(),
-                &params.subdomain_mc_grid,
-                &params.subdomain_ijk,
-                &params.global_mc_grid,
-                params.cube_radius,
-                params.squared_support_with_margin,
-                params.particle_rest_mass,
+                &mut levelset_grid,
+                &input.subdomain_particles,
+                &input.subdomain_particle_densities,
+                &input.parameters(),
                 &kernel,
             );
         })
@@ -90,55 +100,46 @@ pub fn grid_loop_neon(c: &mut Criterion) {
         return;
     }
 
-    let params: DensityGridLoopParameters<i64, f32> = serde_json::from_reader(
+    let input: GridLoopInput<i64, f32> = serde_json::from_reader(
         std::fs::File::open("../data/density_grid_loop_subdomain_33.json").unwrap(),
     )
     .unwrap();
 
     let reference = {
-        let kernel = CubicSplineKernel::new(params.compact_support_radius);
-        let mut params = params.clone();
+        let kernel = CubicSplineKernel::new(input.compact_support_radius);
+        let mut levelset_grid = input.levelset_grid.clone();
         dense_subdomains::density_grid_loop_scalar(
-            params.levelset_grid.as_mut_slice(),
-            params.subdomain_particles.as_slice(),
-            params.subdomain_particle_densities.as_slice(),
-            &params.subdomain_mc_grid,
-            &params.subdomain_ijk,
-            &params.global_mc_grid,
-            params.cube_radius,
-            params.squared_support_with_margin,
-            params.particle_rest_mass,
+            &mut levelset_grid,
+            &input.subdomain_particles,
+            &input.subdomain_particle_densities,
+            &input.parameters(),
             &kernel,
         );
-        params.levelset_grid
+        levelset_grid
     };
 
     #[cfg(target_feature = "neon")]
     {
+        // SAFETY: NEON is enabled at compile time
         let neon_result = unsafe {
-            let kernel = CubicSplineKernel::new(params.compact_support_radius);
-            let mut params = params.clone();
+            let kernel = CubicSplineKernel::new(input.compact_support_radius);
+            let mut levelset_grid = input.levelset_grid.clone();
             dense_subdomains::density_grid_loop_neon(
-                params.levelset_grid.as_mut_slice(),
-                params.subdomain_particles.as_slice(),
-                params.subdomain_particle_densities.as_slice(),
-                &params.subdomain_mc_grid,
-                &params.subdomain_ijk,
-                &params.global_mc_grid,
-                params.cube_radius,
-                params.squared_support_with_margin,
-                params.particle_rest_mass,
+                &mut levelset_grid,
+                &input.subdomain_particles,
+                &input.subdomain_particle_densities,
+                &input.parameters(),
                 &kernel,
             );
-            params.levelset_grid
+            levelset_grid
         };
 
         let eps = f32::EPSILON * 10.0;
-        println!("{:?}", params.subdomain_mc_grid);
+        println!("{:?}", input.subdomain_mc_grid);
         for (i, (a, b)) in neon_result.iter().zip(reference.iter()).enumerate() {
             let diff = (a - b).abs();
             if diff >= eps {
-                let ijk = params.subdomain_mc_grid.try_unflatten_point_index(i as i64);
+                let ijk = input.subdomain_mc_grid.try_unflatten_point_index(i as i64);
                 println!(
                     "Mismatch at index {}: neon = {}, reference = {}, diff = {}, ijk = {:?}",
                     i, a, b, diff, ijk
@@ -171,22 +172,18 @@ pub fn grid_loop_neon(c: &mut Criterion) {
     group.warm_up_time(Duration::from_secs(3));
     group.measurement_time(Duration::from_secs(20));
 
+    // SAFETY: NEON is enabled at compile time
     #[cfg(target_feature = "neon")]
     unsafe {
         group.bench_function("grid_loop_neon", |b| {
             b.iter(|| {
-                let kernel = CubicSplineKernel::new(params.compact_support_radius);
-                let mut params = params.clone();
+                let kernel = CubicSplineKernel::new(input.compact_support_radius);
+                let mut levelset_grid = input.levelset_grid.clone();
                 dense_subdomains::density_grid_loop_neon(
-                    params.levelset_grid.as_mut_slice(),
-                    params.subdomain_particles.as_slice(),
-                    params.subdomain_particle_densities.as_slice(),
-                    &params.subdomain_mc_grid,
-                    &params.subdomain_ijk,
-                    &params.global_mc_grid,
-                    params.cube_radius,
-                    params.squared_support_with_margin,
-                    params.particle_rest_mass,
+                    &mut levelset_grid,
+                    &input.subdomain_particles,
+                    &input.subdomain_particle_densities,
+                    &input.parameters(),
                     &kernel,
                 );
             })
@@ -212,47 +209,38 @@ pub fn grid_loop_avx2(c: &mut Criterion) {
         return;
     }
 
-    let params: DensityGridLoopParameters<i64, f32> = serde_json::from_reader(
+    let input: GridLoopInput<i64, f32> = serde_json::from_reader(
         std::fs::File::open("../data/density_grid_loop_subdomain_33.json").unwrap(),
     )
     .unwrap();
 
     let reference = {
-        let kernel = CubicSplineKernel::new(params.compact_support_radius);
-        let mut params = params.clone();
+        let kernel = CubicSplineKernel::new(input.compact_support_radius);
+        let mut levelset_grid = input.levelset_grid.clone();
         dense_subdomains::density_grid_loop_scalar(
-            params.levelset_grid.as_mut_slice(),
-            params.subdomain_particles.as_slice(),
-            params.subdomain_particle_densities.as_slice(),
-            &params.subdomain_mc_grid,
-            &params.subdomain_ijk,
-            &params.global_mc_grid,
-            params.cube_radius,
-            params.squared_support_with_margin,
-            params.particle_rest_mass,
+            &mut levelset_grid,
+            &input.subdomain_particles,
+            &input.subdomain_particle_densities,
+            &input.parameters(),
             &kernel,
         );
-        params.levelset_grid
+        levelset_grid
     };
 
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
+        // SAFETY: AVX2 and FMA support was checked at the beginning of the function
         let avx_result = unsafe {
-            let kernel = CubicSplineKernel::new(params.compact_support_radius);
-            let mut params = params.clone();
+            let kernel = CubicSplineKernel::new(input.compact_support_radius);
+            let mut levelset_grid = input.levelset_grid.clone();
             dense_subdomains::density_grid_loop_avx(
-                params.levelset_grid.as_mut_slice(),
-                params.subdomain_particles.as_slice(),
-                params.subdomain_particle_densities.as_slice(),
-                &params.subdomain_mc_grid,
-                &params.subdomain_ijk,
-                &params.global_mc_grid,
-                params.cube_radius,
-                params.squared_support_with_margin,
-                params.particle_rest_mass,
+                &mut levelset_grid,
+                &input.subdomain_particles,
+                &input.subdomain_particle_densities,
+                &input.parameters(),
                 &kernel,
             );
-            params.levelset_grid
+            levelset_grid
         };
 
         println!("{:?}", &reference[0..10]);
@@ -271,22 +259,18 @@ pub fn grid_loop_avx2(c: &mut Criterion) {
     group.warm_up_time(Duration::from_secs(3));
     group.measurement_time(Duration::from_secs(20));
 
+    // SAFETY: AVX2 and FMA support was checked at the beginning of the function
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     unsafe {
         group.bench_function("grid_loop_avx2", |b| {
             b.iter(|| {
-                let kernel = CubicSplineKernel::new(params.compact_support_radius);
-                let mut params = params.clone();
+                let kernel = CubicSplineKernel::new(input.compact_support_radius);
+                let mut levelset_grid = input.levelset_grid.clone();
                 dense_subdomains::density_grid_loop_avx(
-                    params.levelset_grid.as_mut_slice(),
-                    params.subdomain_particles.as_slice(),
-                    params.subdomain_particle_densities.as_slice(),
-                    &params.subdomain_mc_grid,
-                    &params.subdomain_ijk,
-                    &params.global_mc_grid,
-                    params.cube_radius,
-                    params.squared_support_with_margin,
-                    params.particle_rest_mass,
+                    &mut levelset_grid,
+                    &input.subdomain_particles,
+                    &input.subdomain_particle_densities,
+                    &input.parameters(),
                     &kernel,
                 );
             })

@@ -45,7 +45,7 @@ pub fn check_mesh_consistency<'py>(
     let py = mesh.py();
 
     // Try to extract the triangle mesh;
-    let mesh = get_triangle_mesh_generic(&mesh).ok_or_else(utils::pyerr_only_triangle_mesh)?;
+    let mesh = get_triangle_mesh_generic(mesh).ok_or_else(utils::pyerr_only_triangle_mesh)?;
     let mesh = mesh.borrow(py);
 
     if let (Some(grid), Some(mesh)) = (grid.as_f32(), mesh.as_f32()) {
@@ -156,23 +156,13 @@ pub fn marching_cubes<'py>(
         }
     }
 
-    if let Ok(values) = values.cast::<PyArray3<f32>>() {
+    utils::with_dtype!(values.py(), values.dtype(), |R| {
         triangulate_density_map_generic(
-            &values,
-            iso_surface_threshold as f32,
-            cube_size as f32,
-            translation.map(|t| t.map(|t| t as f32)),
+            values.cast::<PyArray3<R>>()?,
+            iso_surface_threshold as R,
+            cube_size as R,
+            translation.map(|t| t.map(|t| t as R)),
             return_grid,
         )
-    } else if let Ok(values) = values.cast::<PyArray3<f64>>() {
-        triangulate_density_map_generic(
-            &values,
-            iso_surface_threshold,
-            cube_size,
-            translation,
-            return_grid,
-        )
-    } else {
-        Err(utils::pyerr_unsupported_scalar())
-    }
+    })
 }

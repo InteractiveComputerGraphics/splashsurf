@@ -5,8 +5,7 @@ use crate::{Aabb3d, Index, Real};
 use bitflags::bitflags;
 use itertools::iproduct;
 use log::trace;
-use nalgebra::{Scalar, Vector3};
-use num_traits::Bounded;
+use nalgebra::{RealField, Scalar, Vector3};
 #[cfg(feature = "serde-serialize")]
 use serde_derive::{Deserialize, Serialize};
 use std::iter::Iterator;
@@ -164,7 +163,7 @@ pub enum GridConstructionError<I: Index, R: Real> {
     #[error("index type is too small to index the total number of points in the whole domain ({0}x{1}x{2}, max index: {max})", max = I::max_value())]
     IndexTypeTooSmallTotalPoints(I, I, I),
     /// The real type is too small to store the coordinates of all possible points in the domain
-    #[error("real type is too small to store the coordinates of all points in the domain (max value: {})", <R as Bounded>::max_value())]
+    #[error("real type is too small to store the coordinates of all points in the domain (max value: {})", <R as RealField>::max_value().map_or_else(|| "unbounded".to_string(), |max| max.to_string()))]
     RealTypeTooSmallDomainSize,
 }
 

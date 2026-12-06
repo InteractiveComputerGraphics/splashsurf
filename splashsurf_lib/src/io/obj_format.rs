@@ -39,11 +39,11 @@ pub fn mesh_to_obj<R: Real, M: Mesh3d<R>, P: AsRef<Path>>(
         .iter()
         .find(|attrib| attrib.name == "normals");
 
-    if let Some(normals) = normals {
-        if let OwnedAttributeData::Vector3Real(normals) = &normals.data {
-            for n in normals.iter() {
-                writeln!(&mut writer, "vn {} {} {}", n.x, n.y, n.z)?;
-            }
+    if let Some(normals) = normals
+        && let OwnedAttributeData::Vector3Real(normals) = &normals.data
+    {
+        for n in normals.iter() {
+            writeln!(&mut writer, "vn {} {} {}", n.x, n.y, n.z)?;
         }
     }
 
@@ -175,16 +175,42 @@ pub mod test {
     }
 
     #[test]
-    fn test_obj_read_icosphere_with_normals() -> Result<(), anyhow::Error> {
-        let mesh = surface_mesh_from_obj::<f32, _>("../data/icosphere.obj")?;
+    fn test_obj_write_read_icosphere_with_normals() -> Result<(), anyhow::Error> {
+        // The input file has no normals: add the normals of the unit sphere and write them out
+        let mut mesh = surface_mesh_from_obj::<f32, _>("../data/icosphere.obj")?;
+        assert!(mesh.point_attributes.is_empty());
+        let normals = mesh
+            .vertices()
+            .iter()
+            .map(|v| v.normalize())
+            .collect::<Vec<_>>();
+        mesh.point_attributes.push(OwnedMeshAttribute::new(
+            "normals",
+            OwnedAttributeData::Vector3Real(normals.clone().into()),
+        ));
 
-        assert_eq!(mesh.vertices().len(), 42);
-        assert_eq!(mesh.cells().len(), 80);
-        let normals = mesh.point_attributes.iter().find(|a| a.name == "normals");
-        if let Some(OwnedMeshAttribute { data, .. }) = normals {
-            if let OwnedAttributeData::Vector3Real(normals) = data {
-                assert_eq!(normals.len(), 42)
+        let path = std::env::temp_dir().join(format!(
+            "splashsurf_test_icosphere_normals_{}.obj",
+            std::process::id()
+        ));
+        let read_mesh =
+            mesh_to_obj(&mesh, &path).and_then(|()| surface_mesh_from_obj::<f32, _>(&path));
+        // Remove the file before checking the results (it does not exist if it could not be created)
+        let _ = std::fs::remove_file(&path);
+        let read_mesh = read_mesh?;
+
+        assert_eq!(read_mesh.vertices().len(), 42);
+        assert_eq!(read_mesh.cells().len(), 80);
+        let read_normals = read_mesh
+            .point_attributes
+            .iter()
+            .find(|a| a.name == "normals")
+            .expect("mesh should have a normals attribute");
+        match &read_normals.data {
+            OwnedAttributeData::Vector3Real(read_normals) => {
+                assert_eq!(read_normals.as_ref(), normals.as_slice())
             }
+            _ => panic!("normals attribute should contain 3D vectors"),
         }
 
         Ok(())

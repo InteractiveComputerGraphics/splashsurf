@@ -1,8 +1,89 @@
 ## Main
 
-The following changes are present in the `main` branch of the repository and are not yet part of a release:
+The following changes are present in the `main` branch of the repository and are not yet part of a release.
 
- - N/A
+### Headliners
+
+ - Much faster reconstruction and post-processing with lower peak memory usage: the "canyon" scene (13.4M particles) with the recommended post-processing is 6.4x faster on an Apple M5 Pro (11.4 s to 1.78 s, see [BENCHMARKS](BENCHMARKS.md)) and 7.2x faster on an AMD Ryzen 9 5950X (28.8 s to 3.97 s), the plain reconstruction is 2–2.5x faster
+ - Deterministic output: the subdomain-grid reconstruction (the default except for small domains), including the post-processing of the CLI, gives identical results for repeated runs and any number of threads
+ - Python: `reconstruct_surface` now takes all lengths in absolute units as documented (breaking, see below)
+ - Rust library: the vertex connectivity and the half-edge mesh use compact flat storage with 32-bit indices (breaking, with documented size limits in the new `limits` module), MSRV 1.95
+
+### Breaking changes
+
+ - Py: `reconstruct_surface` takes all lengths in absolute units as documented, like the Rust library: `smoothing_length` was replaced by `compact_support_radius` (passing `smoothing_length` raises a `TypeError`) and `cube_size` is no longer multiplied by the particle radius. Migration: `compact_support_radius=2 * smoothing_length * particle_radius` and `cube_size=cube_size * particle_radius`. `reconstruction_pipeline` still uses multiples of the particle radius like the CLI
+ - CLI: The `reconstruction_pipeline` (also of the Python bindings) no longer returns the global neighborhood lists when smoothing weights are enabled (the weights are computed from the new weighted neighbor counts), and the raw mesh of the returned reconstruction is only set if it was requested (`output_raw_mesh`), as documented
+ - All: Raise MSRV to 1.95 (the previous MSRV 1.88 was already not satisfiable due to dependencies), the MSRV is now checked in CI
+ - Lib: `Parameters` has the new field `weighted_neighbor_counts` and is `#[non_exhaustive]`: create it with `Parameters::new` or `Parameters::new_relative` and set the public fields afterwards
+ - Lib: The vertex-vertex connectivity is the new flat type `mesh::VertexVertexConnectivity` instead of `Vec<Vec<usize>>` (returned by `postprocessing::marching_cubes_cleanup`, `postprocessing::decimation`, `HalfEdgeTriMesh::into_parts` and `Mesh3d::vertex_vertex_connectivity`, also for implementations overriding it, and taken by the Laplacian smoothing functions). Its `u32` neighbor indices limit it to `limits::MAX_CONNECTIVITY_VERTICES` (about 4.29 billion) vertices. Migration: it supports indexing, iteration, `to_vec_vec()` and conversion from `Vec<Vec<usize>>` and iterators of neighbor lists
+ - Lib: `HalfEdgeTriMesh::half_edges` is no longer a public field (use the methods `half_edges`, `half_edge_at` and `num_half_edges`) and `opposite_mut` was removed. Meshes are limited to `u32::MAX - 1` vertices, triangles and half-edges (about 1.43 billion triangles for closed meshes, see `limits::MAX_HALF_EDGE_MESH_ELEMENTS`), larger meshes panic
+ - Lib: `par_laplacian_smoothing_inplace` and `par_laplacian_smoothing_normals_inplace` panic with a descriptive message if the connectivity (or the weights) do not have one entry per vertex (previously an index out of bounds panic, or silently accepted for longer inputs)
+ - Lib: `FlatNeighborhoodList::neighbor_ptr` was renamed to `offsets` and `FlatNeighborhoodList::to_vec_vec` takes `&self`
+ - Lib: `neighborhood_search::compute_neigborhood_stats` was renamed to `compute_neighborhood_stats` and accepts a slice of neighbor lists
+ - Lib: `SphInterpolator::new` panics if the compact support radius is not positive
+ - Lib: `mesh::vtk_helper::mesh_to_unstructured_grid` requires the cell type of the mesh to be `Sync`
+ - Lib: The `Real` trait no longer requires `num_traits::Bounded` (it was only needed by the removed R-tree), use `RealField::max_value` and `min_value` instead
+ - Lib: The level-set evaluation functions of the `dense_subdomains` module (exposed for benchmarks without stability guarantees) take a `DensityGridLoopParameters`, the SIMD versions take a `CubicSplineKernel<f32>` and the NEON and AVX2 versions panic if the level-set grid is too small for the subdomain grid
+
+### Changed results and behavior
+
+ - Lib: The subdomain-grid reconstruction is deterministic: its output (including the post-processing of the CLI) is identical for repeated runs and any number of threads. Because of the new order of the subdomains, the vertex and triangle order of the output mesh changes. The determinism of the reconstruction approaches is documented in the library, CLI help and READMEs
+ - CLI: Fix the inverted `--subdomain-grid-auto-disable` flag: small domains (at most 20% larger than `--subdomain-cubes` along every axis) now use the global approach by default as documented (like in the Python bindings). Its output is not deterministic, use `--subdomain-grid-auto-disable=off` to always use the subdomain grid
+ - Lib: Vertices without a defined normal get the zero vector instead of NaN in the area-weighted normals, the SPH normals and the normal smoothing (which previously spread NaN normals to the neighboring vertices). On the canyon scene this affected fewer than 0.01% of the vertices
+ - Lib: The mesh cleanup (`marching_cubes_cleanup`) performs the collapses of large iterations (at least 16384 candidates) in parallel in a deterministic but different order, which slightly changes the resulting mesh (99.9% identical vertices on the canyon scene, same triangle quality). Smaller meshes give identical results
+ - Lib: Bit-identical vertex positions on the boundaries between subdomains: the marching cubes vertices are interpolated between grid point coordinates computed on the global grid. Vertex positions may differ at floating point rounding level (the topology is unchanged), which can slightly change the results of the post-processing
+ - Lib: Bit-identical level-set values at the boundaries between dense and sparse subdomains with SIMD enabled (sparse subdomains now use the same SIMD kernel, the AVX2 evaluation uses fused multiply-add for all grid points of a row). Results of sparse subdomains may differ at floating point rounding level
+ - Lib: Deterministic area-weighted vertex normals (`par_vertex_normals`), bit-identical to the sequential `vertex_normals`
+ - Lib: Results of the `SphInterpolator` (SPH normals, attribute interpolation, smoothing weights) may differ at floating point rounding level due to a different summation order
+ - Lib: `par_laplacian_smoothing_inplace` keeps the vertex storage of the mesh (previously replaced for an odd number of iterations, so that vertex arrays of the Python bindings obtained before `laplacian_smoothing_parallel` referred to freed memory)
+ - Py: Document that the arrays of meshes and attributes (e.g. `TriMesh3d.vertices`) are views of the mesh data, which `marching_cubes_cleanup` and `barnacle_decimation` replace (invalidating arrays obtained before)
+ - Py: `laplacian_smoothing_parallel` and `laplacian_smoothing_normals_parallel` raise a `ValueError` if the connectivity (or the weights) do not have one entry per vertex. `VertexVertexConnectivity` stores the flat connectivity, `copy_connectivity` and `take_connectivity` return lists as before
+ - CLI: `reconstruction_pipeline` no longer panics for an empty list of attributes to interpolate and no longer builds the SPH interpolator and the vertex connectivity for the normals if no normals are computed
+ - Lib: Reading XYZ files reports read errors instead of silently ending the input
+ - Lib: The subdomain-grid reconstruction no longer keeps outdated `particle_neighbors` when an output is reused without `global_neighborhood_list`
+ - Lib: Fix the log message of the automatic disabling of the subdomain grid
+
+### New features
+
+ - Lib: Add `Parameters::weighted_neighbor_counts` to compute per-particle weighted neighbor counts during the density computation (returned in `SurfaceReconstruction::particle_weighted_neighbor_counts`), without global neighborhood lists. `density_map::compute_weighted_neighbor_counts` and `weighted_neighbor_count_contribution` compute them from existing neighborhood lists
+ - Py: Add the `weighted_neighbor_counts` argument of `reconstruct_surface` and `SurfaceReconstruction.particle_weighted_neighbor_counts`, document the returned data of `reconstruction_pipeline`
+ - Lib: Add the flat neighborhood searches `neighborhood_search_dense_grid_flat` and `neighborhood_search_dense_grid_flat_filtered` (used by the subdomain-grid reconstruction): a dense cell grid instead of spatial hashing, considerably faster for compact particle distributions, with identical results. The spatial hashing searches remain available for sparse particles in large domains
+ - Lib: The new module `limits` collects the size limits of the data structures with 32-bit indices, with checks (`check_half_edge_mesh`, `check_vertex_connectivity`). The subdomain-grid reconstruction returns an error instead of panicking if the domain is too large for the SIMD level-set evaluation, and the mesh cleanup falls back to sequential collapses for very large grids
+ - CLI: The `reconstruction_pipeline` checks the size limits of the enabled post-processing directly after the reconstruction and returns an error naming the steps to disable
+ - Lib: `mesh::VertexVertexConnectivity` stores the neighbor lists of all vertices in a single flat array, with checked access (`get_neighbors`) and access to the flat storage (`offsets`, `flat_neighbors`, `into_offsets_and_neighbors`)
+ - Py: `marching_cubes_cleanup` returns the `VertexVertexConnectivity` of the simplified mesh (like `barnacle_decimation`), so it can be reused for the smoothing
+ - Py: `VertexVertexConnectivity` returns the flat connectivity as numpy arrays `(offsets, neighbors)` with `copy_flat_connectivity` and `take_flat_connectivity` (without creating a Python list per vertex) and supports `len`
+ - Lib: `FlatNeighborhoodList` has the same accessors as `VertexVertexConnectivity` and implements `Clone`, `Debug`, `PartialEq` and `Eq`
+ - Lib: Add the iterator `HalfEdgeTriMesh::half_edges` and implement `PartialEq` and `Eq` for `HalfEdge`
+ - Lib: `NeighborhoodList` has a provided `is_empty` method
+
+### Performance improvements
+
+The following changes only improve the performance and give identical results (except where noted above).
+
+Surface reconstruction (subdomain grid):
+ - Lib: Faster level-set evaluation and triangulation: the NEON and AVX2 evaluations skip grid points outside of the kernel support, precompute grid coordinates, handle the end of every row with a masked vector operation and evaluate only the outer piece of the cubic spline for distant rows. The triangulation skips cells that do not cross the surface early, and sparse subdomains collect the cells of a grid point only once (about half the time for sparse subdomains)
+ - Lib: Faster neighborhood search and density computation: a dense cell grid per subdomain instead of spatial hashing, branch-free neighbor collection and kernel evaluation, stored squared distances (no second pass over the positions), and NEON and AVX2 searches testing four or eight candidates at once
+ - Lib: The global neighborhood lists are only allocated if requested (previously about 320 MB for 13.4M particles, lowering the peak memory)
+ - Lib: Faster decomposition into subdomains with dense per-chunk counters instead of a concurrent hash map (with a fallback for very large grids), copying the particles directly to their final position
+ - Lib: Faster stitching by copying interior data in parallel and deduplicating boundary vertices by sorting instead of hashing
+
+Post-processing:
+ - Lib: Much faster mesh cleanup (`marching_cubes_cleanup`), which also benefits the barnacle decimation and other users of `HalfEdgeTriMesh`:
+   - the edge collapses are performed in parallel in spatial blocks (cubes of 64 grid points, processed in eight phases by the parity of their coordinates), collapses crossing block margins are deferred to a final sequential pass
+   - later iterations only re-check the collapse candidates of the previous iteration, vertices that cannot be collapsed are skipped, removed elements are tracked in flag arrays instead of hash sets and the collapse checks are cheaper
+   - the half-edge mesh of closed, manifold meshes is built in parallel and converted back in parallel
+   - half-edges are stored compactly with 32-bit indices (16 instead of 56 bytes) and the outgoing half-edges in a single flat array
+ - Lib: Much faster construction and queries of the `SphInterpolator` (smoothing weights, SPH normals, attribute interpolation): the single-threaded R-tree was replaced by a parallel, sorted cell grid (removes the `rstar` dependency)
+ - CLI: Much faster smoothing weights (`--mesh-smoothing-weights=on`) with lower peak memory, using the weighted neighbor counts instead of global neighborhood lists. They are only computed if the mesh is smoothed or the weights are written out (about 8% faster for the Python `reconstruction_pipeline` without smoothing, where they are enabled by default)
+ - Lib: Faster mesh and normal smoothing with the flat `VertexVertexConnectivity` (half the memory traffic, no freeing of a `Vec` per vertex)
+ - Lib: About 10x faster `TriMesh3d::vertex_vertex_connectivity` (used by the CLI for the smoothing with `--mesh-cleanup=off`), computed in parallel with the same neighbor order
+ - Lib: Faster area-weighted vertex normals (`par_vertex_normals`) with offsets computed in parallel
+ - CLI: The `reconstruction_pipeline` no longer copies the mesh for the post-processing unless the raw mesh is requested, and `--output-raw-mesh=on` writes the raw mesh without a copy
+
+Input and output:
+ - Lib: About 5x faster reading of XYZ files, in parallel chunks directly into the returned particles
+ - Lib: About 2x faster writing of VTK files: encoded into a reserved buffer and written in chunks of 4 MiB, meshes are converted to `vtkio` types in parallel
 
 ## Version 0.14.2
 
