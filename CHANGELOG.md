@@ -21,6 +21,7 @@ The following changes are present in the `main` branch of the repository and are
  - Lib: `FlatNeighborhoodList::neighbor_ptr` was renamed to `offsets` and `FlatNeighborhoodList::to_vec_vec` takes `&self`
  - Lib: `SphInterpolator::new` panics if the compact support radius is not positive
  - Lib: `mesh::vtk_helper::mesh_to_unstructured_grid` requires the cell type of the mesh to be `Sync`
+ - Lib: The `Real` trait no longer requires `num_traits::Bounded` (it was only needed by the removed R-tree), use `RealField::max_value` and `min_value` instead
  - Lib: The level-set evaluation functions of the `dense_subdomains` module (exposed for benchmarks without stability guarantees) take a `DensityGridLoopParameters`, the SIMD versions take a `CubicSplineKernel<f32>` and the NEON and AVX2 versions panic if the level-set grid is too small for the subdomain grid
 
 ### Changed results and behavior
