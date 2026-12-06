@@ -372,13 +372,35 @@ class VertexVertexConnectivity:
     r"""
     Vertex-vertex connectivity of a mesh
     """
+    def __len__(self) -> builtins.int:
+        r"""
+        Returns the number of vertices
+        """
     def copy_connectivity(self) -> builtins.list[builtins.list[builtins.int]]:
         r"""
-        Returns a copy of the wrapped connectivity data
+        Returns a copy of the wrapped connectivity data as a list of neighbor lists
+        
+        For large meshes, prefer `copy_flat_connectivity`, which avoids creating a Python list per vertex.
         """
     def take_connectivity(self) -> builtins.list[builtins.list[builtins.int]]:
         r"""
-        Returns the wrapped connectivity data by moving it out of this object
+        Returns the wrapped connectivity data as a list of neighbor lists by moving it out of this object
+        
+        For large meshes, prefer `take_flat_connectivity`, which avoids creating a Python list per vertex.
+        """
+    def copy_flat_connectivity(self) -> tuple[numpy.typing.NDArray[numpy.uint64], numpy.typing.NDArray[numpy.uint32]]:
+        r"""
+        Returns a copy of the wrapped connectivity data as flat numpy arrays `(offsets, neighbors)`
+        
+        The neighbors of vertex `i` are `neighbors[offsets[i]:offsets[i + 1]]`. `offsets` has one more
+        entry than the number of vertices (unsigned integers of the platform's pointer width), `neighbors` stores all
+        neighbor lists contiguously (`uint32`).
+        """
+    def take_flat_connectivity(self) -> tuple[numpy.typing.NDArray[numpy.uint64], numpy.typing.NDArray[numpy.uint32]]:
+        r"""
+        Returns the wrapped connectivity data as flat numpy arrays `(offsets, neighbors)` by moving it out of this object (without copying)
+        
+        See `copy_flat_connectivity` for the layout of the arrays.
         """
 
 @typing.final

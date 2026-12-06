@@ -52,6 +52,7 @@ The following changes are present in the `main` branch of the repository and are
  - CLI: The `reconstruction_pipeline` checks the size limits of the enabled post-processing directly after the reconstruction and returns an error naming the steps to disable
  - Lib: `mesh::VertexVertexConnectivity` stores the neighbor lists of all vertices in a single flat array, with checked access (`get_neighbors`) and access to the flat storage (`offsets`, `flat_neighbors`, `into_offsets_and_neighbors`)
  - Py: `marching_cubes_cleanup` returns the `VertexVertexConnectivity` of the simplified mesh (like `barnacle_decimation`), so it can be reused for the smoothing
+ - Py: `VertexVertexConnectivity` returns the flat connectivity as numpy arrays `(offsets, neighbors)` with `copy_flat_connectivity` and `take_flat_connectivity` (without creating a Python list per vertex) and supports `len`
  - Lib: `FlatNeighborhoodList` has the same accessors as `VertexVertexConnectivity` and implements `Clone`, `Debug`, `PartialEq` and `Eq`
  - Lib: Add the iterator `HalfEdgeTriMesh::half_edges` and implement `PartialEq` and `Eq` for `HalfEdge`
  - Lib: `NeighborhoodList` has a provided `is_empty` method

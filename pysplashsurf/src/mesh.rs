@@ -72,17 +72,67 @@ impl PyVertexVertexConnectivity {
     }
 }
 
+/// Converts flat connectivity storage into a pair of numpy arrays without copying
+fn flat_connectivity_to_numpy<'py>(
+    py: Python<'py>,
+    offsets: Vec<usize>,
+    neighbors: Vec<u32>,
+) -> (Bound<'py, PyArray1<NumpyUsize>>, Bound<'py, PyArray1<u32>>) {
+    let offsets = bytemuck::allocation::cast_vec::<usize, NumpyUsize>(offsets);
+    (
+        PyArray::from_vec(py, offsets),
+        PyArray::from_vec(py, neighbors),
+    )
+}
+
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyVertexVertexConnectivity {
-    /// Returns a copy of the wrapped connectivity data
+    /// Returns the number of vertices
+    pub fn __len__(&self) -> usize {
+        self.connectivity.len()
+    }
+
+    /// Returns a copy of the wrapped connectivity data as a list of neighbor lists
+    ///
+    /// For large meshes, prefer `copy_flat_connectivity`, which avoids creating a Python list per vertex.
     pub fn copy_connectivity(&self) -> Vec<Vec<usize>> {
         self.connectivity.to_vec_vec()
     }
 
-    /// Returns the wrapped connectivity data by moving it out of this object
+    /// Returns the wrapped connectivity data as a list of neighbor lists by moving it out of this object
+    ///
+    /// For large meshes, prefer `take_flat_connectivity`, which avoids creating a Python list per vertex.
     pub fn take_connectivity(&mut self) -> Vec<Vec<usize>> {
         std::mem::take(&mut self.connectivity).to_vec_vec()
+    }
+
+    /// Returns a copy of the wrapped connectivity data as flat numpy arrays `(offsets, neighbors)`
+    ///
+    /// The neighbors of vertex `i` are `neighbors[offsets[i]:offsets[i + 1]]`. `offsets` has one more
+    /// entry than the number of vertices (unsigned integers of the platform's pointer width), `neighbors` stores all
+    /// neighbor lists contiguously (`uint32`).
+    pub fn copy_flat_connectivity<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> (Bound<'py, PyArray1<NumpyUsize>>, Bound<'py, PyArray1<u32>>) {
+        flat_connectivity_to_numpy(
+            py,
+            self.connectivity.offsets().to_vec(),
+            self.connectivity.flat_neighbors().to_vec(),
+        )
+    }
+
+    /// Returns the wrapped connectivity data as flat numpy arrays `(offsets, neighbors)` by moving it out of this object (without copying)
+    ///
+    /// See `copy_flat_connectivity` for the layout of the arrays.
+    pub fn take_flat_connectivity<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> (Bound<'py, PyArray1<NumpyUsize>>, Bound<'py, PyArray1<u32>>) {
+        let (offsets, neighbors) =
+            std::mem::take(&mut self.connectivity).into_offsets_and_neighbors();
+        flat_connectivity_to_numpy(py, offsets, neighbors)
     }
 }
 
