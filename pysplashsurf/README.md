@@ -4,7 +4,7 @@
 
 ![PyPI - Version](https://img.shields.io/pypi/v/pysplashsurf) 
 ![PyPI - Python Version](https://img.shields.io/pypi/pyversions/pysplashsurf)
-[![Python docs](https://readthedocs.org/projects/pysplashsurf/badge/?version=stable)](https://pysplashsurf.readthedocs.io/)
+[![Python docs](https://img.shields.io/readthedocs/pysplashsurf/stable?label=Python%20docs&logo=readthedocs&logoColor=white)](https://pysplashsurf.readthedocs.io/)
 
 
 pySplashsurf provides Python bindings for `splashsurf`, an open source surface reconstruction library for particle data from SPH simulations.
