@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "pysplashsurf"
-version = "0.14.2"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1821,7 +1821,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "splashsurf"
-version = "0.14.2"
+version = "0.15.0"
 dependencies = [
  "all_asserts",
  "anyhow",
@@ -1842,7 +1842,7 @@ dependencies = [
 
 [[package]]
 name = "splashsurf_lib"
-version = "0.14.2"
+version = "0.15.0"
 dependencies = [
  "all_asserts",
  "anyhow",

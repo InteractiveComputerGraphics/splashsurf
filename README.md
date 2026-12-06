@@ -338,7 +338,7 @@ The file format is inferred from the extension of output filename.
 
 ### The `reconstruct` command
 ```
-splashsurf-reconstruct (v0.14.0) - Reconstruct a surface from particle data
+splashsurf-reconstruct (v0.15.0) - Reconstruct a surface from particle data
 
 Usage: splashsurf reconstruct [OPTIONS] --particle-radius <PARTICLE_RADIUS> --smoothing-length <SMOOTHING_LENGTH> --cube-size <CUBE_SIZE> <INPUT_FILE_OR_SEQUENCE>
 
@@ -455,7 +455,7 @@ Allows conversion between particle file formats and between mesh file formats. F
 is supported. For meshes only `VTK, PLY -> VTK, OBJ` is supported.
 
 ```
-splashsurf-convert (v0.13.0) - Convert particle or mesh files between different file formats
+splashsurf-convert (v0.15.0) - Convert particle or mesh files between different file formats
 
 Usage: splashsurf convert [OPTIONS] -o <OUTPUT_FILE>
 

@@ -1,6 +1,10 @@
 ## Main
 
-The following changes are present in the `main` branch of the repository and are not yet part of a release.
+The following changes are present in the `main` branch of the repository and are not yet part of a release:
+
+ - N/A
+
+## Version 0.15.0
 
 ### Headliners
 
@@ -86,6 +90,11 @@ Post-processing:
 Input and output:
  - Lib: About 5x faster reading of XYZ files, in parallel chunks directly into the returned particles
  - Lib: About 2x faster writing of VTK files: encoded into a reserved buffer and written in chunks of 4 MiB, meshes are converted to `vtkio` types in parallel
+
+### Other changes
+
+ - All: Update itertools to 0.15 and parking_lot to 0.13
+ - Py: Link the Python documentation on Read the Docs in the READMEs, build it with Rust 1.95
 
 ## Version 0.14.2
 
