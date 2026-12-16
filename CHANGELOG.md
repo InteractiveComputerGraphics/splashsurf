@@ -2,7 +2,9 @@
 
 The following changes are present in the `main` branch of the repository and are not yet part of a release:
 
- - N/A
+### Changed results and behavior
+
+ - Lib: The NEON level-set evaluation (aarch64) rounds slightly differently, so reconstructed meshes on aarch64 differ from version 0.15.0 by far less than the difference between single and double precision. The AVX2 (x86) and scalar evaluations are unchanged
 
 ## Version 0.15.0
 

@@ -230,6 +230,8 @@ impl CubicSplineKernelSimdParams {
     ///
     /// For non-negative squared distances `d`, `d >= outer_branch_min_squared_distance()` is equivalent to
     /// `is_outer_branch(d.sqrt())`, without a square root per check.
+    // Only used by the AVX level-set loop (and the tests)
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub(crate) fn outer_branch_min_squared_distance(&self) -> f32 {
         self.outer_branch_min_squared_distance
     }
@@ -261,6 +263,8 @@ impl CubicSplineKernelSimdParams {
     /// without the clamp for these distances (with one instruction less per vector). The correctly rounded
     /// square root and multiplication are monotonic, so it is enough to check the largest squared distance
     /// below the bound.
+    // Only used by the AVX level-set loop (and the tests)
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub(crate) fn is_clamp_redundant_below(&self, squared_distance_bound: f32) -> bool {
         if !(squared_distance_bound > 0.0 && squared_distance_bound.is_finite()) {
             return false;
@@ -273,6 +277,171 @@ impl CubicSplineKernelSimdParams {
 /// Compact support radii for the tests of the SIMD kernels
 #[cfg(test)]
 const SIMD_KERNEL_TEST_SUPPORT_RADII: [f32; 5] = [0.025, 0.044, 0.1, 1.0, 3.7];
+
+/// Branch-free form of the cubic spline kernel for `f32` with fused multiply-adds, used by the NEON level-set evaluation
+///
+/// The kernel is written as `W(r) = 2 sigma max(1 - q, 0)^3 - 8 sigma max(1/2 - q, 0)^3` with `q = r / h`,
+/// which is the cubic spline kernel of [`CubicSplineKernel`] (up to rounding). Its contribution to a sum
+/// `value` with the weight `V` (the volume of a particle) is computed as
+/// ```text
+/// v = max(fms(1, r, inv_h), 0),  u = max(v - 1/2, 0)
+/// value = fms(fma(value, v^3, 2 sigma V), u^3, 8 sigma V)
+/// ```
+/// without any mask or branch. The constants are chosen such that the results are exact in two cases:
+///  - For all squared distances `d >= h^2`, `v` and `u` are exactly zero, so the contribution leaves `value`
+///    unchanged (see [`Self::new`]). Grid points outside the support (including padding with infinite
+///    distances) can be visited without masking them.
+///  - For all squared distances `d >= outer_min_squared_distance()`, `u` is exactly zero, so the inner term can
+///    be omitted for rows of grid points that are at least this far from a particle.
+///
+/// [`Self::accumulate`] is the scalar version with exactly the same operations and rounding as the vectorized
+/// evaluation, so that sparse and dense subdomains compute bit-identical level-set values on their common
+/// boundary.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CubicSplineKernelFusedF32 {
+    /// Inverse of the compact support radius `h`, rounded up such that `v` is zero beyond the support
+    inv_h: f32,
+    /// Normalization factor of the kernel
+    sigma: f32,
+    /// See [`Self::outer_min_squared_distance`]
+    outer_min_squared_distance: f32,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl CubicSplineKernelFusedF32 {
+    /// Computes the constants of the kernel with the given compact support radius
+    ///
+    /// `inv_h` is the smallest float not below `1 / h` such that `sqrt(h^2) * inv_h >= 1` holds exactly
+    /// (the product of two `f32` is exact in `f64`). For squared distances `d >= h^2` (with `h^2` rounded as
+    /// computed here), the correctly rounded square root is at least `sqrt(h^2)`, so the fused
+    /// `1 - r * inv_h` is not positive and `v` is clamped to zero.
+    pub(crate) fn new(compact_support_radius: f32) -> Self {
+        let h = compact_support_radius;
+        let r_support = (h * h).sqrt();
+        let mut inv_h = 1.0 / h;
+        while (r_support as f64) * (inv_h as f64) < 1.0 {
+            inv_h = f32::from_bits(inv_h.to_bits() + 1);
+        }
+        let sigma = 8.0 / (std::f32::consts::PI * h * h * h);
+        let mut kernel = Self {
+            inv_h,
+            sigma,
+            outer_min_squared_distance: f32::NAN,
+        };
+        kernel.outer_min_squared_distance = kernel.find_outer_min_squared_distance();
+        kernel
+    }
+
+    /// Returns the (rounded up) inverse of the compact support radius
+    #[inline(always)]
+    pub(crate) fn inv_h(&self) -> f32 {
+        self.inv_h
+    }
+
+    /// Returns the factors of the outer and inner term of a particle with the given volume
+    #[inline(always)]
+    pub(crate) fn coefficients(&self, volume: f32) -> (f32, f32) {
+        (2.0 * self.sigma * volume, 8.0 * self.sigma * volume)
+    }
+
+    /// Returns the smallest squared distance from which on the inner term `u` is exactly zero
+    ///
+    /// For non-negative squared distances `d >= outer_min_squared_distance()`, the correctly rounded square
+    /// root, the fused `1 - r * inv_h` and the clamps are monotonic, so `u` is zero for `d` and all larger
+    /// squared distances.
+    #[inline(always)]
+    pub(crate) fn outer_min_squared_distance(&self) -> f32 {
+        self.outer_min_squared_distance
+    }
+
+    /// Returns `v = max(1 - r * inv_h, 0)` (with a fused multiply-add)
+    #[inline(always)]
+    fn v(&self, r: f32) -> f32 {
+        (-r).mul_add(self.inv_h, 1.0).max(0.0)
+    }
+
+    /// Finds the threshold of [`Self::outer_min_squared_distance`] by a binary search over the bits of the non-negative floats
+    fn find_outer_min_squared_distance(&self) -> f32 {
+        let is_outer = |d: u32| (self.v(f32::from_bits(d).sqrt()) - 0.5).max(0.0) == 0.0;
+        // Invariant: the check is false for `lo` and true for `hi`
+        let (mut lo, mut hi) = (0.0_f32.to_bits(), f32::INFINITY.to_bits());
+        assert!(!is_outer(lo));
+        assert!(is_outer(hi));
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if is_outer(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        f32::from_bits(hi)
+    }
+
+    /// Adds the contribution of a particle with the given term factors (see [`Self::coefficients`]) at the squared distance `d` to `value`
+    ///
+    /// Same operations and rounding as the vectorized evaluation of the NEON level-set loop.
+    #[inline(always)]
+    pub(crate) fn accumulate(&self, value: f32, d: f32, c_outer: f32, c_inner: f32) -> f32 {
+        let v = self.v(d.sqrt());
+        let v3 = v * v * v;
+        let u = (v - 0.5).max(0.0);
+        let u3 = u * u * u;
+        (-u3).mul_add(c_inner, v3.mul_add(c_outer, value))
+    }
+}
+
+/// Tests the exactness properties of the fused kernel and compares it to the scalar kernel
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_cubic_spline_kernel_fused() {
+    for h in SIMD_KERNEL_TEST_SUPPORT_RADII {
+        let fused = CubicSplineKernelFusedF32::new(h);
+        let reference = CubicSplineKernel::new(h as f64);
+        let volume = 0.37 * h * h * h;
+        let (c_outer, c_inner) = fused.coefficients(volume);
+
+        // Zero contribution at and beyond the squared support radius (adjacent floats, larger distances and infinity)
+        let support_sq = h * h;
+        let ds = (0..64)
+            .map(|i| f32::from_bits(support_sq.to_bits() + i))
+            .chain((0..=100).map(|i| support_sq * (1.0 + i as f32 / 10.0)))
+            .chain([f32::MAX, f32::INFINITY]);
+        for d in ds {
+            for value in [0.0, 0.3, 17.0] {
+                assert_eq!(
+                    fused.accumulate(value, d, c_outer, c_inner).to_bits(),
+                    (value as f32).to_bits(),
+                    "non-zero contribution at d={d} (h={h})"
+                );
+            }
+        }
+
+        // Only the outer term contributes from the threshold on (equivalent to `u == 0`)
+        let d_min = fused.outer_min_squared_distance();
+        for d in (0..64)
+            .map(|i| f32::from_bits(d_min.to_bits() - 32 + i))
+            .chain((0..=1000).map(|i| 1.2 * h * h * i as f32 / 1000.0))
+        {
+            let u = (fused.v(d.sqrt()) - 0.5).max(0.0);
+            assert_eq!(d >= d_min, u == 0.0, "threshold differs at d={d} (h={h})");
+        }
+
+        // Close to the reference kernel inside the support
+        for i in 0..=1000 {
+            let r = h * i as f32 / 1000.0;
+            let d = r * r;
+            let w = fused.accumulate(0.0, d, c_outer, c_inner) / volume;
+            let w_ref = reference.evaluate((d as f64).sqrt()) as f32;
+            let w_max = reference.evaluate(0.0) as f32;
+            assert!(
+                (w - w_ref).abs() <= 1e-5 * w_max,
+                "fused kernel differs at r={r} (h={h}): {w} vs. {w_ref}"
+            );
+        }
+    }
+}
 
 /// Tests the threshold of the outer branch and the clamp check of the SIMD kernels
 #[test]
@@ -310,10 +479,7 @@ fn test_cubic_spline_kernel_simd_params() {
 /// `evaluate(h, r, outer, clamp)` evaluates the kernel with the compact support radius `h` at the radial
 /// distance `r` (in all lanes) with `evaluate_generic::<clamp>` or `evaluate_outer_generic::<clamp>` (if
 /// `outer`) and returns the first lane.
-#[cfg(all(
-    test,
-    any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")
-))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "x86")))]
 fn check_simd_kernel_variants(evaluate: impl Fn(f32, f32, bool, bool) -> f32) {
     for h in SIMD_KERNEL_TEST_SUPPORT_RADII {
         let params = CubicSplineKernelSimdParams::new(h);
@@ -371,21 +537,6 @@ impl CubicSplineKernelNeonF32 {
         Self {
             params: CubicSplineKernelSimdParams::new(compact_support_radius),
         }
-    }
-
-    /// Returns the constants of the kernel and the checks of its exactness properties
-    pub(crate) fn params(&self) -> &CubicSplineKernelSimdParams {
-        &self.params
-    }
-
-    /// Evaluates the cubic spline kernel at a single radial distance with exactly the same operations (and rounding) as [`Self::evaluate`]
-    ///
-    /// # Safety
-    /// The CPU has to support NEON (calling this function from code without these target features is `unsafe`).
-    #[target_feature(enable = "neon")]
-    pub(crate) fn evaluate_single(&self, r: f32) -> f32 {
-        use core::arch::aarch64::*;
-        vgetq_lane_f32::<0>(self.evaluate(vdupq_n_f32(r)))
     }
 
     /// Returns `q = r / h` and the powers `v`, `v^2` and `v^3` of `v = max(1 - q, 0)` used by both branches of the kernel
@@ -454,16 +605,6 @@ impl CubicSplineKernelNeonF32 {
         // Select inner for q <= 0.5, else outer; with the clamp, q > 1 yields 0 automatically
         let leq_than_half = vcleq_f32(q, half);
         vbslq_f32(leq_than_half, res_inner, res_outer)
-    }
-
-    /// Evaluates only the outer branch of the cubic spline kernel (`q > 1/2`) at the specified radial distances
-    ///
-    /// Returns exactly the same values as [`Self::evaluate_generic`] if all distances are in the outer branch
-    /// (see [`CubicSplineKernelSimdParams::is_outer_branch`]), but with fewer instructions.
-    #[target_feature(enable = "neon")]
-    pub(crate) fn evaluate_outer_generic<const CLAMP: bool>(&self, r: float32x4_t) -> float32x4_t {
-        let (_, _, _, v3) = self.normalized_distance_powers::<CLAMP>(r);
-        self.outer_polynomial(v3)
     }
 }
 
@@ -547,28 +688,6 @@ fn test_cubic_spline_kernel_neon() {
             }
         }
     }
-}
-
-/// Tests that the variants of the NEON kernel are bit-identical where they are documented to be exact
-#[test]
-#[cfg(target_arch = "aarch64")]
-fn test_cubic_spline_kernel_neon_variants() {
-    use core::arch::aarch64::*;
-
-    check_simd_kernel_variants(|h, r, outer, clamp| {
-        let neon = CubicSplineKernelNeonF32::new(h);
-        // SAFETY: NEON is always available on aarch64
-        unsafe {
-            let v = vdupq_n_f32(r);
-            let w = match (outer, clamp) {
-                (false, true) => neon.evaluate_generic::<true>(v),
-                (false, false) => neon.evaluate_generic::<false>(v),
-                (true, true) => neon.evaluate_outer_generic::<true>(v),
-                (true, false) => neon.evaluate_outer_generic::<false>(v),
-            };
-            vgetq_lane_f32::<0>(w)
-        }
-    });
 }
 
 /// Vectorized implementation of the cubic spline kernel using AVX2 and FMA instructions. Only available on `x86` and `x86_64` targets.
