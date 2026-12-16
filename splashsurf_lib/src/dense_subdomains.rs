@@ -2362,6 +2362,25 @@ fn globalize_local_edge<I: Index, R: Real>(
     }
 }
 
+/// Local coordinates of the origin point and the axis of each local edge of a cell
+///
+/// Same numbering of the local edges as [`CellIndex::global_edge_index_of`](crate::uniform_grid::CellIndex::global_edge_index_of)
+/// (checked by a test).
+const CELL_LOCAL_EDGE_ORIGINS: [([usize; 3], usize); 12] = [
+    ([0, 0, 0], 0),
+    ([1, 0, 0], 1),
+    ([0, 1, 0], 0),
+    ([0, 0, 0], 1),
+    ([0, 0, 1], 0),
+    ([1, 0, 1], 1),
+    ([0, 1, 1], 0),
+    ([0, 0, 1], 1),
+    ([0, 0, 0], 2),
+    ([1, 0, 0], 2),
+    ([1, 1, 0], 2),
+    ([0, 1, 0], 2),
+];
+
 /// Triangulates the level-set function of a subdomain with marching cubes
 ///
 /// Sparse subdomains only triangulate the cells in the index cache, dense subdomains all cells with grid points
@@ -2408,41 +2427,74 @@ fn triangulate_subdomain<I: Index, R: Real>(
     edge_to_vertex_clearing.clear();
 
     let global_mc_grid = &parameters.global_marching_cubes_grid;
-    let mut triangulate_cell = |flat_cell_idx: I| {
-        let cell = mc_grid.try_unflatten_cell_index(flat_cell_idx).unwrap();
+    // Offsets of the flat edge indices (`3 * flat origin point + axis`) of the local edges of a cell
+    // relative to `3 * flat index of the first point of the cell`
+    let local_edge_offsets = {
+        let [_, py, pz] = mc_grid.points_per_dim().map(|n| n.to_usize().unwrap());
+        CELL_LOCAL_EDGE_ORIGINS
+            .map(|(coords, axis)| (coords[0] * py * pz + coords[1] * pz + coords[2]) * 3 + axis)
+    };
 
-        let mut vertices_inside = [true; 8];
-        let mut any_inside = false;
-        for (local_point_index, vertex_inside) in vertices_inside.iter_mut().enumerate() {
-            let point = cell.global_point_index_of(local_point_index).unwrap();
-            let flat_point_idx = mc_grid.flatten_point_index(&point);
-            let flat_point_idx = flat_point_idx.to_usize().unwrap();
-            // Get value of density map
-            let density_value = levelset_grid[flat_point_idx];
-            // Update inside/outside surface flag
-            *vertex_inside = density_value > parameters.surface_threshold;
-            any_inside |= *vertex_inside;
-        }
+    // Triangulates a cell. With `case = Some((first point, inside flags))`, the flat index of the first
+    // point of the cell and the inside flags of its corners (bit `c` for local point `c`) are given by the
+    // caller, and the flat indices of the edges are computed with `local_edge_offsets`. Otherwise, they are
+    // computed from the cell index. The cell index is only unflattened if a new vertex is created.
+    let mut triangulate_cell = |flat_cell_idx: I, case: Option<(usize, usize)>| {
+        let mut cell = None;
+        let vertices_inside = match case {
+            Some((_, bits)) => std::array::from_fn(|c| (bits >> c) & 1 == 1),
+            None => {
+                let cell = cell.insert(mc_grid.try_unflatten_cell_index(flat_cell_idx).unwrap());
+                let mut vertices_inside = [true; 8];
+                let mut any_inside = false;
+                for (local_point_index, vertex_inside) in vertices_inside.iter_mut().enumerate() {
+                    let point = cell.global_point_index_of(local_point_index).unwrap();
+                    let flat_point_idx = mc_grid.flatten_point_index(&point);
+                    let flat_point_idx = flat_point_idx.to_usize().unwrap();
+                    // Get value of density map
+                    let density_value = levelset_grid[flat_point_idx];
+                    // Update inside/outside surface flag
+                    *vertex_inside = density_value > parameters.surface_threshold;
+                    any_inside |= *vertex_inside;
+                }
 
-        if !any_inside {
-            // No vertices inside surface, skip triangulation
-            return;
-        }
+                if !any_inside {
+                    // No vertices inside surface, skip triangulation
+                    return;
+                }
+                vertices_inside
+            }
+        };
 
         for triangle in marching_cubes_triangulation_iter(&vertices_inside) {
             let mut global_triangle = [0; 3];
             for (v_idx, local_edge_index) in triangle.iter().copied().enumerate() {
-                let edge = cell
-                    .global_edge_index_of(local_edge_index as usize)
-                    .unwrap();
-                let flat_edge_idx = mc_grid
-                    .flatten_point_index(edge.origin())
-                    .to_usize()
-                    .unwrap()
-                    * 3
-                    + edge.axis().dim();
+                let flat_edge_idx = match case {
+                    Some((first_point, _)) => {
+                        3 * first_point + local_edge_offsets[local_edge_index as usize]
+                    }
+                    None => {
+                        let edge = cell
+                            .as_ref()
+                            .unwrap()
+                            .global_edge_index_of(local_edge_index as usize)
+                            .unwrap();
+                        mc_grid
+                            .flatten_point_index(edge.origin())
+                            .to_usize()
+                            .unwrap()
+                            * 3
+                            + edge.axis().dim()
+                    }
+                };
                 let mut vertex_index = edge_to_vertex[flat_edge_idx];
                 if vertex_index == u32::MAX {
+                    let cell = cell.get_or_insert_with(|| {
+                        mc_grid.try_unflatten_cell_index(flat_cell_idx).unwrap()
+                    });
+                    let edge = cell
+                        .global_edge_index_of(local_edge_index as usize)
+                        .unwrap();
                     // TODO: Nonlinear interpolation
 
                     // Compute the coordinates of the edge end points on the global grid (like the
@@ -2515,37 +2567,86 @@ fn triangulate_subdomain<I: Index, R: Real>(
         if sparse {
             index_cache.sort_unstable();
             for flat_cell_idx in index_cache.iter().copied().dedup() {
-                triangulate_cell(flat_cell_idx);
+                triangulate_cell(flat_cell_idx, None);
             }
         } else {
             // Only cells with grid points inside and outside of the surface produce triangles, all
             // other cells are skipped without computing their indices (the order of the remaining
             // cells is unchanged)
             let [cx, cy, cz] = mc_grid.cells_per_dim().map(|n| n.to_usize().unwrap());
-            let [_, py, pz] = mc_grid.points_per_dim().map(|n| n.to_usize().unwrap());
+            let [px, py, pz] = mc_grid.points_per_dim().map(|n| n.to_usize().unwrap());
             let threshold = parameters.surface_threshold;
-            let point_inside = levelset_grid[..num_points]
-                .iter()
-                .map(|&v| (v > threshold) as u8)
-                .collect::<Vec<_>>();
-            for i in 0..cx {
-                for j in 0..cy {
-                    let p00 = (i * py + j) * pz;
-                    let p01 = p00 + pz;
-                    let p10 = p00 + py * pz;
-                    let p11 = p10 + pz;
-                    let cell_base = (i * cy + j) * cz;
-                    for k in 0..cz {
-                        let num_inside = point_inside[p00 + k]
-                            + point_inside[p00 + k + 1]
-                            + point_inside[p01 + k]
-                            + point_inside[p01 + k + 1]
-                            + point_inside[p10 + k]
-                            + point_inside[p10 + k + 1]
-                            + point_inside[p11 + k]
-                            + point_inside[p11 + k + 1];
-                        if num_inside != 0 && num_inside != 8 {
-                            triangulate_cell(I::from_usize(cell_base + k).unwrap());
+            if pz <= u128::BITS as usize {
+                // Inside flags of the points of each row (along z) as bits: the cells with corners inside
+                // and outside of the surface are found with bit operations on four neighboring rows, and
+                // the inside flags of their corners are taken from the bits (instead of the level-set values)
+                let row_bits = levelset_grid[..num_points]
+                    .chunks_exact(pz)
+                    .map(|row| {
+                        row.iter().enumerate().fold(0_u128, |bits, (k, &v)| {
+                            bits | (((v > threshold) as u128) << k)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                debug_assert_eq!(row_bits.len(), px * py);
+                let cell_mask = (1_u128 << cz) - 1;
+                for i in 0..cx {
+                    for j in 0..cy {
+                        let r00 = row_bits[i * py + j];
+                        let r01 = row_bits[i * py + j + 1];
+                        let r10 = row_bits[(i + 1) * py + j];
+                        let r11 = row_bits[(i + 1) * py + j + 1];
+                        let any = r00 | r01 | r10 | r11;
+                        let all = r00 & r01 & r10 & r11;
+                        // Bit k: cell k has a corner inside (any) and not all corners inside (all)
+                        let mut mixed = (any | (any >> 1)) & !(all & (all >> 1)) & cell_mask;
+                        let cell_base = (i * cy + j) * cz;
+                        let first_point = (i * py + j) * pz;
+                        while mixed != 0 {
+                            let k = mixed.trailing_zeros() as usize;
+                            mixed &= mixed - 1;
+                            // Inside flags of the corners in the local point order of a cell
+                            let (a, b, c, d) = (r00 >> k, r10 >> k, r11 >> k, r01 >> k);
+                            let bits = ((a & 1)
+                                | (b & 1) << 1
+                                | (c & 1) << 2
+                                | (d & 1) << 3
+                                | (a >> 1 & 1) << 4
+                                | (b >> 1 & 1) << 5
+                                | (c >> 1 & 1) << 6
+                                | (d >> 1 & 1) << 7)
+                                as usize;
+                            triangulate_cell(
+                                I::from_usize(cell_base + k).unwrap(),
+                                Some((first_point + k, bits)),
+                            );
+                        }
+                    }
+                }
+            } else {
+                let point_inside = levelset_grid[..num_points]
+                    .iter()
+                    .map(|&v| (v > threshold) as u8)
+                    .collect::<Vec<_>>();
+                for i in 0..cx {
+                    for j in 0..cy {
+                        let p00 = (i * py + j) * pz;
+                        let p01 = p00 + pz;
+                        let p10 = p00 + py * pz;
+                        let p11 = p10 + pz;
+                        let cell_base = (i * cy + j) * cz;
+                        for k in 0..cz {
+                            let num_inside = point_inside[p00 + k]
+                                + point_inside[p00 + k + 1]
+                                + point_inside[p01 + k]
+                                + point_inside[p01 + k + 1]
+                                + point_inside[p10 + k]
+                                + point_inside[p10 + k + 1]
+                                + point_inside[p11 + k]
+                                + point_inside[p11 + k + 1];
+                            if num_inside != 0 && num_inside != 8 {
+                                triangulate_cell(I::from_usize(cell_base + k).unwrap(), None);
+                            }
                         }
                     }
                 }
@@ -3546,6 +3647,57 @@ mod tests {
     #[test]
     fn test_boundary_vertices_identical_f64() {
         check_boundary_vertices_identical::<f64>(false);
+    }
+
+    /// The flat edge indices and the corner order of the bit-based triangulation of dense subdomains have to
+    /// match the local numbering of the cell points and edges of the grid
+    #[test]
+    fn test_cell_local_edge_origins() {
+        let grid = UniformCartesianCubeGrid3d::<i64, f32>::new(
+            &Vector3::new(0.3, -1.2, 0.5),
+            &[4, 5, 7],
+            0.1,
+        )
+        .unwrap();
+        let [_, py, pz] = grid.points_per_dim().map(|n| n as usize);
+        let local_edge_offsets = CELL_LOCAL_EDGE_ORIGINS
+            .map(|(coords, axis)| (coords[0] * py * pz + coords[1] * pz + coords[2]) * 3 + axis);
+        // Local point order of the corners assumed for the inside bits of the cells (rows `(i, j)`,
+        // `(i + 1, j)`, `(i + 1, j + 1)`, `(i, j + 1)` at `k` and `k + 1`)
+        let corner_offsets = [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [1, 1, 1],
+            [0, 1, 1],
+        ];
+
+        for flat_cell_idx in 0..grid.cells_per_dim().iter().product::<i64>() {
+            let cell = grid.try_unflatten_cell_index(flat_cell_idx).unwrap();
+            let first_point = grid.flatten_point_index(&cell.global_point_index_of(0).unwrap());
+            for (c, offset) in corner_offsets.iter().enumerate() {
+                let point = cell.global_point_index_of(c).unwrap();
+                let expected = [0, 1, 2].map(|d| cell.index()[d] + offset[d]);
+                assert_eq!(
+                    point.index(),
+                    &expected,
+                    "corner {c} of cell {flat_cell_idx}"
+                );
+            }
+            for (local_edge, offset) in local_edge_offsets.iter().enumerate() {
+                let edge = cell.global_edge_index_of(local_edge).unwrap();
+                let flat_edge_idx =
+                    grid.flatten_point_index(edge.origin()) as usize * 3 + edge.axis().dim();
+                assert_eq!(
+                    3 * first_point as usize + offset,
+                    flat_edge_idx,
+                    "edge {local_edge} of cell {flat_cell_idx}"
+                );
+            }
+        }
     }
 
     /// Compares the dense level-set evaluation with the sparse evaluation of the same subdomain bit for bit
