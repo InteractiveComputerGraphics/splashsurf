@@ -2,7 +2,16 @@
 
 The following changes are present in the `main` branch of the repository and are not yet part of a release:
 
- - N/A
+### Performance
+
+ - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 1.50 s instead of 1.83 s on an Apple M5 Pro (−18%) and 3.96 s instead of 4.30 s on an AMD Ryzen 9 5950X (−8%). The plain reconstruction takes 0.94 s instead of 1.26 s (−26%) and 1.83 s instead of 2.28 s (−20%)
+ - Lib: Faster level-set evaluation of dense subdomains with NEON and AVX2: a branch-free form of the cubic spline kernel with fused multiply-adds makes per-row lane masks unnecessary (35% less time on aarch64, 33% less on x86)
+ - Lib: Faster marching cubes triangulation of dense subdomains: the cells that cross the surface are found with bit masks of the inside flags of each row of grid points (about a third less time, unchanged output)
+ - Lib: Parallel encoding of legacy VTK files (`write_vtk`) with byte-identical output (the smoothed canyon mesh is written in 16 ms instead of 70 ms)
+
+### Changed results and behavior
+
+ - Lib: The SIMD level-set evaluation (NEON and AVX2) rounds slightly differently, so reconstructed meshes differ from version 0.15.0 by far less than the difference between single and double precision. Meshes reconstructed on x86 and aarch64 are now identical
 
 ## Version 0.15.0
 

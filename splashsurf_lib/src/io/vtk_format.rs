@@ -214,12 +214,17 @@ pub fn write_vtk<P: AsRef<Path>>(
     // the (element-wise encoded) data through a buffered writer
     let buffer = {
         profile!("encode vtk file");
-        // Reserving the buffer up front avoids copying it repeatedly while it grows
-        let mut buffer = Vec::with_capacity(estimated_binary_size(&vtk_file.data));
-        buffer
-            .write_vtk_be(vtk_file)
-            .context("Error while encoding VTK output")?;
-        buffer
+        match parallel_encoding::encode_be(&vtk_file) {
+            Some(buffer) => buffer,
+            None => {
+                // Reserving the buffer up front avoids copying it repeatedly while it grows
+                let mut buffer = Vec::with_capacity(estimated_binary_size(&vtk_file.data));
+                buffer
+                    .write_vtk_be(vtk_file)
+                    .context("Error while encoding VTK output")?;
+                buffer
+            }
+        }
     };
     {
         profile!("write file");
@@ -511,6 +516,170 @@ pub mod test {
         Ok(())
     }
 
+    /// Encodes the data set with the parallel encoder and with `vtkio`, returns both results
+    fn encode_both(data: DataSet) -> (Option<Vec<u8>>, Vec<u8>) {
+        let vtk = Vtk {
+            version: Version::new_legacy(4, 2),
+            title: "test title".to_string(),
+            file_path: None,
+            byte_order: ByteOrder::BigEndian,
+            data,
+        };
+        let parallel = parallel_encoding::encode_be(&vtk);
+        let mut reference = Vec::new();
+        reference.write_vtk_be(vtk).unwrap();
+        (parallel, reference)
+    }
+
+    /// The parallel encoder has to write exactly the same bytes as `vtkio` for all data sets it supports
+    #[test]
+    fn test_parallel_encoding_identical_to_vtkio() {
+        use vtkio::model::{
+            Attribute, Attributes, CellType, Cells, DataArray, ElementType, FieldArray, Piece,
+            UnstructuredGridPiece, VertexNumbers,
+        };
+
+        // Meshes as written by the reconstruction (large enough for several parallel chunks)
+        let n = 70_000;
+        let mut mesh = MeshWithData::new(TriMesh3d::<f32> {
+            vertices: (0..n)
+                .map(|i| Vector3::new(i as f32, 0.5, -1.0 / (i + 1) as f32))
+                .collect(),
+            triangles: (0..n).map(|i| [i, (i + 1) % n, (i + 2) % n]).collect(),
+        });
+        mesh.point_attributes
+            .push(OwnedMeshAttribute::new_real_vector3(
+                "normals",
+                (0..n)
+                    .map(|i| Vector3::new(0.0, i as f32, 1.0))
+                    .collect::<Vec<_>>(),
+            ));
+        mesh.point_attributes.push(OwnedMeshAttribute::new(
+            "ids",
+            (0..n as u64).collect::<Vec<_>>(),
+        ));
+        mesh.cell_attributes
+            .push(OwnedMeshAttribute::new_real_scalar(
+                "quality",
+                (0..n).map(|i| i as f32 * 0.25).collect::<Vec<_>>(),
+            ));
+        let mesh_f64 = MeshWithData::new(TriMesh3d::<f64> {
+            vertices: (0..n)
+                .map(|i| Vector3::new(i as f64, 0.5, -1.0 / (i + 1) as f64))
+                .collect(),
+            triangles: (0..n).map(|i| [i, (i + 1) % n, (i + 2) % n]).collect(),
+        });
+        let empty_mesh = MeshWithData::new(TriMesh3d::<f32>::default());
+
+        // All supported attribute types and element types
+        let piece = UnstructuredGridPiece {
+            points: IOBuffer::F64(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            cells: Cells {
+                cell_verts: VertexNumbers::Legacy {
+                    num_cells: 2,
+                    vertices: vec![3, 0, 1, 2, 2, 1, 2],
+                },
+                types: vec![CellType::Triangle, CellType::Line],
+            },
+            data: Attributes {
+                point: vec![
+                    Attribute::DataArray(DataArray {
+                        name: "scalars2".to_string(),
+                        elem: ElementType::Scalars {
+                            num_comp: 2,
+                            lookup_table: Some("table".to_string()),
+                        },
+                        data: IOBuffer::I16(vec![-1, 2, -3, 4, -5, 6]),
+                    }),
+                    Attribute::DataArray(DataArray {
+                        name: "normals".to_string(),
+                        elem: ElementType::Normals,
+                        data: IOBuffer::F32(vec![0.5; 9]),
+                    }),
+                    Attribute::DataArray(DataArray {
+                        name: "bytes".to_string(),
+                        elem: ElementType::Scalars {
+                            num_comp: 1,
+                            lookup_table: None,
+                        },
+                        data: IOBuffer::U8(vec![1, 2, 255]),
+                    }),
+                    Attribute::Field {
+                        name: "field".to_string(),
+                        data_array: vec![
+                            FieldArray {
+                                name: "a".to_string(),
+                                elem: 3,
+                                data: IOBuffer::I8(vec![-1, 0, 1, 2, 3, 4, 5, 6, 7]),
+                            },
+                            FieldArray {
+                                name: "b".to_string(),
+                                elem: 1,
+                                data: IOBuffer::U16(vec![7, 8, 9]),
+                            },
+                        ],
+                    },
+                ],
+                cell: vec![
+                    Attribute::DataArray(DataArray {
+                        name: "vectors".to_string(),
+                        elem: ElementType::Vectors,
+                        data: IOBuffer::I64(vec![-1, 2, -3, 4, -5, 6]),
+                    }),
+                    Attribute::DataArray(DataArray {
+                        name: "flags".to_string(),
+                        elem: ElementType::Scalars {
+                            num_comp: 1,
+                            lookup_table: None,
+                        },
+                        data: IOBuffer::U32(vec![u32::MAX, 3]),
+                    }),
+                ],
+            },
+        };
+        let custom = DataSet::UnstructuredGrid {
+            meta: None,
+            pieces: vec![Piece::Inline(Box::new(piece))],
+        };
+
+        for (case, data) in [
+            ("mesh f32", (&mesh).into_dataset()),
+            ("mesh f64", (&mesh_f64).into_dataset()),
+            ("empty mesh", (&empty_mesh).into_dataset()),
+            ("custom attributes", custom),
+        ] {
+            let (parallel, reference) = encode_both(data);
+            let parallel = parallel.unwrap_or_else(|| panic!("{case} is not supported"));
+            assert_eq!(parallel.len(), reference.len(), "{case}");
+            assert!(parallel == reference, "{case}: encoded files differ");
+        }
+
+        // Unsupported element types fall back to `vtkio`
+        let piece = UnstructuredGridPiece {
+            points: IOBuffer::F32(vec![0.0; 3]),
+            cells: Cells {
+                cell_verts: VertexNumbers::Legacy {
+                    num_cells: 1,
+                    vertices: vec![1, 0],
+                },
+                types: vec![CellType::Vertex],
+            },
+            data: Attributes {
+                point: vec![Attribute::DataArray(DataArray {
+                    name: "generic".to_string(),
+                    elem: ElementType::Generic(3),
+                    data: IOBuffer::F32(vec![0.0; 3]),
+                })],
+                cell: Vec::new(),
+            },
+        };
+        let (parallel, _) = encode_both(DataSet::UnstructuredGrid {
+            meta: None,
+            pieces: vec![Piece::Inline(Box::new(piece))],
+        });
+        assert!(parallel.is_none());
+    }
+
     fn test_load_num_particles<P: AsRef<Path>>(
         input_file: P,
         num_particles: usize,
@@ -554,5 +723,210 @@ pub mod test {
     #[ignore = "Disabled due to vtkio/XML parser not supporting raw embedded binary data (https://github.com/elrnv/vtkio/issues/27)"]
     fn test_fluid_250_particles_from_vtu() -> Result<(), anyhow::Error> {
         test_load_num_particles("../data/fluid_250_particles.vtu", 250)
+    }
+}
+
+/// Parallel big endian encoding of legacy VTK files with the same bytes as `vtkio`
+///
+/// Supports unstructured grids with a single inline piece (legacy cell numbering) and point/cell attributes
+/// that are scalars, vectors, normals or fields. The layout of the file (headers and line breaks as written
+/// by `vtkio`) is computed first, then the binary arrays are encoded in parallel into their ranges of the
+/// output buffer. Encoding the arrays element by element through `vtkio` is sequential and takes a large
+/// part of the time to write big meshes.
+mod parallel_encoding {
+    use rayon::prelude::*;
+    use vtkio::IOBuffer;
+    use vtkio::model::{
+        Attribute, Attributes, CellType, DataArray, DataSet, ElementType, Piece, VertexNumbers, Vtk,
+    };
+
+    /// Number of elements of an array encoded per parallel task
+    const CHUNK_SIZE: usize = 1 << 16;
+
+    /// Part of the encoded file
+    enum Segment<'a> {
+        /// Text of a header or line break
+        Text(String),
+        /// Binary array
+        Data(&'a IOBuffer),
+        /// Cell vertex numbers (written as `u32`)
+        CellVertices(&'a [u32]),
+        /// Cell types (written as `i32`)
+        CellTypes(&'a [CellType]),
+    }
+
+    impl Segment<'_> {
+        /// Number of bytes of the encoded segment
+        fn len(&self) -> usize {
+            match self {
+                Segment::Text(t) => t.len(),
+                Segment::Data(buf) => buf.num_bytes(),
+                Segment::CellVertices(vertices) => vertices.len() * 4,
+                Segment::CellTypes(types) => types.len() * 4,
+            }
+        }
+
+        /// Encodes the segment into the given buffer (of the length of the segment)
+        fn encode(&self, out: &mut [u8]) {
+            match self {
+                Segment::Text(t) => out.copy_from_slice(t.as_bytes()),
+                Segment::Data(buf) => encode_buffer(buf, out),
+                Segment::CellVertices(vertices) => encode_slice(vertices, out, |x| x.to_be_bytes()),
+                Segment::CellTypes(types) => {
+                    encode_slice(types, out, |&t| (t as i32).to_be_bytes())
+                }
+            }
+        }
+    }
+
+    /// Returns the encoded file or `None` if the data set is not supported (then use `vtkio`)
+    pub(super) fn encode_be(vtk: &Vtk) -> Option<Vec<u8>> {
+        let version = vtk.version.to_legacy();
+        if version.0 >= 5 {
+            return None;
+        }
+        let DataSet::UnstructuredGrid { pieces, .. } = &vtk.data else {
+            return None;
+        };
+        let [Piece::Inline(piece)] = pieces.as_slice() else {
+            return None;
+        };
+        // `vertices` contains the number of vertices of each cell followed by its vertex indices
+        let VertexNumbers::Legacy {
+            num_cells,
+            vertices,
+        } = &piece.cells.cell_verts
+        else {
+            return None;
+        };
+        let num_points = piece.points.len() / 3;
+
+        let mut segments = vec![
+            Segment::Text(format!(
+                "# vtk DataFile Version {}.{}\n{}\nBINARY\n\nDATASET UNSTRUCTURED_GRID\nPOINTS {} {}\n",
+                version.0,
+                version.1,
+                vtk.title,
+                num_points,
+                piece.points.scalar_type()
+            )),
+            data_segment(&piece.points)?,
+            Segment::Text(format!("\n\nCELLS {} {}\n", num_cells, vertices.len())),
+            Segment::CellVertices(vertices),
+            Segment::Text(format!("\n\nCELL_TYPES {}\n", piece.cells.types.len())),
+            Segment::CellTypes(&piece.cells.types),
+            Segment::Text(format!("\n\nPOINT_DATA {}\n", num_points)),
+        ];
+        let Attributes { point, cell } = &piece.data;
+        push_attributes(&mut segments, point)?;
+        segments.push(Segment::Text(format!("\nCELL_DATA {}\n", num_cells)));
+        push_attributes(&mut segments, cell)?;
+        segments.push(Segment::Text("\n".to_string()));
+
+        // Split the output buffer into the ranges of the segments and encode them
+        let mut buffer = vec![0u8; segments.iter().map(Segment::len).sum()];
+        let mut rest = buffer.as_mut_slice();
+        for segment in &segments {
+            let (out, tail) = rest.split_at_mut(segment.len());
+            segment.encode(out);
+            rest = tail;
+        }
+        assert!(rest.is_empty());
+        Some(buffer)
+    }
+
+    /// Returns the segment of a binary array, `None` for bit arrays (not supported)
+    fn data_segment(buf: &IOBuffer) -> Option<Segment<'_>> {
+        (!matches!(buf, IOBuffer::Bit(_))).then_some(Segment::Data(buf))
+    }
+
+    /// Adds the segments of the given attributes (with the same headers as `vtkio`), returns `None` for unsupported attributes
+    fn push_attributes<'a>(
+        segments: &mut Vec<Segment<'a>>,
+        attributes: &'a [Attribute],
+    ) -> Option<()> {
+        for attribute in attributes {
+            match attribute {
+                Attribute::DataArray(DataArray { name, elem, data }) => {
+                    let header = match elem {
+                        ElementType::Scalars {
+                            num_comp,
+                            lookup_table,
+                        } => format!(
+                            "\nSCALARS {} {} {}\nLOOKUP_TABLE {}\n",
+                            name,
+                            data.scalar_type(),
+                            num_comp,
+                            lookup_table.as_deref().unwrap_or("default")
+                        ),
+                        ElementType::Vectors => {
+                            format!("\nVECTORS {} {}\n", name, data.scalar_type())
+                        }
+                        ElementType::Normals => {
+                            format!("\nNORMALS {} {}\n", name, data.scalar_type())
+                        }
+                        _ => return None,
+                    };
+                    segments.push(Segment::Text(header));
+                    segments.push(data_segment(data)?);
+                    segments.push(Segment::Text("\n".to_string()));
+                }
+                Attribute::Field { name, data_array } => {
+                    segments.push(Segment::Text(format!(
+                        "\nFIELD {} {}\n",
+                        name,
+                        data_array.len()
+                    )));
+                    for array in data_array {
+                        if array.elem == 0 {
+                            return None;
+                        }
+                        segments.push(Segment::Text(format!(
+                            "{} {} {} {}\n",
+                            array.name,
+                            array.elem,
+                            array.data.len() / array.elem as usize,
+                            array.data.scalar_type()
+                        )));
+                        segments.push(data_segment(&array.data)?);
+                        segments.push(Segment::Text("\n".to_string()));
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Encodes the values with the given function in parallel chunks into the buffer (of `N` bytes per value)
+    fn encode_slice<T: Sync, const N: usize>(
+        values: &[T],
+        out: &mut [u8],
+        to_bytes: impl Fn(&T) -> [u8; N] + Sync,
+    ) {
+        assert_eq!(out.len(), values.len() * N);
+        out.par_chunks_mut(CHUNK_SIZE * N)
+            .zip(values.par_chunks(CHUNK_SIZE))
+            .for_each(|(out, values)| {
+                for (o, v) in out.chunks_exact_mut(N).zip(values) {
+                    o.copy_from_slice(&to_bytes(v));
+                }
+            });
+    }
+
+    /// Encodes the buffer in big endian byte order
+    fn encode_buffer(buf: &IOBuffer, out: &mut [u8]) {
+        match buf {
+            IOBuffer::U8(v) => out.copy_from_slice(v),
+            IOBuffer::Bit(_) => unreachable!("bit arrays are not supported"),
+            IOBuffer::I8(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+            IOBuffer::U16(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+            IOBuffer::I16(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+            IOBuffer::U32(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+            IOBuffer::I32(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+            IOBuffer::U64(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+            IOBuffer::I64(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+            IOBuffer::F32(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+            IOBuffer::F64(v) => encode_slice(v, out, |x| x.to_be_bytes()),
+        }
     }
 }
