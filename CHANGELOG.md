@@ -7,7 +7,7 @@ The following changes are present in the `main` branch of the repository and are
  - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 1.50 s instead of 1.83 s on an Apple M5 Pro (−18%) and 3.96 s instead of 4.30 s on an AMD Ryzen 9 5950X (−8%). The plain reconstruction takes 0.94 s instead of 1.26 s (−26%) and 1.83 s instead of 2.28 s (−20%)
  - Lib: Faster level-set evaluation of dense subdomains with NEON and AVX2: a branch-free form of the cubic spline kernel with fused multiply-adds makes per-row lane masks unnecessary (35% less time on aarch64, 33% less on x86)
  - Lib: Faster marching cubes triangulation of dense subdomains: the cells that cross the surface are found with bit masks of the inside flags of each row of grid points (about a third less time, unchanged output)
- - Lib: Parallel encoding of legacy VTK files (`write_vtk`) with byte-identical output (the smoothed canyon mesh is written in 16 ms instead of 70 ms)
+ - Lib: Faster writing of legacy VTK files with byte-identical output: `write_vtk` encodes blocks of the file in parallel while the previous block is written, and the new `write_mesh_vtk` (used by the CLI) encodes meshes directly instead of converting them to `vtkio` types first. The plain canyon mesh is written in 64 ms instead of 132 ms on an Apple M5 Pro (205 ms instead of 313 ms on an AMD Ryzen 9 5950X) with 1 GB less peak memory
 
 ### Changed results and behavior
 
