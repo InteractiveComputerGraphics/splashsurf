@@ -1056,27 +1056,19 @@ impl<R: Real> TriMesh3d<R> {
             return;
         };
 
-        // Normals of all triangles (weighted by twice their area)
-        let triangle_normals = self
-            .triangles
-            .par_iter()
-            .with_min_len(1024)
-            .map(|tri_verts| {
-                let v0 = &self.vertices[tri_verts[0]];
-                let v1 = &self.vertices[tri_verts[1]];
-                let v2 = &self.vertices[tri_verts[2]];
-                (v1 - v0).cross(&(v2 - v1))
-            })
-            .collect::<Vec<_>>();
-
-        // Sum the normals of the adjacent triangles of each vertex in the order of their indices
+        // Sum the normals of the adjacent triangles of each vertex in the order of their indices, the normal
+        // of a triangle (weighted by twice its area) is computed for each of its vertices
         normal_directions
             .par_iter_mut()
             .with_min_len(1024)
             .enumerate()
             .for_each(|(v, out_normal)| {
                 for &t in &adjacent_triangles[offsets[v]..offsets[v + 1]] {
-                    *out_normal += triangle_normals[t as usize];
+                    let tri_verts = &self.triangles[t as usize];
+                    let v0 = &self.vertices[tri_verts[0]];
+                    let v1 = &self.vertices[tri_verts[1]];
+                    let v2 = &self.vertices[tri_verts[2]];
+                    *out_normal += (v1 - v0).cross(&(v2 - v1));
                 }
             });
     }
