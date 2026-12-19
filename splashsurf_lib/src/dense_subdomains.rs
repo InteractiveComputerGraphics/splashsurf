@@ -1155,7 +1155,8 @@ impl<R: Real> ConcurrentReals<R> {
 /// The triangulation of a subdomain (borrowed from [`SurfacePatches`])
 pub(crate) struct SurfacePatch<'a, I: Index, R: Real> {
     pub vertices: &'a [Vector3<R>],
-    pub triangles: &'a [[usize; 3]],
+    /// Triangles with local vertex indices (fit into `u32`, see [`PatchBuffers::triangles`])
+    pub triangles: &'a [[u32; 3]],
     pub vertex_inside_count: usize,
     pub triangle_inside_count: usize,
     pub vertex_inside_flags: &'a [bool],
@@ -1167,7 +1168,12 @@ pub(crate) struct SurfacePatch<'a, I: Index, R: Real> {
 #[derive(Default)]
 struct PatchBuffers<I: Index, R: Real> {
     vertices: Vec<Vector3<R>>,
-    triangles: Vec<[usize; 3]>,
+    /// Triangles with local vertex indices
+    ///
+    /// A subdomain has at most one vertex per edge of its grid (checked in `triangulate_subdomain`), so the
+    /// indices fit into `u32`. Half the size of `usize` indices, which matters as the patches of all subdomains
+    /// are kept until the stitching, together with the global mesh.
+    triangles: Vec<[u32; 3]>,
     vertex_inside_flags: Vec<bool>,
     triangle_inside_flags: Vec<bool>,
     exterior_vertex_edge_indices: Vec<(I, EdgeIndex<I>)>,
@@ -1241,7 +1247,7 @@ impl<T: Copy> ChunkedStorage<T> {
 #[derive(Default)]
 struct PatchStorage<I: Index, R: Real> {
     vertices: ChunkedStorage<Vector3<R>>,
-    triangles: ChunkedStorage<[usize; 3]>,
+    triangles: ChunkedStorage<[u32; 3]>,
     vertex_inside_flags: ChunkedStorage<bool>,
     triangle_inside_flags: ChunkedStorage<bool>,
     exterior_vertex_edge_indices: ChunkedStorage<(I, EdgeIndex<I>)>,
@@ -2726,6 +2732,12 @@ fn triangulate_subdomain<I: Index, R: Real>(
     let mut triangle_inside_count = 0;
 
     let total_edges = num_points * 3;
+    // Every edge has at most one vertex, so the local vertex indices fit into `u32` (`u32::MAX` marks edges
+    // without a vertex)
+    assert!(
+        total_edges < u32::MAX as usize,
+        "subdomain has too many edges for u32 vertex indices"
+    );
     if edge_to_vertex.len() < total_edges {
         edge_to_vertex.resize(total_edges, u32::MAX);
     }
@@ -2855,13 +2867,13 @@ fn triangulate_subdomain<I: Index, R: Real>(
                     }
                 }
 
-                global_triangle[v_idx] = vertex_index as usize;
+                global_triangle[v_idx] = vertex_index;
             }
 
             let all_tri_vertices_inside = global_triangle
                 .iter()
                 .copied()
-                .all(|v_idx| vertex_inside_flags[v_idx]);
+                .all(|v_idx| vertex_inside_flags[v_idx as usize]);
 
             triangles.push(global_triangle);
             triangle_inside_count += all_tri_vertices_inside as usize;
@@ -3263,9 +3275,9 @@ pub(crate) fn stitching<I: Index, R: Real>(patches: SurfacePatches<I, R>) -> Tri
                         .filter_map(|(tri, is_interior)| is_interior.then_some(tri))
                         .zip(out_tris.iter_mut())
                         .for_each(|(tri, out_tri)| {
-                            out_tri.write(
-                                tri.map(|local_vert| local_to_global_vertex_mapping[local_vert]),
-                            );
+                            out_tri.write(tri.map(|local_vert| {
+                                local_to_global_vertex_mapping[local_vert as usize]
+                            }));
                             tris_written += 1;
                         });
 
@@ -3380,7 +3392,9 @@ pub(crate) fn stitching<I: Index, R: Real>(patches: SurfacePatches<I, R>) -> Tri
                 .zip(patch.triangle_inside_flags.iter())
                 // Skip all interior triangles
                 .filter_map(|(tri, is_interior)| (!is_interior).then_some(tri))
-                .map(|tri| tri.map(|local_vert| local_to_global_vertex_mapping[local_vert]))
+                .map(|tri| {
+                    tri.map(|local_vert| local_to_global_vertex_mapping[local_vert as usize])
+                })
         });
     }
 

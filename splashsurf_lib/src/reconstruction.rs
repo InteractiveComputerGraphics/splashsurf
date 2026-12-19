@@ -52,6 +52,9 @@ pub(crate) fn reconstruct_surface_subdomain_grid<I: Index, R: Real>(
         parameters.enable_simd,
     );
 
+    // The particle lists of the subdomains are not needed anymore, free them before the stitching (which
+    // allocates the global mesh while the patches are still alive and determines the peak memory)
+    drop(subdomains);
     let global_mesh = stitching(surface_patches);
     info!(
         "Global mesh has {} vertices and {} triangles.",
