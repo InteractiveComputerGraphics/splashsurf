@@ -1185,6 +1185,42 @@ fn assert_levelset_grid_len(len: usize, points_per_dim: &[i64; 3]) {
     );
 }
 
+/// Table of `f32` values that occupies whole blocks of 128 bytes (two cache lines on x86, one on Apple Silicon)
+///
+/// The SIMD level-set loops write and read small per-subdomain tables in their innermost loops. As ordinary
+/// heap allocations, these tables could share cache lines with data that other threads write (false sharing),
+/// depending on the state of the heap: then the loops of all threads were up to ~15% slower (AVX2 on a
+/// Ryzen 9 5950X, NEON on an Apple M5 Pro). Tables that start at a 128-byte boundary and fill whole blocks of
+/// 128 bytes have their cache lines to themselves (128 bytes also covers the adjacent-line prefetching of x86).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+struct CachePaddedTable {
+    blocks: Vec<CacheBlock>,
+    len: usize,
+}
+
+/// One block of 128 bytes of `f32` values
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+#[derive(Clone, Copy)]
+#[repr(C, align(128))]
+struct CacheBlock([f32; 32]);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+impl CachePaddedTable {
+    /// Allocates a table of `len` values initialized to `value`
+    fn new(len: usize, value: f32) -> Self {
+        Self {
+            blocks: vec![CacheBlock([value; 32]); len.div_ceil(32)],
+            len,
+        }
+    }
+
+    /// Returns the values of the table
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        // SAFETY: `CacheBlock` consists of 32 `f32` values without padding and `len` is at most the number of values
+        unsafe { std::slice::from_raw_parts_mut(self.blocks.as_mut_ptr().cast::<f32>(), self.len) }
+    }
+}
+
 /// Dense level-set evaluation of a subdomain for `f32` values and `i64` indices, uses the SIMD
 /// implementation supported by the CPU (AVX2 and FMA on x86, NEON on aarch64) or otherwise [`density_grid_loop_scalar`]
 pub fn density_grid_loop_auto(
@@ -1474,7 +1510,8 @@ pub fn density_grid_loop_neon(
     // (the global indices fit into u32, see the assertion above).
     let global_k_offset = points.global_offset[2] as u32;
     let min_z_v = vdupq_n_f32(points.global_min[2]);
-    let mut grid_zs_table = vec![0.0f32; dim_z + LANES];
+    let mut grid_zs_storage = CachePaddedTable::new(dim_z + LANES, 0.0);
+    let grid_zs_table = grid_zs_storage.as_mut_slice();
     for k in (0..dim_z).step_by(LANES) {
         let global_k = vaddq_u32(vdupq_n_u32(global_k_offset + k as u32), k_offsets);
         let grid_zs = vmlaq_n_f32(min_z_v, vcvtq_f32_u32(global_k), points.cube_size);
@@ -1486,8 +1523,10 @@ pub fn density_grid_loop_neon(
     // (at most `2 * cube_radius + 2` points, see `particle_influence_aabb`), padded with infinity (zero
     // contributions) for the vectors that extend beyond the AABB
     let max_aabb_points = 2 * cube_radius as usize + 2;
-    let mut dz_sq_table = vec![f32::INFINITY; max_aabb_points + 2 * LANES];
-    let mut dy_sq_table = vec![0.0f32; max_aabb_points];
+    let mut dz_sq_storage = CachePaddedTable::new(max_aabb_points + 2 * LANES, f32::INFINITY);
+    let dz_sq_table = dz_sq_storage.as_mut_slice();
+    let mut dy_sq_storage = CachePaddedTable::new(max_aabb_points, 0.0);
+    let dy_sq_table = dy_sq_storage.as_mut_slice();
 
     for (p_i, rho_i) in subdomain_particles
         .iter()
@@ -1725,7 +1764,8 @@ pub fn density_grid_loop_avx(
     let global_k_offset = points.global_offset[2] as i32;
     let min_z_v = _mm256_set1_ps(points.global_min[2]);
     let cube_size_v = _mm256_set1_ps(points.cube_size);
-    let mut grid_zs_table = vec![0.0f32; dim_z + LANES];
+    let mut grid_zs_storage = CachePaddedTable::new(dim_z + LANES, 0.0);
+    let grid_zs_table = grid_zs_storage.as_mut_slice();
     for k in (0..dim_z).step_by(LANES) {
         let global_k = _mm256_add_epi32(_mm256_set1_epi32(global_k_offset + k as i32), k_offsets);
         let grid_zs = _mm256_add_ps(
@@ -1740,8 +1780,10 @@ pub fn density_grid_loop_avx(
     // (at most `2 * cube_radius + 2` points, see `particle_influence_aabb`), padded with infinity (zero
     // contributions) for the vectors that extend beyond the AABB
     let max_aabb_points = 2 * cube_radius as usize + 2;
-    let mut dz_sq_table = vec![f32::INFINITY; max_aabb_points + 2 * LANES];
-    let mut dy_sq_table = vec![0.0f32; max_aabb_points];
+    let mut dz_sq_storage = CachePaddedTable::new(max_aabb_points + 2 * LANES, f32::INFINITY);
+    let dz_sq_table = dz_sq_storage.as_mut_slice();
+    let mut dy_sq_storage = CachePaddedTable::new(max_aabb_points, 0.0);
+    let dy_sq_table = dy_sq_storage.as_mut_slice();
 
     for (p_i, rho_i) in subdomain_particles
         .iter()
