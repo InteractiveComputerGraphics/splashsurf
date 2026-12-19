@@ -189,6 +189,11 @@ pub fn surface_mesh_from_vtk<R: Real, P: AsRef<Path>>(
 }
 
 /// Tries to write `data` that is convertible to a VTK `DataSet` into a big endian VTK file
+///
+/// Unstructured grids with a single inline piece (legacy cell numbering) and scalar, vector, normal or field
+/// attributes are encoded in parallel blocks overlapped with the file writes, all other data sets are encoded
+/// by `vtkio`. To write a mesh, [`write_mesh_vtk`] is faster: it writes the same file without converting the
+/// mesh to `vtkio` types first.
 pub fn write_vtk<P: AsRef<Path>>(
     data: impl IntoVtkDataSet,
     filename: P,
@@ -732,7 +737,7 @@ pub mod test {
         parallel_encoding::write_segments(&segments, &mut direct).unwrap();
         assert_eq!(direct.len(), reference.len(), "{case}");
         assert!(direct == reference, "{case}: encoded files differ");
-        for block_size in [7, 1000, 1 << 16] {
+        for block_size in parallel_encoding::test_block_sizes(reference.len()) {
             let blocks = parallel_encoding::encode_with_block_size(&segments, block_size);
             assert!(
                 blocks == reference,
@@ -796,6 +801,26 @@ pub mod test {
             "empty mesh",
             &MeshWithData::new(TriMesh3d::<f32>::default()),
         );
+
+        // A small mesh with attributes, also written in blocks of a few bytes
+        let m = 100;
+        let mut small = MeshWithData::new(TriMesh3d::<f32> {
+            vertices: (0..m).map(|i| Vector3::new(i as f32, 0.5, 2.0)).collect(),
+            triangles: (0..m).map(|i| [i, (i + 1) % m, (i + 2) % m]).collect(),
+        });
+        small
+            .point_attributes
+            .push(OwnedMeshAttribute::new_real_vector3(
+                "normals",
+                (0..m)
+                    .map(|i| Vector3::new(1.0, i as f32, 0.0))
+                    .collect::<Vec<_>>(),
+            ));
+        small.cell_attributes.push(OwnedMeshAttribute::new(
+            "ids",
+            (0..m as u64).collect::<Vec<_>>(),
+        ));
+        assert_mesh_encoding_identical_to_vtkio("small mesh", &small);
 
         // Cells with different numbers of vertices and only quads
         let vertices = (0..n)
@@ -894,9 +919,18 @@ pub mod test {
 /// that are scalars, vectors, normals or fields, either given as a `vtkio` data set or directly as a mesh
 /// with attributes (without converting it to `vtkio` types first). The file is described as a list of
 /// segments (the headers and line breaks as written by `vtkio`, and the binary arrays). It is encoded in
-/// blocks of a few MiB: the arrays of a block are encoded in parallel while the previous block is written,
+/// blocks of 16 MiB: the arrays of a block are encoded in parallel while the previous block is written,
 /// so the encoded file is never held in memory as a whole. Encoding the arrays element by element through
 /// `vtkio` is sequential and takes a large part of the time to write big meshes.
+///
+/// The output has to stay byte-identical to `vtkio` (checked by the tests below): the separators of the text
+/// segments (e.g. `"\n\nCELLS ..."`, `"\nCELL_DATA ..."` and the line breaks around attributes) reproduce the
+/// `writeln!` calls of `vtkio`'s legacy writer (`write_buf`, `write_attrib_data` and `write_attributes` in
+/// `vtkio::writer`), and [`vtk_segments`] and [`mesh_segments`] have to write the same sequence. To extend it:
+/// - a new attribute kind needs its header in `push_attributes`/`push_mesh_attributes` and a
+///   `buffer_segment`/`real_segment` for its values,
+/// - a new cell type needs implementations of `HasVtkCellType` and `CellConnectivity`,
+/// - for anything else, the builders return `None` and `write_vtk` falls back to `vtkio`.
 mod parallel_encoding {
     use crate::Real;
     use crate::mesh::vtk_helper::HasVtkCellType;
@@ -911,11 +945,14 @@ mod parallel_encoding {
         Vtk,
     };
 
-    /// Number of elements of a segment encoded per parallel task
+    /// Number of elements of a segment encoded per parallel task (256 KiB of `f32` points, 1 MiB of triangles:
+    /// large enough to make the task overhead negligible, small enough for all threads to get work per block)
     const CHUNK_SIZE: usize = 1 << 16;
-    /// Maximum size of the blocks that are encoded in parallel and written one after another
+    /// Maximum size of the blocks that are encoded in parallel and written one after another (two of them are
+    /// held in memory: large enough that the parallel encoding of a block stays hidden behind the write of the
+    /// previous one, small compared to the file)
     const BLOCK_SIZE: usize = 16 << 20;
-    /// Size of the individual write calls (see `write_vtk`)
+    /// Size of the individual write calls (see [`super::WRITE_CHUNK_SIZE`])
     const WRITE_SIZE: usize = super::WRITE_CHUNK_SIZE;
 
     /// Part of the encoded file: a sequence of elements with the same encoded size
@@ -1139,7 +1176,8 @@ mod parallel_encoding {
                 let num_values = segment.element_size() / size_of::<u32>() * cells.len();
                 (Box::new(segment), num_values)
             } else {
-                // Cells with different numbers of vertices are rare (quads), collect their connectivity
+                // Cells with different numbers of vertices (e.g. the triangles and quads of meshes with
+                // generated quads) are collected into one connectivity array first (sequentially)
                 let mut vertices = Vec::with_capacity(cells.len() * (num_vertices + 1));
                 for cell in cells {
                     vertices.push(cell.num_vertices() as u32);
@@ -1342,7 +1380,16 @@ mod parallel_encoding {
         segments: &[Box<dyn Segment + '_>],
         writer: &mut W,
     ) -> io::Result<()> {
-        let blocks = split_into_blocks(segments, BLOCK_SIZE);
+        write_segments_with_block_size(segments, writer, BLOCK_SIZE)
+    }
+
+    /// Implementation of [`write_segments`] with blocks of at most `block_size` bytes (tests use tiny blocks)
+    fn write_segments_with_block_size<W: Write + Send>(
+        segments: &[Box<dyn Segment + '_>],
+        writer: &mut W,
+        block_size: usize,
+    ) -> io::Result<()> {
+        let blocks = split_into_blocks(segments, block_size);
         let mut current = Vec::new();
         let mut next = Vec::new();
         if let Some(first) = blocks.first() {
@@ -1368,25 +1415,45 @@ mod parallel_encoding {
     }
 
     /// Returns the encoded file or `None` if the data set is not supported
+    ///
+    /// Also checks that writing the file in tiny blocks gives the same bytes (see [`encode_with_block_size`]).
     #[cfg(test)]
     pub(super) fn encode_be(vtk: &Vtk) -> Option<Vec<u8>> {
+        let segments = vtk_segments(vtk)?;
         let mut buffer = Vec::new();
-        write_segments(&vtk_segments(vtk)?, &mut buffer).unwrap();
+        write_segments(&segments, &mut buffer).unwrap();
+        for block_size in test_block_sizes(buffer.len()) {
+            assert!(
+                encode_with_block_size(&segments, block_size) == buffer,
+                "blocks of {block_size} bytes differ"
+            );
+        }
         Some(buffer)
     }
 
-    /// Splits into tiny blocks to also check the encoding across block boundaries
+    /// Block sizes for the tests of a file of the given size
+    ///
+    /// The files of the tests are smaller than [`BLOCK_SIZE`], with these sizes they are written in many blocks,
+    /// so that the double buffering of the write loop and the encoding across block boundaries are tested (the
+    /// last block is usually shorter than the previous ones, the odd sizes split elements). Blocks of a few
+    /// bytes are only used for small files to keep the number of blocks (and the test time) bounded.
+    #[cfg(test)]
+    pub(super) fn test_block_sizes(file_size: usize) -> Vec<usize> {
+        let mut sizes = vec![4099, 1 << 16];
+        if file_size <= 1 << 16 {
+            sizes.push(7);
+        }
+        sizes
+    }
+
+    /// Encodes the file with the pipelined write loop in blocks of at most `block_size` bytes
     #[cfg(test)]
     pub(super) fn encode_with_block_size(
         segments: &[Box<dyn Segment + '_>],
         block_size: usize,
     ) -> Vec<u8> {
         let mut buffer = Vec::new();
-        for block in split_into_blocks(segments, block_size) {
-            let mut out = Vec::new();
-            encode_block(segments, &block, &mut out);
-            buffer.extend_from_slice(&out);
-        }
+        write_segments_with_block_size(segments, &mut buffer, block_size).unwrap();
         buffer
     }
 }

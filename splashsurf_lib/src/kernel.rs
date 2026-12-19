@@ -318,7 +318,7 @@ impl CubicSplineKernelFusedF32 {
 
     /// Adds the contribution of a particle with the given term factors (see [`Self::coefficients`]) at the squared distance `d` to `value`
     ///
-    /// Same operations and rounding as the vectorized evaluation of the NEON level-set loop.
+    /// Same operations and rounding as the vectorized evaluation of the NEON and AVX2 level-set loops.
     #[inline(always)]
     pub(crate) fn accumulate(&self, value: f32, d: f32, c_outer: f32, c_inner: f32) -> f32 {
         let v = self.v(d.sqrt());

@@ -1057,7 +1057,9 @@ impl<R: Real> TriMesh3d<R> {
         };
 
         // Sum the normals of the adjacent triangles of each vertex in the order of their indices, the normal
-        // of a triangle (weighted by twice its area) is computed for each of its vertices
+        // of a triangle (weighted by twice its area) is computed for each of its vertices. Computing them three
+        // times is faster than storing the normals of all triangles first: the cross products are cheap, while
+        // the temporary vector (one vector per triangle) is large and its first use is slow on Windows.
         normal_directions
             .par_iter_mut()
             .with_min_len(1024)

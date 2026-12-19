@@ -815,11 +815,9 @@ fn collect_neighbors_dense_grid_flat_filtered<
         // (all other entries are overwritten below, so only the padding has to be reset)
         let num_particles = particle_positions.len();
         sorted_positions.resize(num_particles + SORTED_POSITIONS_PADDING, Vector3::zeros());
-        sorted_positions.truncate(num_particles + SORTED_POSITIONS_PADDING);
         sorted_positions[num_particles..].fill(Vector3::zeros());
         // Position of each particle in the sorted storage (every entry is overwritten below)
         particle_slots.resize(num_particles, 0);
-        particle_slots.truncate(num_particles);
         for (particle_i, (particle, ijk)) in particle_positions
             .iter()
             .zip(particle_cells.iter())

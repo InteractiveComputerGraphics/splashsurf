@@ -1039,16 +1039,26 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     }
 }
 
-/// Appends `offsets.last()` elements to `out`, which are written in parallel by `fill`
+/// Appends the items of all parts to `out`, the items of the parts are written in parallel
 ///
-/// The elements `offsets[i]..offsets[i + 1]` (relative to the current end of `out`) are written by `fill(i, ..)`,
-/// which has to return the number of elements it wrote. Unlike `par_extend` with an unindexed iterator, this
-/// writes the elements directly to their final position without temporary vectors.
-fn par_extend_by_offsets<T: Send>(
+/// Part `i` has `offsets[i + 1] - offsets[i]` items, given by the iterator `items(i)`, which are written to
+/// `out[len + offsets[i]..len + offsets[i + 1]]` (where `len` is the length of `out` before). Unlike `par_extend`
+/// with an unindexed iterator (which collects the items of each task into temporary vectors and copies them
+/// afterwards), this writes the items directly to their final position.
+///
+/// # Panics
+/// Panics if `offsets` does not start at zero or if an iterator does not yield exactly the number of items of
+/// its part (`out` is unchanged then).
+fn par_extend_by_offsets<T: Send, It: Iterator<Item = T>>(
     out: &mut Vec<T>,
     offsets: &[usize],
-    fill: impl Fn(usize, &mut [std::mem::MaybeUninit<T>]) -> usize + Sync,
+    items: impl Fn(usize) -> It + Sync,
 ) {
+    assert_eq!(
+        offsets.first().copied().unwrap_or(0),
+        0,
+        "offsets have to start at zero"
+    );
     let total = offsets.last().copied().unwrap_or(0);
     out.reserve(total);
     let len = out.len();
@@ -1061,30 +1071,37 @@ fn par_extend_by_offsets<T: Send>(
         remaining = rest;
     }
     chunks.into_par_iter().enumerate().for_each(|(i, chunk)| {
-        let written = fill(i, chunk);
+        let mut items = items(i);
+        let written = chunk
+            .iter_mut()
+            .zip(items.by_ref())
+            .map(|(slot, item)| slot.write(item))
+            .count();
         // Required for soundness of `set_len` below: every element has to be initialized
-        assert_eq!(written, chunk.len(), "every element has to be written");
+        assert_eq!(
+            written,
+            chunk.len(),
+            "part {i} has fewer items than expected"
+        );
+        assert!(
+            items.next().is_none(),
+            "part {i} has more items than expected"
+        );
     });
 
-    // SAFETY: The capacity was reserved above and all elements were initialized (checked above)
+    // SAFETY: The capacity was reserved above, the chunks cover `len..len + total` (the offsets start at zero
+    // and the chunks are consecutive) and all their elements were initialized (checked above, a panic in a
+    // task propagates before this point)
     unsafe { out.set_len(len + total) };
-}
-
-/// Writes the items to the output and returns the number of written items, panics if there are more items than fit into the output
-fn write_all<T>(out: &mut [std::mem::MaybeUninit<T>], mut items: impl Iterator<Item = T>) -> usize {
-    let written = out
-        .iter_mut()
-        .zip(items.by_ref())
-        .map(|(slot, item)| slot.write(item))
-        .count();
-    assert!(items.next().is_none(), "more items than expected");
-    written
 }
 
 /// Values that can be written concurrently by multiple threads without locking
 ///
-/// Each subdomain only writes the values of the particles inside of it, so the writes of different subdomains
-/// are disjoint. Relaxed atomic stores are used anyway, so the storage stays sound even if they were not.
+/// Each subdomain only writes the values of the particles inside of it (the subdomains are half-open boxes, so
+/// every particle belongs to exactly one), so the writes of different subdomains are disjoint. Relaxed atomic
+/// stores are used anyway, so the storage stays sound even if they were not. `Relaxed` is sufficient: the
+/// values are only read by [`ConcurrentReals::into_vec`], which consumes the storage after the parallel loop,
+/// and the end of a rayon loop already orders all writes of its tasks before the code after it.
 struct ConcurrentReals<R: Real> {
     bits: ConcurrentBits,
     _marker: std::marker::PhantomData<R>,
@@ -1180,8 +1197,13 @@ struct ChunkedSlice {
 }
 
 impl<T: Copy> ChunkedStorage<T> {
-    /// Minimum size of a chunk in bytes (large enough to be allocated directly from the operating system)
-    const CHUNK_BYTES: usize = 2 << 20;
+    /// Minimum size of a chunk in bytes
+    ///
+    /// Larger than the default thresholds above which glibc (128 KiB) and the default heap of Windows (about
+    /// 512 KiB) allocate directly from the operating system, so freeing a chunk returns it directly. Small
+    /// compared to the patches of a thread (tens to hundreds of MiB for large inputs), so little memory is
+    /// wasted at the end of the last chunk.
+    const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
     /// Appends a copy of the slice to the storage and returns its location
     fn push(&mut self, data: &[T]) -> ChunkedSlice {
@@ -1265,6 +1287,10 @@ impl<I: Index, R: Real> PatchStorage<I, R> {
 }
 
 /// The triangulations of all subdomains, stored in large chunks per thread
+///
+/// Which thread triangulated a patch (and the numbering of the storages) depends on the scheduling. The
+/// stitching only accesses the patches through [`SurfacePatches::patches`] in the order of the subdomains, so
+/// the stitched mesh does not depend on it (and on the number of threads).
 pub(crate) struct SurfacePatches<I: Index, R: Real> {
     storages: Vec<PatchStorage<I, R>>,
     /// Locations of the patches in the order of the subdomains
@@ -1373,6 +1399,9 @@ pub struct DensityGridLoopParameters<'a, I: Index, R: Real> {
     /// Number of cells around the cell of a particle whose points are visited for the particle
     pub cube_radius: I,
     /// Squared compact support radius of the kernel enlarged by a small margin
+    ///
+    /// Only used by the scalar loops: the SIMD loops and the fused sparse evaluation rely on the exact zero
+    /// contributions of [`CubicSplineKernelFusedF32`](kernel::CubicSplineKernelFusedF32) outside the support.
     pub squared_support_with_margin: R,
     /// Rest mass of the particles
     pub particle_rest_mass: R,
@@ -1676,7 +1705,7 @@ impl SubdomainGridPoints {
 
 /// Scalar constants of the SIMD level-set loops (shared by the NEON and AVX implementations)
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
-struct SupportRows {
+struct SimdLoopConstants {
     /// Position of the grid points of the subdomain
     points: SubdomainGridPoints,
     /// Inverse of the cell size
@@ -1686,7 +1715,7 @@ struct SupportRows {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
-impl SupportRows {
+impl SimdLoopConstants {
     fn new(
         global_mc_grid: &UniformCartesianCubeGrid3d<GlobalIndex, f32>,
         subdomain_ijk: [i64; 3],
@@ -1719,6 +1748,21 @@ impl SupportRows {
 /// outside the support are skipped. The rows are updated with full vectors without any lane masks: the
 /// fused kernel gives exactly zero contributions for all grid points outside the support, so the visited
 /// range does not change the result.
+///
+/// Two invariants make the rows without lane masks safe (the AVX2 loop relies on the same ones):
+/// - The last vector of a row may extend up to `LANES - 1` points beyond the range of the row. Points that
+///   are still in the row are outside the support and get exactly zero contributions. Points beyond the end
+///   of the row are the first points of the next row (of the next plane after the last row of a plane): their
+///   squared distances are read from the padding of the dz table, which is infinity, and the kernel gives
+///   exactly `+0.0` for them (`sqrt(inf) = inf`, then `max(1 - inf, 0) = 0`). Adding `+0.0` does not change
+///   a level-set value (no value is `-0.0`: they start at `+0.0` and only non-negative contributions are
+///   added). This is only safe because a single thread owns the level-set grid of the subdomain and the
+///   vectors stay inside the grid (rows ending at the end of the grid are updated point by point instead).
+/// - The dz table holds the squared distances of the current particle for the first `num_k` points of its
+///   influence AABB and infinity in `num_k..t + LANES`, where `t` is `num_k` rounded up to a multiple of
+///   `LANES`. All reads stay below `t + LANES`. The vectorized computation of the distances writes up to
+///   index `t`, and earlier particles with larger AABBs leave finite values behind, so the padding is
+///   reset for every particle.
 ///
 /// # Safety
 /// The CPU has to support NEON. Calling this function from code without the `neon` target feature is
@@ -1782,15 +1826,15 @@ pub fn density_grid_loop_neon(
     // the kernel (all grid points of a row are at least as far from the particle as its projection on the row)
     let outer_min_dxy_sq = fused.outer_min_squared_distance();
 
-    let rows = SupportRows::new(
+    let constants = SimdLoopConstants::new(
         global_mc_grid,
         *subdomain_ijk,
         *mc_grid.cells_per_dim(),
         kernel.compact_support_radius(),
     );
-    let points = rows.points;
-    let cube_size_inv = rows.cube_size_inv;
-    let support_sq_conservative = rows.support_sq_conservative;
+    let points = constants.points;
+    let cube_size_inv = constants.cube_size_inv;
+    let support_sq_conservative = constants.support_sq_conservative;
 
     // Preload constants used inside the hot loops
     const K_OFFSETS_ARR: [u32; LANES] = [0, 1, 2, 3];
@@ -1853,7 +1897,8 @@ pub fn density_grid_loop_neon(
             }
             t += LANES;
         }
-        // Reset the padding that was overwritten by the last vector
+        // Reset the padding (overwritten by the last vector and by earlier particles with larger AABBs, see
+        // the invariants in the documentation of `density_grid_loop_neon`)
         dz_sq_table[num_k..t + LANES].fill(f32::INFINITY);
 
         // Squared distances in y-direction of the particle to the grid points (the same for all planes)
@@ -1967,7 +2012,8 @@ pub fn density_grid_loop_neon(
 ///
 /// Same algorithm and floating point operations as [`density_grid_loop_neon`] with eight lanes instead of
 /// four: the branch-free form of [`CubicSplineKernelFusedF32`](kernel::CubicSplineKernelFusedF32), all
-/// rows of a plane of grid points updated in the same conservative range along z without lane masks.
+/// rows of a plane of grid points updated in the same conservative range along z without lane masks (with
+/// the same invariants of the padded dz table and of vectors extending beyond the rows).
 /// Both loops compute bit-identical level-set values (they differ from [`density_grid_loop_scalar`] by
 /// rounding).
 ///
@@ -1979,8 +2025,9 @@ pub fn density_grid_loop_neon(
 /// Panics if the level-set grid has fewer values than the subdomain marching cubes grid has points.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
-// Not inlined into the (generic) caller: there, the compiler keeps the constant vectors on the stack and
-// reloads them in the hot loops
+// Not inlined into the (generic) caller like the NEON loop (there, the compiler keeps the constant vectors
+// on the stack and reloads them in the hot loops). In portable x86 builds, the target features already prevent
+// inlining into callers without them, this keeps builds with `-C target-cpu=native` the same.
 #[inline(never)]
 pub fn density_grid_loop_avx(
     levelset_grid: &mut [f32],
@@ -2036,15 +2083,15 @@ pub fn density_grid_loop_avx(
     // the kernel (all grid points of a row are at least as far from the particle as its projection on the row)
     let outer_min_dxy_sq = fused.outer_min_squared_distance();
 
-    let rows = SupportRows::new(
+    let constants = SimdLoopConstants::new(
         global_mc_grid,
         *subdomain_ijk,
         *mc_grid.cells_per_dim(),
         kernel.compact_support_radius(),
     );
-    let points = rows.points;
-    let cube_size_inv = rows.cube_size_inv;
-    let support_sq_conservative = rows.support_sq_conservative;
+    let points = constants.points;
+    let cube_size_inv = constants.cube_size_inv;
+    let support_sq_conservative = constants.support_sq_conservative;
 
     // Preload constants used inside the hot loops
     let k_offsets = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
@@ -2112,7 +2159,8 @@ pub fn density_grid_loop_avx(
             }
             t += LANES;
         }
-        // Reset the padding that was overwritten by the last vector
+        // Reset the padding (overwritten by the last vector and by earlier particles with larger AABBs, see
+        // the invariants in the documentation of `density_grid_loop_neon`)
         dz_sq_table[num_k..t + LANES].fill(f32::INFINITY);
 
         // Squared distances in y-direction of the particle to the grid points (the same for all planes)
@@ -2532,7 +2580,8 @@ struct SubdomainWorkspace<I: Index, R: Real> {
     patch_buffers: PatchBuffers<I, R>,
     /// Storage of all patches triangulated with this workspace
     patch_storage: PatchStorage<I, R>,
-    /// Index of `patch_storage` in [`SurfacePatches`]
+    /// Index of `patch_storage` in [`SurfacePatches`] (in the order in which the workspaces were created, which
+    /// depends on the scheduling but not the result, see [`SurfacePatches`])
     storage_index: usize,
 }
 
@@ -3092,9 +3141,9 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
     }
 }
 
-pub(crate) fn stitching<I: Index, R: Real>(patch_storage: SurfacePatches<I, R>) -> TriMesh3d<R> {
+pub(crate) fn stitching<I: Index, R: Real>(patches: SurfacePatches<I, R>) -> TriMesh3d<R> {
     profile!("stitching");
-    let surface_patches = patch_storage.patches();
+    let surface_patches = patches.patches();
     info!("Starting stitching of subdomain meshes to global mesh.");
 
     // Calculate offsets of interior vertices and triangles
@@ -3256,33 +3305,27 @@ pub(crate) fn stitching<I: Index, R: Real>(patch_storage: SurfacePatches<I, R>) 
         par_extend_by_offsets(
             &mut occurrence_local_vertex,
             &occurrence_offsets,
-            |patch_idx, out| {
-                let exterior_vertices = surface_patches[patch_idx]
+            |patch_idx| {
+                surface_patches[patch_idx]
                     .vertex_inside_flags
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, is_interior)| (!is_interior).then_some(i));
-                write_all(out, exterior_vertices)
+                    .filter_map(|(i, is_interior)| (!is_interior).then_some(i))
             },
         );
 
         // Sort the occurrences by their edge (and by their position for occurrences of the same edge)
         let mut sorted_occurrences = Vec::new();
-        par_extend_by_offsets(
-            &mut sorted_occurrences,
-            &occurrence_offsets,
-            |patch_idx, out| {
-                let offset = occurrence_offsets[patch_idx];
-                // For each exterior vertex there is a corresponding globalized edge index
-                let occurrences = surface_patches[patch_idx]
-                    .exterior_vertex_edge_indices
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(move |(k, edge_index)| (edge_index, offset + k));
-                write_all(out, occurrences)
-            },
-        );
+        par_extend_by_offsets(&mut sorted_occurrences, &occurrence_offsets, |patch_idx| {
+            let offset = occurrence_offsets[patch_idx];
+            // For each exterior vertex there is a corresponding globalized edge index
+            surface_patches[patch_idx]
+                .exterior_vertex_edge_indices
+                .iter()
+                .copied()
+                .enumerate()
+                .map(move |(k, edge_index)| (edge_index, offset + k))
+        });
         sorted_occurrences.par_sort_unstable();
 
         // First occurrence of the edge of each occurrence
@@ -3327,18 +3370,17 @@ pub(crate) fn stitching<I: Index, R: Real>(patch_storage: SurfacePatches<I, R>) 
                 Some(*offset)
             }))
             .collect::<Vec<_>>();
-        par_extend_by_offsets(&mut triangles, &exterior_tri_offsets, |patch_idx, out| {
+        par_extend_by_offsets(&mut triangles, &exterior_tri_offsets, |patch_idx| {
             let patch = &surface_patches[patch_idx];
             let local_to_global_vertex_mapping =
                 &local_to_global_vertex_mappings[mapping_of_patch(patch_idx)];
-            let exterior_triangles = patch
+            patch
                 .triangles
                 .iter()
                 .zip(patch.triangle_inside_flags.iter())
                 // Skip all interior triangles
                 .filter_map(|(tri, is_interior)| (!is_interior).then_some(tri))
-                .map(|tri| tri.map(|local_vert| local_to_global_vertex_mapping[local_vert]));
-            write_all(out, exterior_triangles)
+                .map(|tri| tri.map(|local_vert| local_to_global_vertex_mapping[local_vert]))
         });
     }
 
@@ -3346,7 +3388,7 @@ pub(crate) fn stitching<I: Index, R: Real>(patch_storage: SurfacePatches<I, R>) 
     {
         profile!("free surface patches");
         // The storages consist of large allocations, which are freed faster in parallel on Windows
-        patch_storage.storages.into_par_iter().for_each(drop);
+        patches.storages.into_par_iter().for_each(drop);
     }
 
     TriMesh3d {
@@ -3783,6 +3825,93 @@ mod tests {
     use super::*;
     use crate::utils::TestRng;
 
+    /// Slices of all sizes (empty, small, larger than a chunk) are stored and returned unchanged
+    #[test]
+    fn test_chunked_storage() {
+        let mut storage = ChunkedStorage::<u64>::default();
+        let chunk_len = ChunkedStorage::<u64>::CHUNK_BYTES / size_of::<u64>();
+        let lens = [0, 3, chunk_len - 2, 5, 0, 2 * chunk_len + 1, 1, chunk_len];
+        let data = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                (0..len as u64)
+                    .map(|v| v * 31 + i as u64)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let slices = data.iter().map(|d| storage.push(d)).collect::<Vec<_>>();
+        for (d, &slice) in data.iter().zip(&slices) {
+            assert_eq!(storage.get(slice), d.as_slice());
+        }
+        // A slice that does not fit into the current chunk starts a new one (no chunk grows beyond its capacity)
+        assert!(storage.chunks.iter().all(|c| c.len() <= c.capacity()));
+    }
+
+    /// The parts are appended in order, also to a non-empty vector and with empty parts
+    #[test]
+    fn test_par_extend_by_offsets() {
+        let parts: Vec<Vec<usize>> = vec![
+            vec![],
+            vec![1, 2, 3],
+            vec![],
+            (4..10_000).collect(),
+            vec![10_000],
+        ];
+        let offsets = std::iter::once(0)
+            .chain(parts.iter().scan(0, |offset, part| {
+                *offset += part.len();
+                Some(*offset)
+            }))
+            .collect::<Vec<_>>();
+        let mut out = vec![0];
+        par_extend_by_offsets(&mut out, &offsets, |i| parts[i].iter().copied());
+        assert_eq!(out, (0..=10_000).collect::<Vec<_>>());
+
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[], |_| std::iter::empty());
+        par_extend_by_offsets(&mut out, &[0], |_| std::iter::empty());
+        assert!(out.is_empty());
+    }
+
+    /// A part with fewer or more items than given by the offsets panics (instead of exposing uninitialized memory)
+    #[test]
+    #[should_panic(expected = "fewer items")]
+    fn test_par_extend_by_offsets_too_few_items() {
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[0, 2, 4], |i| 0..(if i == 1 { 1 } else { 2 }));
+    }
+
+    #[test]
+    #[should_panic(expected = "more items")]
+    fn test_par_extend_by_offsets_too_many_items() {
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[0, 2], |_| 0..3);
+    }
+
+    /// Values of both sizes are stored and returned bit for bit
+    #[test]
+    fn test_concurrent_reals() {
+        fn check<R: Real>(values: &[R]) {
+            let reals = ConcurrentReals::<R>::zeroed(values.len() + 1);
+            values
+                .par_iter()
+                .enumerate()
+                .for_each(|(i, &v)| reals.store(i, v));
+            let mut expected = values.to_vec();
+            expected.push(R::zero());
+            assert!(
+                reals
+                    .into_vec()
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_f64().unwrap().to_bits() == b.to_f64().unwrap().to_bits())
+            );
+        }
+        check::<f32>(&[1.5, -0.0, f32::MAX, 1e-40]);
+        check::<f64>(&[1.5, -0.0, f64::MAX, 1e-310]);
+    }
+
     /// The decomposition with dense counters has to produce the same subdomains as the decomposition
     /// with hash maps (sorted by flat index, with the particles sorted by index), for any number of chunks
     #[test]
@@ -4014,23 +4143,25 @@ mod tests {
     /// The sparse evaluation visits every grid point of the influence AABB of every particle and evaluates the
     /// kernel per point with the same operations (and rounding) as the dense SIMD loops. It therefore also
     /// serves as a plain reference for the optimizations of the dense loops (skipped planes and rows,
-    /// restricted rows, masked last vectors of the rows, the scalar fallback at the end of the grid and the
-    /// outer-branch evaluation of the kernel).
+    /// the conservative ranges of the rows of a plane, the full vectors extending beyond the rows, the scalar
+    /// fallback at the end of the grid and the rows evaluated without the inner term of the kernel).
+    ///
+    /// Returns the dense level-set values.
     fn check_sparse_level_set_identical_to_dense(
         cube_size_factor: f32,
         cubes_per_subdomain: i64,
         subdomain_ijk: [i64; 3],
         global_min: Vector3<f32>,
         seed: u64,
-    ) {
+    ) -> Vec<f32> {
         let particle_radius = 0.011_f32;
         let compact_support_radius = 4.0 * particle_radius;
         let cube_size = cube_size_factor * particle_radius;
 
-        // Global grid with three subdomains per dimension
+        // Global grid with one more subdomain per dimension than needed for the subdomain (and at least three)
         let global_mc_grid = UniformCartesianCubeGrid3d::<GlobalIndex, f32>::new(
             &global_min,
-            &[3 * cubes_per_subdomain; 3],
+            &subdomain_ijk.map(|i| (i + 2).max(3) * cubes_per_subdomain),
             cube_size,
         )
         .unwrap();
@@ -4048,8 +4179,13 @@ mod tests {
         // rows at the end of the level-set grid are updated
         let extent = cubes_per_subdomain as f32 * cube_size;
         let margin_extent = extent + 2.0 * compact_support_radius;
-        let support_volume = 4.0 / 3.0 * std::f32::consts::PI * compact_support_radius.powi(3);
-        let num_particles = (5.0 * margin_extent.powi(3) / support_volume).ceil() as usize;
+        // (no `powi` in the setup: it is not guaranteed to round the same way in debug and release builds,
+        // which would change the inputs of `test_simd_level_set_identical_across_architectures`)
+        let support_volume = 4.0 / 3.0
+            * std::f32::consts::PI
+            * (compact_support_radius * compact_support_radius * compact_support_radius);
+        let num_particles = (5.0 * (margin_extent * margin_extent * margin_extent) / support_volume)
+            .ceil() as usize;
         let mut rng = TestRng::new(seed);
         let mut random = || rng.next_f32();
         let mut particles: Vec<Vector3<f32>> = (0..num_particles)
@@ -4067,8 +4203,10 @@ mod tests {
         let densities: Vec<f32> = (0..particles.len())
             .map(|_| 900.0 + 200.0 * random())
             .collect();
-        let particle_rest_mass =
-            4.0 / 3.0 * std::f32::consts::PI * particle_radius.powi(3) * 1000.0;
+        let particle_rest_mass = 4.0 / 3.0
+            * std::f32::consts::PI
+            * (particle_radius * particle_radius * particle_radius)
+            * 1000.0;
 
         let kernel = CubicSplineKernel::new(compact_support_radius);
         let cube_radius = (compact_support_radius / cube_size).ceil() as i64;
@@ -4117,13 +4255,15 @@ mod tests {
                 "level-set values differ at grid point {i}: dense {d}, sparse {s} ({config})"
             );
         }
+        dense
     }
 
     /// The sparse level-set evaluation has to produce bit-identical values to the dense evaluation
     /// (with SIMD if supported), so that neighboring dense and sparse subdomains agree on their boundary
     /// (see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries)).
     /// Covers several cube sizes (rows of one to several SIMD vectors), numbers of grid points per row that
-    /// are not multiples of the vector widths and subdomains far from the origin.
+    /// are not multiples of the vector widths, subdomains far from the origin and subdomains with large
+    /// global grid indices (where the range computation of the rows has the largest rounding errors).
     #[test]
     fn test_sparse_level_set_identical_to_dense() {
         // Without SIMD support, only the scalar evaluations are compared
@@ -4147,5 +4287,61 @@ mod tests {
                 }
             }
         }
+        for cube_size_factor in [0.5, 0.75, 1.5] {
+            for subdomain_ijk in [[7000, 3, 20], [5, 20_000, 9], [2, 1, 70_000]] {
+                check_sparse_level_set_identical_to_dense(
+                    cube_size_factor,
+                    13,
+                    subdomain_ijk,
+                    near_origin,
+                    seed,
+                );
+                seed += 1;
+            }
+        }
+    }
+
+    /// The dense SIMD level-set evaluations (NEON on aarch64, AVX2 on x86) have to compute the same values
+    /// on all architectures, compared with a hash of the values computed on one of them
+    ///
+    /// Together with the scalar parts of the reconstruction, this makes the meshes of the default `f32`
+    /// reconstruction (with SIMD) identical on aarch64 and on x86 with AVX2 and FMA. Without SIMD support,
+    /// the scalar loops compute different values (by rounding) and the test is skipped.
+    #[test]
+    fn test_simd_level_set_identical_across_architectures() {
+        if utils::simd_support_for_tests("test_simd_level_set_identical_across_architectures")
+            .is_none()
+        {
+            return;
+        }
+        // FNV-1a hash of the bits of all values
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut seed = 77;
+        for cube_size_factor in [0.75, 1.5] {
+            for (subdomain_ijk, global_min) in [
+                ([1, 1, 1], Vector3::new(-0.31_f32, 0.17, -1.03)),
+                ([2, 0, 1], Vector3::new(95.7_f32, -48.3, 12.1)),
+                ([7000, 3, 20], Vector3::new(-0.31_f32, 0.17, -1.03)),
+            ] {
+                let values = check_sparse_level_set_identical_to_dense(
+                    cube_size_factor,
+                    13,
+                    subdomain_ijk,
+                    global_min,
+                    seed,
+                );
+                for v in values {
+                    for byte in v.to_bits().to_le_bytes() {
+                        hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
+                    }
+                }
+                seed += 1;
+            }
+        }
+        // Computed with NEON on aarch64 (Apple M5 Pro) and checked with AVX2 on x86_64 (AMD Ryzen 9 5950X)
+        assert_eq!(
+            hash, 0x73cc_1183_6101_1b0a,
+            "the SIMD level-set values differ from the values computed on other architectures"
+        );
     }
 }

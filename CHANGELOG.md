@@ -15,7 +15,7 @@ The following changes are present in the `main` branch of the repository and are
 
 ### Changed results and behavior
 
- - Lib: The SIMD level-set evaluation (NEON and AVX2) rounds slightly differently, so reconstructed meshes differ from version 0.15.0 by far less than the difference between single and double precision. Meshes reconstructed on x86 and aarch64 are now identical
+ - Lib: The SIMD level-set evaluation (NEON and AVX2) rounds slightly differently, so reconstructed meshes differ from version 0.15.0 by far less than the difference between single and double precision. Meshes reconstructed on x86 and aarch64 are now identical (in single precision with SIMD, which requires AVX2 and FMA on x86)
 
 ## Version 0.15.0
 
