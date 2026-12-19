@@ -461,9 +461,25 @@ pub fn neighborhood_search_dense_grid_flat_filtered<I: Index, R: Real>(
         search_radius,
         neighborhood_list,
         &mut Vec::new(),
+        &mut DenseGridBuffers::default(),
         false,
         filter,
     )
+}
+
+/// Buffers of the dense cell grid neighborhood search, can be reused for repeated searches (e.g. of many subdomains)
+#[derive(Default)]
+pub(crate) struct DenseGridBuffers<R: Real> {
+    /// Cell of each particle
+    particle_cells: Vec<[usize; 3]>,
+    /// Start of the particles of each cell in the sorted storage (and the end of the last cell)
+    cell_start: Vec<usize>,
+    /// Insertion position of each cell during the sort
+    cell_cursor: Vec<usize>,
+    /// Particle positions sorted by cell
+    sorted_positions: Vec<Vector3<R>>,
+    /// Position of each particle in the sorted storage
+    particle_slots: Vec<usize>,
 }
 
 /// Performs a neighborhood search like [`neighborhood_search_dense_grid_flat_filtered`] and additionally stores the squared distance of every neighbor
@@ -484,6 +500,7 @@ pub(crate) fn neighborhood_search_dense_grid_flat_filtered_with_squared_distance
     search_radius: R,
     neighborhood_list: &mut FlatNeighborhoodList,
     squared_distances: &mut Vec<R>,
+    buffers: &mut DenseGridBuffers<R>,
     store_indices: bool,
     enable_simd: bool,
     filter: impl Fn(usize) -> bool,
@@ -495,6 +512,7 @@ pub(crate) fn neighborhood_search_dense_grid_flat_filtered_with_squared_distance
             search_radius,
             neighborhood_list,
             squared_distances,
+            buffers,
             enable_simd,
             filter,
         )
@@ -505,6 +523,7 @@ pub(crate) fn neighborhood_search_dense_grid_flat_filtered_with_squared_distance
             search_radius,
             neighborhood_list,
             squared_distances,
+            buffers,
             enable_simd,
             filter,
         )
@@ -545,6 +564,7 @@ fn init_flat_neighborhood_search<I: Index, R: Real>(
 }
 
 /// Implementation of the dense cell grid neighborhood search, stores the indices and/or the squared distances of the neighbors
+#[allow(clippy::too_many_arguments)]
 fn neighborhood_search_dense_grid_flat_filtered_impl<
     I: Index,
     R: Real,
@@ -556,6 +576,7 @@ fn neighborhood_search_dense_grid_flat_filtered_impl<
     search_radius: R,
     neighborhood_list: &mut FlatNeighborhoodList,
     squared_distances: &mut Vec<R>,
+    buffers: &mut DenseGridBuffers<R>,
     enable_simd: bool,
     filter: impl Fn(usize) -> bool,
 ) {
@@ -586,6 +607,7 @@ fn neighborhood_search_dense_grid_flat_filtered_impl<
             search_radius_squared,
             neighborhood_list,
             squared_distances,
+            buffers,
             enable_simd,
             filter,
         );
@@ -752,6 +774,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
     search_radius_squared: R,
     neighborhood_list: &mut FlatNeighborhoodList,
     squared_distances: &mut Vec<R>,
+    buffers: &mut DenseGridBuffers<R>,
     enable_simd: bool,
     filter: impl Fn(usize) -> bool,
 ) {
@@ -759,12 +782,21 @@ fn collect_neighbors_dense_grid_flat_filtered<
     let flat_cell = |ijk: [usize; 3]| (ijk[0] * ny + ijk[1]) * nz + ijk[2];
 
     // Counting sort of the particles by their enclosing cell
-    let (particle_cells, cell_start, sorted_positions, particle_slots) = {
+    {
         profile!("sort particles into dense cell grid");
+        let DenseGridBuffers {
+            particle_cells,
+            cell_start,
+            cell_cursor,
+            sorted_positions,
+            particle_slots,
+        } = &mut *buffers;
 
-        let mut particle_cells = Vec::with_capacity(particle_positions.len());
+        particle_cells.clear();
+        particle_cells.reserve(particle_positions.len());
         // Number of particles per cell, shifted by one for the exclusive prefix sum
-        let mut cell_start = vec![0usize; n_cells + 1];
+        cell_start.clear();
+        cell_start.resize(n_cells + 1, 0);
         for particle in particle_positions {
             let cell = grid
                 .get_cell(grid.enclosing_cell(particle))
@@ -777,12 +809,17 @@ fn collect_neighbors_dense_grid_flat_filtered<
             cell_start[c + 1] += cell_start[c];
         }
 
-        let mut cell_cursor = cell_start[..n_cells].to_vec();
+        cell_cursor.clear();
+        cell_cursor.extend_from_slice(&cell_start[..n_cells]);
         // Padded by `SORTED_POSITIONS_PADDING` entries, so that the SIMD loop can load full vectors at the end
-        let mut sorted_positions =
-            vec![Vector3::zeros(); particle_positions.len() + SORTED_POSITIONS_PADDING];
-        // Position of each particle in the sorted storage
-        let mut particle_slots = vec![0usize; particle_positions.len()];
+        // (all other entries are overwritten below, so only the padding has to be reset)
+        let num_particles = particle_positions.len();
+        sorted_positions.resize(num_particles + SORTED_POSITIONS_PADDING, Vector3::zeros());
+        sorted_positions.truncate(num_particles + SORTED_POSITIONS_PADDING);
+        sorted_positions[num_particles..].fill(Vector3::zeros());
+        // Position of each particle in the sorted storage (every entry is overwritten below)
+        particle_slots.resize(num_particles, 0);
+        particle_slots.truncate(num_particles);
         for (particle_i, (particle, ijk)) in particle_positions
             .iter()
             .zip(particle_cells.iter())
@@ -793,16 +830,18 @@ fn collect_neighbors_dense_grid_flat_filtered<
             particle_slots[particle_i] = *cursor;
             *cursor += 1;
         }
-
-        (particle_cells, cell_start, sorted_positions, particle_slots)
-    };
+    }
+    let particle_cells = buffers.particle_cells.as_slice();
+    let cell_start = buffers.cell_start.as_slice();
+    let sorted_positions = buffers.sorted_positions.as_slice();
+    let particle_slots = buffers.particle_slots.as_slice();
 
     // SIMD implementations of the search that only stores the squared distances
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
     if !STORE_INDICES
         && STORE_DISTANCES
         && enable_simd
-        && let Some(sorted_positions) = try_cast_slice::<_, Vector3<f32>>(&sorted_positions)
+        && let Some(sorted_positions) = try_cast_slice::<_, Vector3<f32>>(sorted_positions)
         && let Some(particle_positions) = try_cast_slice::<_, Vector3<f32>>(particle_positions)
         && let Some(squared_distances) = try_cast_mut::<Vec<R>, Vec<f32>>(squared_distances)
         && let Some(&search_radius_squared) = try_cast_ref::<R, f32>(&search_radius_squared)
@@ -816,9 +855,9 @@ fn collect_neighbors_dense_grid_flat_filtered<
                 unsafe {
                     collect_squared_distances_dense_grid_neon(
                         [nx, ny, nz],
-                        &cell_start,
-                        &particle_cells,
-                        &particle_slots,
+                        cell_start,
+                        particle_cells,
+                        particle_slots,
                         sorted_positions,
                         particle_positions,
                         search_radius_squared,
@@ -932,7 +971,7 @@ fn collect_neighbors_dense_grid_flat_filtered<
 
             for_each_candidate_range(
                 [nx, ny, nz],
-                &cell_start,
+                cell_start,
                 particle_cells[particle_i],
                 particle_slots[particle_i],
                 |begin, end| collect_range(neighbors, squared_distances, &mut n, begin, end, pos_i),
@@ -1641,6 +1680,7 @@ mod tests {
             search_radius,
             &mut with_indices,
             &mut distances_with_indices,
+            &mut DenseGridBuffers::default(),
             true,
             simd,
             filter,
@@ -1655,6 +1695,7 @@ mod tests {
             search_radius,
             &mut without_indices,
             &mut distances_without_indices,
+            &mut DenseGridBuffers::default(),
             false,
             simd,
             filter,

@@ -40,7 +40,8 @@ use crate::kernel::{CubicSplineKernel, SymmetricKernel3d};
 use crate::marching_cubes::marching_cubes_lut::marching_cubes_triangulation_iter;
 use crate::mesh::{HexMesh3d, TriMesh3d};
 use crate::neighborhood_search::{
-    FlatNeighborhoodList, neighborhood_search_dense_grid_flat_filtered_with_squared_distances,
+    DenseGridBuffers, FlatNeighborhoodList,
+    neighborhood_search_dense_grid_flat_filtered_with_squared_distances,
     neighborhood_search_spatial_hashing_parallel,
 };
 use crate::topology::Direction;
@@ -121,7 +122,55 @@ pub(crate) struct Subdomains<I: Index> {
     // Flat subdomain coordinate indices (sorted)
     flat_subdomain_indices: Vec<I>,
     // Particles of each subdomain (including ghost particles)
-    per_subdomain_particles: Vec<Vec<usize>>,
+    per_subdomain_particles: FlatLists,
+}
+
+/// Lists of indices stored in one array
+///
+/// Avoids an allocation per list: thousands of medium-sized allocations are slow to free with the default heap
+/// of Windows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlatLists {
+    /// Start of each list in `data` and the end of the last list
+    offsets: Vec<usize>,
+    data: Vec<usize>,
+}
+
+impl FlatLists {
+    /// Builds the flat representation of the given lists
+    fn from_lists(lists: &[Vec<usize>]) -> Self {
+        let mut offsets = Vec::with_capacity(lists.len() + 1);
+        offsets.push(0);
+        let mut data = Vec::with_capacity(lists.iter().map(Vec::len).sum());
+        for list in lists {
+            data.extend_from_slice(list);
+            offsets.push(data.len());
+        }
+        Self { offsets, data }
+    }
+
+    /// Number of lists
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// Iterator over all lists
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[usize]> {
+        (0..self.len()).map(|i| &self[i])
+    }
+
+    /// Parallel iterator over all lists
+    pub(crate) fn par_iter(&self) -> impl IndexedParallelIterator<Item = &[usize]> {
+        (0..self.len()).into_par_iter().map(|i| &self[i])
+    }
+}
+
+impl std::ops::Index<usize> for FlatLists {
+    type Output = [usize];
+
+    fn index(&self, i: usize) -> &[usize] {
+        &self.data[self.offsets[i]..self.offsets[i + 1]]
+    }
 }
 
 impl<I: Index> Subdomains<I> {
@@ -525,12 +574,7 @@ fn decomposition_dense<
     };
 
     // All non-empty subdomains (sorted) and their position in this list
-    let (
-        flat_subdomain_indices,
-        subdomain_positions,
-        subdomain_counts,
-        mut per_subdomain_particles,
-    ) = {
+    let (flat_subdomain_indices, subdomain_positions, mut per_subdomain_particles) = {
         profile!("initializing flat subdomain data and index mapping");
 
         let mut non_empty = chunks
@@ -563,14 +607,19 @@ fn decomposition_dense<
             .iter()
             .map(|&subdomain| I::from_usize(subdomain).expect("subdomain index has to fit into I"))
             .collect::<Vec<_>>();
-        let per_subdomain_particles = subdomain_counts
-            .iter()
-            .map(|&count| Vec::with_capacity(count as usize))
-            .collect::<Vec<Vec<usize>>>();
+        // All particle lists are stored in one array
+        let mut offsets = Vec::with_capacity(subdomain_counts.len() + 1);
+        offsets.push(0);
+        for &count in subdomain_counts.iter() {
+            offsets.push(offsets.last().unwrap() + count as usize);
+        }
+        let per_subdomain_particles = FlatLists {
+            data: Vec::with_capacity(*offsets.last().unwrap()),
+            offsets,
+        };
         (
             flat_subdomain_indices,
             subdomain_positions,
-            subdomain_counts,
             per_subdomain_particles,
         )
     };
@@ -578,13 +627,10 @@ fn decomposition_dense<
     {
         profile!("copying particles to subdomains");
 
-        let outputs = per_subdomain_particles
-            .iter_mut()
-            .zip(subdomain_counts.iter())
-            .map(|(particles, &count)| {
-                UnsafeSlice::new(&mut particles.spare_capacity_mut()[..count as usize])
-            })
-            .collect::<Vec<_>>();
+        let offsets = &per_subdomain_particles.offsets;
+        let total = *offsets.last().unwrap();
+        let output =
+            UnsafeSlice::new(&mut per_subdomain_particles.data.spare_capacity_mut()[..total]);
 
         particles
             .par_chunks(chunk_size)
@@ -611,12 +657,14 @@ fn decomposition_dense<
                             range.subdomain == subdomain && range.next < range.end,
                             "classification of particles is not deterministic"
                         );
-                        let output = &outputs[subdomain_positions[subdomain] as usize];
-                        assert!(range.end as usize <= output.len());
+                        let position = subdomain_positions[subdomain] as usize;
+                        let list_start = offsets[position];
+                        assert!(list_start + range.end as usize <= offsets[position + 1]);
                         // SAFETY: The offset is in the write range of this chunk (checked above), which is
                         // in bounds and disjoint to the write ranges of all other chunks (consecutive
-                        // ranges of the particle list of the subdomain)
-                        unsafe { output.get_mut_unchecked(range.next as usize) }
+                        // ranges of the particle list of the subdomain, the lists of the subdomains are
+                        // consecutive ranges of the output)
+                        unsafe { output.get_mut_unchecked(list_start + range.next as usize) }
                             .write(particle_idx);
                         range.next += 1;
                     }
@@ -631,12 +679,10 @@ fn decomposition_dense<
     }
 
     // SAFETY: The ranges of all chunks cover the counted particles of each subdomain and were completely written (checked above)
-    for (particles, &count) in per_subdomain_particles
-        .iter_mut()
-        .zip(subdomain_counts.iter())
-    {
-        unsafe { particles.set_len(count as usize) };
-    }
+    unsafe {
+        let total = *per_subdomain_particles.offsets.last().unwrap();
+        per_subdomain_particles.data.set_len(total)
+    };
 
     Subdomains {
         flat_subdomain_indices,
@@ -788,7 +834,7 @@ fn decomposition_sparse<
 
     Subdomains {
         flat_subdomain_indices,
-        per_subdomain_particles,
+        per_subdomain_particles: FlatLists::from_lists(&per_subdomain_particles),
     }
 }
 
@@ -841,6 +887,8 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
         weighted_neighbor_counts: Vec<R>,
         /// Per particle flag whether the particle is in the interior of this subdomain (non-ghost particle)
         is_inside: Vec<bool>,
+        /// Buffers of the neighborhood search
+        neighborhood_search_buffers: DenseGridBuffers<R>,
     }
 
     let workspace_tls = ThreadLocal::<RefCell<DensityWorkspace<R>>>::new();
@@ -867,10 +915,11 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
                 particle_densities,
                 weighted_neighbor_counts,
                 is_inside,
+                neighborhood_search_buffers,
             } = &mut *workspace;
 
             let flat_subdomain_idx: I = flat_subdomain_idx;
-            let subdomain_particle_indices: &[usize] = subdomain_particle_indices.as_slice();
+            let subdomain_particle_indices: &[usize] = subdomain_particle_indices;
 
             // Collect all particle positions of this subdomain
             {
@@ -917,6 +966,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
                 parameters.compact_support_radius,
                 neighborhood_lists,
                 squared_distances,
+                neighborhood_search_buffers,
                 parameters.global_neighborhood_list,
                 enable_simd,
                 |i| is_inside[i],
@@ -989,6 +1039,48 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     }
 }
 
+/// Appends `offsets.last()` elements to `out`, which are written in parallel by `fill`
+///
+/// The elements `offsets[i]..offsets[i + 1]` (relative to the current end of `out`) are written by `fill(i, ..)`,
+/// which has to return the number of elements it wrote. Unlike `par_extend` with an unindexed iterator, this
+/// writes the elements directly to their final position without temporary vectors.
+fn par_extend_by_offsets<T: Send>(
+    out: &mut Vec<T>,
+    offsets: &[usize],
+    fill: impl Fn(usize, &mut [std::mem::MaybeUninit<T>]) -> usize + Sync,
+) {
+    let total = offsets.last().copied().unwrap_or(0);
+    out.reserve(total);
+    let len = out.len();
+
+    let mut chunks = Vec::with_capacity(offsets.len().saturating_sub(1));
+    let mut remaining = &mut out.spare_capacity_mut()[..total];
+    for range in offsets.windows(2) {
+        let (chunk, rest) = std::mem::take(&mut remaining).split_at_mut(range[1] - range[0]);
+        chunks.push(chunk);
+        remaining = rest;
+    }
+    chunks.into_par_iter().enumerate().for_each(|(i, chunk)| {
+        let written = fill(i, chunk);
+        // Required for soundness of `set_len` below: every element has to be initialized
+        assert_eq!(written, chunk.len(), "every element has to be written");
+    });
+
+    // SAFETY: The capacity was reserved above and all elements were initialized (checked above)
+    unsafe { out.set_len(len + total) };
+}
+
+/// Writes the items to the output and returns the number of written items, panics if there are more items than fit into the output
+fn write_all<T>(out: &mut [std::mem::MaybeUninit<T>], mut items: impl Iterator<Item = T>) -> usize {
+    let written = out
+        .iter_mut()
+        .zip(items.by_ref())
+        .map(|(slot, item)| slot.write(item))
+        .count();
+    assert!(items.next().is_none(), "more items than expected");
+    written
+}
+
 /// Values that can be written concurrently by multiple threads without locking
 ///
 /// Each subdomain only writes the values of the particles inside of it, so the writes of different subdomains
@@ -1043,14 +1135,167 @@ impl<R: Real> ConcurrentReals<R> {
     }
 }
 
-pub(crate) struct SurfacePatch<I: Index, R: Real> {
-    pub vertices: Vec<Vector3<R>>,
-    pub triangles: Vec<[usize; 3]>,
+/// The triangulation of a subdomain (borrowed from [`SurfacePatches`])
+pub(crate) struct SurfacePatch<'a, I: Index, R: Real> {
+    pub vertices: &'a [Vector3<R>],
+    pub triangles: &'a [[usize; 3]],
     pub vertex_inside_count: usize,
     pub triangle_inside_count: usize,
-    pub vertex_inside_flags: Vec<bool>,
-    pub triangle_inside_flags: Vec<bool>,
-    pub exterior_vertex_edge_indices: Vec<(I, EdgeIndex<I>)>,
+    pub vertex_inside_flags: &'a [bool],
+    pub triangle_inside_flags: &'a [bool],
+    pub exterior_vertex_edge_indices: &'a [(I, EdgeIndex<I>)],
+}
+
+/// Buffers for the triangulation of a subdomain, the arrays of [`SurfacePatch`]
+#[derive(Default)]
+struct PatchBuffers<I: Index, R: Real> {
+    vertices: Vec<Vector3<R>>,
+    triangles: Vec<[usize; 3]>,
+    vertex_inside_flags: Vec<bool>,
+    triangle_inside_flags: Vec<bool>,
+    exterior_vertex_edge_indices: Vec<(I, EdgeIndex<I>)>,
+}
+
+/// Append-only storage of slices in large chunks
+///
+/// Storing the arrays of all patches of a thread in a few large chunks instead of individual vectors avoids
+/// thousands of medium-sized allocations, which are slow to free with the default heap of Windows (about
+/// 100-300 ms per GB in blocks of 64 KiB, compared to about 1 ms on macOS).
+struct ChunkedStorage<T> {
+    chunks: Vec<Vec<T>>,
+}
+
+impl<T> Default for ChunkedStorage<T> {
+    fn default() -> Self {
+        Self { chunks: Vec::new() }
+    }
+}
+
+/// Location of a slice in a [`ChunkedStorage`]
+#[derive(Copy, Clone, Default)]
+struct ChunkedSlice {
+    chunk: u32,
+    start: usize,
+    len: usize,
+}
+
+impl<T: Copy> ChunkedStorage<T> {
+    /// Minimum size of a chunk in bytes (large enough to be allocated directly from the operating system)
+    const CHUNK_BYTES: usize = 2 << 20;
+
+    /// Appends a copy of the slice to the storage and returns its location
+    fn push(&mut self, data: &[T]) -> ChunkedSlice {
+        if data.is_empty() {
+            return ChunkedSlice::default();
+        }
+        let fits = self
+            .chunks
+            .last()
+            .is_some_and(|chunk| chunk.capacity() - chunk.len() >= data.len());
+        if !fits {
+            let capacity = (Self::CHUNK_BYTES / size_of::<T>().max(1)).max(data.len());
+            self.chunks.push(Vec::with_capacity(capacity));
+        }
+        let chunk = self.chunks.len() - 1;
+        let storage = &mut self.chunks[chunk];
+        let start = storage.len();
+        storage.extend_from_slice(data);
+        ChunkedSlice {
+            chunk: chunk as u32,
+            start,
+            len: data.len(),
+        }
+    }
+
+    fn get(&self, slice: ChunkedSlice) -> &[T] {
+        if slice.len == 0 {
+            return &[];
+        }
+        &self.chunks[slice.chunk as usize][slice.start..slice.start + slice.len]
+    }
+}
+
+/// Storage of the patches triangulated by one thread
+#[derive(Default)]
+struct PatchStorage<I: Index, R: Real> {
+    vertices: ChunkedStorage<Vector3<R>>,
+    triangles: ChunkedStorage<[usize; 3]>,
+    vertex_inside_flags: ChunkedStorage<bool>,
+    triangle_inside_flags: ChunkedStorage<bool>,
+    exterior_vertex_edge_indices: ChunkedStorage<(I, EdgeIndex<I>)>,
+}
+
+/// Location of a patch in the storage of the thread that triangulated it
+#[derive(Copy, Clone)]
+struct PatchLocation {
+    storage: usize,
+    vertices: ChunkedSlice,
+    triangles: ChunkedSlice,
+    vertex_inside_flags: ChunkedSlice,
+    triangle_inside_flags: ChunkedSlice,
+    exterior_vertex_edge_indices: ChunkedSlice,
+    vertex_inside_count: usize,
+    triangle_inside_count: usize,
+}
+
+impl<I: Index, R: Real> PatchStorage<I, R> {
+    /// Copies the patch from the buffers into the storage
+    fn push(
+        &mut self,
+        storage: usize,
+        buffers: &PatchBuffers<I, R>,
+        vertex_inside_count: usize,
+        triangle_inside_count: usize,
+    ) -> PatchLocation {
+        PatchLocation {
+            storage,
+            vertices: self.vertices.push(&buffers.vertices),
+            triangles: self.triangles.push(&buffers.triangles),
+            vertex_inside_flags: self.vertex_inside_flags.push(&buffers.vertex_inside_flags),
+            triangle_inside_flags: self
+                .triangle_inside_flags
+                .push(&buffers.triangle_inside_flags),
+            exterior_vertex_edge_indices: self
+                .exterior_vertex_edge_indices
+                .push(&buffers.exterior_vertex_edge_indices),
+            vertex_inside_count,
+            triangle_inside_count,
+        }
+    }
+}
+
+/// The triangulations of all subdomains, stored in large chunks per thread
+pub(crate) struct SurfacePatches<I: Index, R: Real> {
+    storages: Vec<PatchStorage<I, R>>,
+    /// Locations of the patches in the order of the subdomains
+    locations: Vec<PatchLocation>,
+}
+
+impl<I: Index, R: Real> SurfacePatches<I, R> {
+    /// Returns all patches in the order of the subdomains
+    pub(crate) fn patches(&self) -> Vec<SurfacePatch<'_, I, R>> {
+        self.locations
+            .iter()
+            .map(|location| {
+                let storage = &self.storages[location.storage];
+                SurfacePatch {
+                    vertices: storage.vertices.get(location.vertices),
+                    triangles: storage.triangles.get(location.triangles),
+                    vertex_inside_count: location.vertex_inside_count,
+                    triangle_inside_count: location.triangle_inside_count,
+                    vertex_inside_flags: storage
+                        .vertex_inside_flags
+                        .get(location.vertex_inside_flags),
+                    triangle_inside_flags: storage
+                        .triangle_inside_flags
+                        .get(location.triangle_inside_flags),
+                    exterior_vertex_edge_indices: storage
+                        .exterior_vertex_edge_indices
+                        .get(location.exterior_vertex_edge_indices),
+                }
+            })
+            .collect()
+    }
 }
 
 /// Returns the lower and upper subdomain grid vertex indices possibly influenced by the given particle (upper index is exclusive)
@@ -2281,6 +2526,14 @@ struct SubdomainWorkspace<I: Index, R: Real> {
     edge_to_vertex: Vec<u32>,
     /// Keeps track of the flattened edge indices that have been written to, for fast clearing
     edge_to_vertex_clearing: Vec<usize>,
+    /// Inside flags of the points of each row of the level-set grid as bits
+    row_bits: Vec<u128>,
+    /// Buffers for the triangulation of the current subdomain
+    patch_buffers: PatchBuffers<I, R>,
+    /// Storage of all patches triangulated with this workspace
+    patch_storage: PatchStorage<I, R>,
+    /// Index of `patch_storage` in [`SurfacePatches`]
+    storage_index: usize,
 }
 
 /// Returns a unique identifier for an edge of a subdomain that is used for the stitching
@@ -2389,12 +2642,16 @@ fn triangulate_subdomain<I: Index, R: Real>(
     subdomain_ijk: [I; 3],
     flat_subdomain_idx: I,
     sparse: bool,
-) -> SurfacePatch<I, R> {
+) -> PatchLocation {
     let SubdomainWorkspace {
         levelset_grid,
         index_cache,
         edge_to_vertex,
         edge_to_vertex_clearing,
+        row_bits,
+        patch_buffers,
+        patch_storage,
+        storage_index,
         ..
     } = workspace;
     let num_points = mc_grid
@@ -2403,16 +2660,21 @@ fn triangulate_subdomain<I: Index, R: Real>(
         .map(|n| n.to_usize().unwrap())
         .product::<usize>();
 
-    let mut vertices = Vec::new();
-    let mut triangles = Vec::new();
+    let PatchBuffers {
+        vertices,
+        triangles,
+        vertex_inside_flags,
+        triangle_inside_flags,
+        exterior_vertex_edge_indices,
+    } = patch_buffers;
+    vertices.clear();
+    triangles.clear();
+    vertex_inside_flags.clear();
+    triangle_inside_flags.clear();
+    exterior_vertex_edge_indices.clear();
 
     let mut vertex_inside_count = 0;
     let mut triangle_inside_count = 0;
-
-    let mut vertex_inside_flags = Vec::new();
-    let mut triangle_inside_flags = Vec::new();
-
-    let mut exterior_vertex_edge_indices = Vec::new();
 
     let total_edges = num_points * 3;
     if edge_to_vertex.len() < total_edges {
@@ -2577,14 +2839,12 @@ fn triangulate_subdomain<I: Index, R: Real>(
                 // Inside flags of the points of each row (along z) as bits: the cells with corners inside
                 // and outside of the surface are found with bit operations on four neighboring rows, and
                 // the inside flags of their corners are taken from the bits (instead of the level-set values)
-                let row_bits = levelset_grid[..num_points]
-                    .chunks_exact(pz)
-                    .map(|row| {
-                        row.iter().enumerate().fold(0_u128, |bits, (k, &v)| {
-                            bits | (((v > threshold) as u128) << k)
-                        })
+                row_bits.clear();
+                row_bits.extend(levelset_grid[..num_points].chunks_exact(pz).map(|row| {
+                    row.iter().enumerate().fold(0_u128, |bits, (k, &v)| {
+                        bits | (((v > threshold) as u128) << k)
                     })
-                    .collect::<Vec<_>>();
+                }));
                 debug_assert_eq!(row_bits.len(), px * py);
                 let cell_mask = (1_u128 << cz) - 1;
                 for i in 0..cx {
@@ -2651,15 +2911,12 @@ fn triangulate_subdomain<I: Index, R: Real>(
         }
     }
 
-    SurfacePatch {
-        vertices,
-        triangles,
+    patch_storage.push(
+        *storage_index,
+        patch_buffers,
         vertex_inside_count,
         triangle_inside_count,
-        vertex_inside_flags,
-        triangle_inside_flags,
-        exterior_vertex_edge_indices,
-    }
+    )
 }
 
 /// Evaluates the level-set function and triangulates it in every subdomain, returns the patches in subdomain order
@@ -2669,7 +2926,7 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
     global_particle_densities: &[R],
     subdomains: &Subdomains<I>,
     enable_simd: bool,
-) -> Vec<SurfacePatch<I, R>> {
+) -> SurfacePatches<I, R> {
     profile!(parent, "reconstruction");
 
     let squared_support = parameters.compact_support_radius * parameters.compact_support_radius;
@@ -2707,74 +2964,84 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
     info!("Starting reconstruction (level-set evaluation and local triangulation).");
 
     let workspace_tls = ThreadLocal::<RefCell<SubdomainWorkspace<I, R>>>::new();
+    // Each workspace stores the patches of its thread, the storages are numbered in the order of creation
+    let num_storages = std::sync::atomic::AtomicUsize::new(0);
 
-    let reconstruct_patch =
-        |flat_subdomain_idx: I, subdomain_particle_indices: &[usize], sparse: bool| {
-            let mut workspace = workspace_tls.get_or_default().borrow_mut();
-            let workspace = &mut *workspace;
+    let reconstruct_patch = |flat_subdomain_idx: I,
+                             subdomain_particle_indices: &[usize],
+                             sparse: bool| {
+        let mut workspace = workspace_tls
+            .get_or(|| {
+                RefCell::new(SubdomainWorkspace {
+                    storage_index: num_storages.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    ..Default::default()
+                })
+            })
+            .borrow_mut();
+        let workspace = &mut *workspace;
 
-            // Collect all particle positions and densities of this subdomain
-            gather_subdomain_data(
-                global_particles,
-                subdomain_particle_indices,
-                &mut workspace.subdomain_particles,
-            );
-            gather_subdomain_data(
-                global_particle_densities,
-                subdomain_particle_indices,
-                &mut workspace.subdomain_particle_densities,
-            );
+        // Collect all particle positions and densities of this subdomain
+        gather_subdomain_data(
+            global_particles,
+            subdomain_particle_indices,
+            &mut workspace.subdomain_particles,
+        );
+        gather_subdomain_data(
+            global_particle_densities,
+            subdomain_particle_indices,
+            &mut workspace.subdomain_particle_densities,
+        );
 
-            // Get the cell index and AABB of the subdomain
-            let subdomain_idx = parameters
-                .subdomain_grid
-                .try_unflatten_cell_index(flat_subdomain_idx)
-                .expect("Subdomain cell does not exist");
-            let subdomain_aabb = parameters.subdomain_grid.cell_aabb(&subdomain_idx);
+        // Get the cell index and AABB of the subdomain
+        let subdomain_idx = parameters
+            .subdomain_grid
+            .try_unflatten_cell_index(flat_subdomain_idx)
+            .expect("Subdomain cell does not exist");
+        let subdomain_aabb = parameters.subdomain_grid.cell_aabb(&subdomain_idx);
 
-            let mc_grid = UniformCartesianCubeGrid3d::new(
-                subdomain_aabb.min(),
-                &[parameters.subdomain_cubes; 3],
-                parameters.cube_size,
-            )
-            .unwrap();
+        let mc_grid = UniformCartesianCubeGrid3d::new(
+            subdomain_aabb.min(),
+            &[parameters.subdomain_cubes; 3],
+            parameters.cube_size,
+        )
+        .unwrap();
 
-            workspace.levelset_grid.fill(R::zero());
-            workspace
-                .levelset_grid
-                .resize(mc_total_points.to_usize().unwrap(), R::zero());
-            workspace.index_cache.clear();
+        workspace.levelset_grid.fill(R::zero());
+        workspace
+            .levelset_grid
+            .resize(mc_total_points.to_usize().unwrap(), R::zero());
+        workspace.index_cache.clear();
 
-            let levelset_params = DensityGridLoopParameters {
-                subdomain_mc_grid: &mc_grid,
-                subdomain_ijk: *subdomain_idx.index(),
-                global_mc_grid: &parameters.global_marching_cubes_grid,
-                cube_radius,
-                squared_support_with_margin,
-                particle_rest_mass: parameters.particle_rest_mass,
-            };
-            evaluate_subdomain_levelset(
-                &mut workspace.levelset_grid,
-                sparse.then_some(SparseCellCollection {
-                    index_cache: &mut workspace.index_cache,
-                    surface_threshold: parameters.surface_threshold,
-                }),
-                &workspace.subdomain_particles,
-                &workspace.subdomain_particle_densities,
-                &levelset_params,
-                &kernel,
-                enable_simd,
-            );
-
-            triangulate_subdomain(
-                parameters,
-                workspace,
-                &mc_grid,
-                *subdomain_idx.index(),
-                flat_subdomain_idx,
-                sparse,
-            )
+        let levelset_params = DensityGridLoopParameters {
+            subdomain_mc_grid: &mc_grid,
+            subdomain_ijk: *subdomain_idx.index(),
+            global_mc_grid: &parameters.global_marching_cubes_grid,
+            cube_radius,
+            squared_support_with_margin,
+            particle_rest_mass: parameters.particle_rest_mass,
         };
+        evaluate_subdomain_levelset(
+            &mut workspace.levelset_grid,
+            sparse.then_some(SparseCellCollection {
+                index_cache: &mut workspace.index_cache,
+                surface_threshold: parameters.surface_threshold,
+            }),
+            &workspace.subdomain_particles,
+            &workspace.subdomain_particle_densities,
+            &levelset_params,
+            &kernel,
+            enable_simd,
+        );
+
+        triangulate_subdomain(
+            parameters,
+            workspace,
+            &mc_grid,
+            *subdomain_idx.index(),
+            flat_subdomain_idx,
+            sparse,
+        )
+    };
 
     // The patches are reconstructed in the processing order and then returned in the order of the subdomains
     let processing_order = subdomains.processing_order();
@@ -2800,22 +3067,34 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
         })
         .collect_into_vec(&mut patches_in_processing_order);
 
-    let mut surface_patches = (0..processing_order.len())
+    let mut locations = vec![None; processing_order.len()];
+    for (&i, location) in processing_order.iter().zip(patches_in_processing_order) {
+        locations[i] = Some(location);
+    }
+    let locations = locations
+        .into_iter()
+        .map(|location| location.expect("every subdomain has a patch"))
+        .collect();
+
+    let mut storages = (0..num_storages.into_inner())
         .map(|_| None)
         .collect::<Vec<_>>();
-    for (&i, patch) in processing_order.iter().zip(patches_in_processing_order) {
-        surface_patches[i] = Some(patch);
+    for workspace in workspace_tls {
+        let workspace = workspace.into_inner();
+        storages[workspace.storage_index] = Some(workspace.patch_storage);
     }
-    surface_patches
-        .into_iter()
-        .map(|patch| patch.expect("every subdomain has a patch"))
-        .collect()
+    SurfacePatches {
+        storages: storages
+            .into_iter()
+            .map(|storage| storage.expect("every workspace has a storage"))
+            .collect(),
+        locations,
+    }
 }
 
-pub(crate) fn stitching<I: Index, R: Real>(
-    surface_patches: Vec<SurfacePatch<I, R>>,
-) -> TriMesh3d<R> {
+pub(crate) fn stitching<I: Index, R: Real>(patch_storage: SurfacePatches<I, R>) -> TriMesh3d<R> {
     profile!("stitching");
+    let surface_patches = patch_storage.patches();
     info!("Starting stitching of subdomain meshes to global mesh.");
 
     // Calculate offsets of interior vertices and triangles
@@ -2851,9 +3130,16 @@ pub(crate) fn stitching<I: Index, R: Real>(
     let mut vertices = Vec::with_capacity(total_interior_vert_count + max_exterior_vert_count);
     let mut triangles = Vec::with_capacity(total_interior_tri_count + exterior_tri_count);
 
-    // Mapping from local vertex indices of each patch to global vertex indices
-    let mut local_to_global_vertex_mappings: Vec<Vec<usize>> =
-        Vec::with_capacity(surface_patches.len());
+    // Mapping from local vertex indices of each patch to global vertex indices (the mappings of all patches
+    // are stored in one array, the mapping of patch `i` starts at `mapping_offsets[i]`)
+    let mapping_offsets = std::iter::once(0)
+        .chain(surface_patches.iter().scan(0, |offset, patch| {
+            *offset += patch.vertices.len();
+            Some(*offset)
+        }))
+        .collect::<Vec<_>>();
+    let mut local_to_global_vertex_mappings = vec![0; *mapping_offsets.last().unwrap()];
+    let mapping_of_patch = |i: usize| mapping_offsets[i]..mapping_offsets[i + 1];
 
     {
         profile!("copy interior verts/tris");
@@ -2862,7 +3148,9 @@ pub(crate) fn stitching<I: Index, R: Real>(
         // patches. This avoids initializing the large output buffers twice.
         let mut vertex_chunks = Vec::with_capacity(surface_patches.len());
         let mut triangle_chunks = Vec::with_capacity(surface_patches.len());
+        let mut mapping_chunks = Vec::with_capacity(surface_patches.len());
         {
+            let mut remaining_mappings = local_to_global_vertex_mappings.as_mut_slice();
             let mut remaining_vertices =
                 &mut vertices.spare_capacity_mut()[..total_interior_vert_count];
             let mut remaining_triangles =
@@ -2877,6 +3165,11 @@ pub(crate) fn stitching<I: Index, R: Real>(
                     .split_at_mut(patch.triangle_inside_count);
                 triangle_chunks.push(chunk);
                 remaining_triangles = rest;
+
+                let (chunk, rest) =
+                    std::mem::take(&mut remaining_mappings).split_at_mut(patch.vertices.len());
+                mapping_chunks.push(chunk);
+                remaining_mappings = rest;
             }
         }
 
@@ -2886,10 +3179,13 @@ pub(crate) fn stitching<I: Index, R: Real>(
             .zip(vert_and_tri_offsets.par_iter())
             .zip(vertex_chunks.into_par_iter())
             .zip(triangle_chunks.into_par_iter())
-            .map(
-                |(((patch, &(global_vertex_offset, _)), out_verts), out_tris)| {
+            .zip(mapping_chunks.into_par_iter())
+            .for_each(
+                |(
+                    (((patch, &(global_vertex_offset, _)), out_verts), out_tris),
+                    local_to_global_vertex_mapping,
+                )| {
                     // Entries of exterior vertices are filled in during deduplication below
-                    let mut local_to_global_vertex_mapping = vec![0; patch.vertices.len()];
 
                     // Copy all interior vertices into global storage
                     let mut verts_written = 0;
@@ -2927,11 +3223,8 @@ pub(crate) fn stitching<I: Index, R: Real>(
                     // Required for soundness of `set_len` below: every slot has to be initialized
                     assert_eq!(verts_written, out_verts.len());
                     assert_eq!(tris_written, out_tris.len());
-
-                    local_to_global_vertex_mapping
                 },
-            )
-            .collect_into_vec(&mut local_to_global_vertex_mappings);
+            );
 
         // SAFETY: The capacity was reserved above and all interior slots were initialized by the
         // patches (the chunks cover the full interior range and the asserts above ensure that each
@@ -2959,32 +3252,37 @@ pub(crate) fn stitching<I: Index, R: Real>(
         let occurrence_count = *occurrence_offsets.last().unwrap();
 
         // Local vertex index of each occurrence
-        let mut occurrence_local_vertex = Vec::with_capacity(occurrence_count);
-        occurrence_local_vertex.par_extend(surface_patches.par_iter().flat_map_iter(|patch| {
-            patch
-                .vertex_inside_flags
-                .iter()
-                .enumerate()
-                .filter_map(|(i, is_interior)| (!is_interior).then_some(i))
-        }));
+        let mut occurrence_local_vertex = Vec::new();
+        par_extend_by_offsets(
+            &mut occurrence_local_vertex,
+            &occurrence_offsets,
+            |patch_idx, out| {
+                let exterior_vertices = surface_patches[patch_idx]
+                    .vertex_inside_flags
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, is_interior)| (!is_interior).then_some(i));
+                write_all(out, exterior_vertices)
+            },
+        );
 
         // Sort the occurrences by their edge (and by their position for occurrences of the same edge)
-        let mut sorted_occurrences = Vec::with_capacity(occurrence_count);
-        sorted_occurrences.par_extend(
-            surface_patches
-                .par_iter()
-                .zip(occurrence_offsets.par_iter())
-                .flat_map_iter(|(patch, &offset)| {
-                    // For each exterior vertex there is a corresponding globalized edge index
-                    patch
-                        .exterior_vertex_edge_indices
-                        .iter()
-                        .copied()
-                        .enumerate()
-                        .map(move |(k, edge_index)| (edge_index, offset + k))
-                }),
+        let mut sorted_occurrences = Vec::new();
+        par_extend_by_offsets(
+            &mut sorted_occurrences,
+            &occurrence_offsets,
+            |patch_idx, out| {
+                let offset = occurrence_offsets[patch_idx];
+                // For each exterior vertex there is a corresponding globalized edge index
+                let occurrences = surface_patches[patch_idx]
+                    .exterior_vertex_edge_indices
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(move |(k, edge_index)| (edge_index, offset + k));
+                write_all(out, occurrences)
+            },
         );
-        assert_eq!(sorted_occurrences.len(), occurrence_count);
         sorted_occurrences.par_sort_unstable();
 
         // First occurrence of the edge of each occurrence
@@ -3001,7 +3299,8 @@ pub(crate) fn stitching<I: Index, R: Real>(
         // Assign global indices in visiting order (first occurrences always precede the others)
         let mut occurrence_global_index = vec![0; occurrence_count];
         for (patch_idx, patch) in surface_patches.iter().enumerate() {
-            let local_to_global_vertex_mapping = &mut local_to_global_vertex_mappings[patch_idx];
+            let local_to_global_vertex_mapping =
+                &mut local_to_global_vertex_mappings[mapping_of_patch(patch_idx)];
             for occurrence in occurrence_offsets[patch_idx]..occurrence_offsets[patch_idx + 1] {
                 let local_vertex = occurrence_local_vertex[occurrence];
                 let first = first_occurrence[occurrence];
@@ -3021,21 +3320,33 @@ pub(crate) fn stitching<I: Index, R: Real>(
     {
         profile!("copy exterior tris");
 
-        // Insert exterior triangles (the parallel extend preserves the patch order)
-        triangles.par_extend(
-            surface_patches
-                .par_iter()
-                .zip(local_to_global_vertex_mappings.par_iter())
-                .flat_map_iter(|(patch, local_to_global_vertex_mapping)| {
-                    patch
-                        .triangles
-                        .iter()
-                        .zip(patch.triangle_inside_flags.iter())
-                        // Skip all interior triangles
-                        .filter_map(|(tri, is_interior)| (!is_interior).then_some(tri))
-                        .map(|tri| tri.map(|local_vert| local_to_global_vertex_mapping[local_vert]))
-                }),
-        );
+        // Insert the exterior triangles in patch order
+        let exterior_tri_offsets = std::iter::once(0)
+            .chain(surface_patches.iter().scan(0, |offset, patch| {
+                *offset += patch.triangles.len() - patch.triangle_inside_count;
+                Some(*offset)
+            }))
+            .collect::<Vec<_>>();
+        par_extend_by_offsets(&mut triangles, &exterior_tri_offsets, |patch_idx, out| {
+            let patch = &surface_patches[patch_idx];
+            let local_to_global_vertex_mapping =
+                &local_to_global_vertex_mappings[mapping_of_patch(patch_idx)];
+            let exterior_triangles = patch
+                .triangles
+                .iter()
+                .zip(patch.triangle_inside_flags.iter())
+                // Skip all interior triangles
+                .filter_map(|(tri, is_interior)| (!is_interior).then_some(tri))
+                .map(|tri| tri.map(|local_vert| local_to_global_vertex_mapping[local_vert]));
+            write_all(out, exterior_triangles)
+        });
+    }
+
+    drop(surface_patches);
+    {
+        profile!("free surface patches");
+        // The storages consist of large allocations, which are freed faster in parallel on Windows
+        patch_storage.storages.into_par_iter().for_each(drop);
     }
 
     TriMesh3d {
@@ -3252,7 +3563,7 @@ pub(crate) mod debug {
 
         /*
         info!("Printing subdomain particle counts:");
-        for subdomain in subdomains.per_subdomain_particles {
+        for subdomain in subdomains.per_subdomain_particles.iter() {
             info!("{}", subdomain.lock().len());
         }
         */
@@ -3416,7 +3727,7 @@ pub(crate) mod debug {
                 profile!("inner subdomain_tasks", parent = parent);
 
                 let flat_subdomain_idx: I = flat_subdomain_idx;
-                let subdomain_particle_indices: &[usize] = subdomain_particle_indices.as_slice();
+                let subdomain_particle_indices: &[usize] = subdomain_particle_indices;
 
                 // Collect all particle positions of this subdomain
                 let subdomain_particles = subdomain_particle_indices
@@ -3522,7 +3833,7 @@ mod tests {
                 sparse
                     .per_subdomain_particles
                     .iter()
-                    .map(Vec::len)
+                    .map(<[usize]>::len)
                     .sum::<usize>()
                     > 2 * particles.len(),
                 "test should cover ghost particles"
@@ -3604,6 +3915,7 @@ mod tests {
 
             // All occurrences of exterior vertices sorted by their globalized edge
             let mut occurrences = patches
+                .patches()
                 .iter()
                 .flat_map(|patch| {
                     patch
