@@ -4,10 +4,14 @@ The following changes are present in the `main` branch of the repository and are
 
 ### Performance
 
- - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 1.50 s instead of 1.83 s on an Apple M5 Pro (−18%) and 3.96 s instead of 4.30 s on an AMD Ryzen 9 5950X (−8%). The plain reconstruction takes 0.94 s instead of 1.26 s (−26%) and 1.83 s instead of 2.28 s (−20%)
+ - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 1.45 s instead of 1.84 s on an Apple M5 Pro (−21%) and 3.26 s instead of 3.93 s on an AMD Ryzen 9 5950X (−17%). The plain reconstruction takes 0.69 s instead of 1.06 s (−35%) and 1.35 s instead of 2.02 s (−33%)
  - Lib: Faster level-set evaluation of dense subdomains with NEON and AVX2: a branch-free form of the cubic spline kernel with fused multiply-adds makes per-row lane masks unnecessary (35% less time on aarch64, 33% less on x86)
  - Lib: Faster marching cubes triangulation of dense subdomains: the cells that cross the surface are found with bit masks of the inside flags of each row of grid points (about a third less time, unchanged output)
  - Lib: Faster writing of legacy VTK files with byte-identical output: `write_vtk` encodes blocks of the file in parallel while the previous block is written, and the new `write_mesh_vtk` (used by the CLI) encodes meshes directly instead of converting them to `vtkio` types first. The plain canyon mesh is written in 64 ms instead of 132 ms on an Apple M5 Pro (205 ms instead of 313 ms on an AMD Ryzen 9 5950X) with 1 GB less peak memory
+ - Lib: The subdomain reconstruction reuses memory instead of allocating it per subdomain: the triangulations are written into per-thread chunks of 2 MiB, the neighborhood search and the triangulation reuse their buffers, the particle lists of the subdomains are stored in one flat array, and the stitching writes the vertices and triangles directly to their final positions. The stitching takes 21% less time on an AMD Ryzen 9 5950X and the peak memory of the plain canyon reconstruction is 0.1 GB lower on an Apple M5 Pro
+ - Lib: The subdomains write their particle densities with relaxed atomic stores instead of behind a mutex, which became contended once the neighborhood search got faster (74% less time for these writes on an AMD Ryzen 9 5950X)
+ - Lib: The small lookup tables of the NEON and AVX2 level-set loops occupy their own cache lines. As ordinary heap allocations they could share cache lines with data written by other threads (false sharing), which made the loop up to 15% slower depending on the heap layout. The NEON loop takes 12% less time on an Apple M5 Pro, the AVX2 loop is no longer slower in some runs
+ - Lib: `par_vertex_normals` no longer collects all triangle normals into a temporary vector (11% less time on an AMD Ryzen 9 5950X, unchanged on an Apple M5 Pro)
 
 ### Changed results and behavior
 
