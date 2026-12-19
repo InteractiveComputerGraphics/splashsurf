@@ -32,7 +32,7 @@ use num_traits::{FromPrimitive, NumCast};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use thread_local::ThreadLocal;
 
 use crate::density_map::sequential_compute_particle_densities_from_squared_distances_filtered;
@@ -812,12 +812,13 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     info!("Starting computation of global density vector.");
 
     let compute_weighted_neighbor_counts = parameters.weighted_neighbor_counts;
-    let global_particle_densities = Mutex::new(vec![R::zero(); global_particles.len()]);
-    let global_weighted_neighbor_counts = Mutex::new(if compute_weighted_neighbor_counts {
-        vec![R::zero(); global_particles.len()]
-    } else {
-        Vec::new()
-    });
+    let global_particle_densities = ConcurrentReals::<R>::zeroed(global_particles.len());
+    let global_weighted_neighbor_counts =
+        ConcurrentReals::<R>::zeroed(if compute_weighted_neighbor_counts {
+            global_particles.len()
+        } else {
+            0
+        });
     // Only allocated if requested (one empty `Vec` per particle is already 24 bytes per particle)
     let global_neighbors = Mutex::new(if parameters.global_neighborhood_list {
         vec![Vec::new(); global_particles.len()]
@@ -934,18 +935,15 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
             // Write particle densities into global storage
             {
                 profile!("update global density values");
-                // Lock global vectors while this subdomain writes into them
                 // Writes the values of particles inside the subdomain into the global storage (ghost particles have wrong values)
-                let write_inside_values = |global_values: &Mutex<Vec<R>>, values: &[R]| {
-                    // Lock global vector while this subdomain writes into it
-                    let mut global_values = global_values.lock();
+                let write_inside_values = |global_values: &ConcurrentReals<R>, values: &[R]| {
                     is_inside
                         .iter()
                         .copied()
                         .zip(subdomain_particle_indices.iter().copied().zip(values))
                         .filter(|(is_inside, _)| *is_inside)
                         .for_each(|(_, (particle_idx, &value))| {
-                            global_values[particle_idx] = value
+                            global_values.store(particle_idx, value)
                         });
                 };
 
@@ -982,12 +980,66 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
         });
 
     GlobalDensitiesAndNeighbors {
-        densities: global_particle_densities.into_inner(),
+        densities: global_particle_densities.into_vec(),
         weighted_neighbor_counts: compute_weighted_neighbor_counts
-            .then(|| global_weighted_neighbor_counts.into_inner()),
+            .then(|| global_weighted_neighbor_counts.into_vec()),
         neighbors: parameters
             .global_neighborhood_list
             .then(|| global_neighbors.into_inner()),
+    }
+}
+
+/// Values that can be written concurrently by multiple threads without locking
+///
+/// Each subdomain only writes the values of the particles inside of it, so the writes of different subdomains
+/// are disjoint. Relaxed atomic stores are used anyway, so the storage stays sound even if they were not.
+struct ConcurrentReals<R: Real> {
+    bits: ConcurrentBits,
+    _marker: std::marker::PhantomData<R>,
+}
+
+/// The bits of the values of [`ConcurrentReals`] (depending on the size of the value type)
+enum ConcurrentBits {
+    U32(Vec<AtomicU32>),
+    U64(Vec<AtomicU64>),
+}
+
+impl<R: Real> ConcurrentReals<R> {
+    /// Allocates `n` values that are zero
+    fn zeroed(n: usize) -> Self {
+        assert_eq!(R::zero().to_f64(), Some(0.0));
+        let bits = match size_of::<R>() {
+            4 => ConcurrentBits::U32((0..n).map(|_| AtomicU32::new(0)).collect()),
+            8 => ConcurrentBits::U64((0..n).map(|_| AtomicU64::new(0)).collect()),
+            size => panic!("unsupported size of real type: {size} bytes"),
+        };
+        Self {
+            bits,
+            _marker: Default::default(),
+        }
+    }
+
+    /// Stores the value at the given index
+    #[inline(always)]
+    fn store(&self, i: usize, value: R) {
+        match &self.bits {
+            ConcurrentBits::U32(bits) => bits[i].store(bytemuck::cast(value), Ordering::Relaxed),
+            ConcurrentBits::U64(bits) => bits[i].store(bytemuck::cast(value), Ordering::Relaxed),
+        }
+    }
+
+    /// Returns the stored values
+    fn into_vec(self) -> Vec<R> {
+        match self.bits {
+            ConcurrentBits::U32(bits) => bits
+                .into_iter()
+                .map(|b| bytemuck::cast(b.into_inner()))
+                .collect(),
+            ConcurrentBits::U64(bits) => bits
+                .into_iter()
+                .map(|b| bytemuck::cast(b.into_inner()))
+                .collect(),
+        }
     }
 }
 
