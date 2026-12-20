@@ -2,6 +2,17 @@ import pysplashsurf
 import numpy as np
 import bpy
 
+def get_selected_entry(context):
+    """Get the entry of the registered object of the active object (the input or its surface)."""
+    obj = context.active_object
+    if not obj:
+        return None
+    
+    for entry in context.scene.splashsurf_studio.data_objs:
+        if entry.data_pointer == obj or entry.surface_pointer == obj:
+            return entry
+    return None
+
 def get_selected_data_object(context):
     """Get the currently selected object in the scene that is registered with splashsurf_studio."""
     obj = context.active_object
@@ -165,6 +176,37 @@ def set_custom_normals(mesh, normals):
         mesh.attributes.remove(mesh.attributes["custom_normal"])
         mesh.normals_split_custom_set_from_vertices(normals)
 
+def find_copy_transforms_constraint(entry):
+    """The Copy Transforms constraint of the surface of a registered object that targets its input (or None)"""
+    surface = entry.surface_pointer
+    if surface is None:
+        return None
+    for constraint in surface.constraints:
+        if constraint.type == 'COPY_TRANSFORMS' and constraint.target == entry.data_pointer:
+            return constraint
+    return None
+
+def add_copy_transforms_constraint(entry):
+    """Constrains the surface to the transform of the input
+
+    The surface's own transform is applied on top, in the local coordinates of the input (like for a child of the
+    input). The surfaces created by the add-on have the identity transform, so by default they get exactly the
+    transform of the input.
+    """
+    constraint = entry.surface_pointer.constraints.new(type='COPY_TRANSFORMS')
+    constraint.target = entry.data_pointer
+    constraint.mix_mode = 'BEFORE_FULL'
+    return constraint
+
+def set_match_transforms(entry, value):
+    """Adds or removes the Copy Transforms constraint of the surface of a registered object"""
+    entry.match_transforms_value = value
+    constraint = find_copy_transforms_constraint(entry)
+    if value and constraint is None and entry.surface_pointer is not None:
+        add_copy_transforms_constraint(entry)
+    elif not value and constraint is not None:
+        entry.surface_pointer.constraints.remove(constraint)
+
 def create_empty_surface_object(scene, cloud, entry):
     collection = cloud.users_collection[0]
     
@@ -174,10 +216,8 @@ def create_empty_surface_object(scene, cloud, entry):
     
     entry.surface_pointer = surface
 
-    # Add Copy Transforms constraint
-    if scene.splashsurf_studio.match_transforms:
-        constraint = surface.constraints.new(type='COPY_TRANSFORMS')
-        constraint.target = entry.data_pointer
+    if entry.match_transforms_value:
+        add_copy_transforms_constraint(entry)
     
     return surface
 

@@ -281,7 +281,7 @@ def surface_stats(obj):
         "materials": [mat.name if mat else None for mat in mesh.materials],
         "material_slots": [[s.link, s.material.name if s.material else None] for s in obj.material_slots],
         "matrix_world": _round(np.array(obj.matrix_world), 4),
-        "constraints": [[con.type, con.target.name if getattr(con, "target", None) else None] for con in obj.constraints],
+        "constraints": [[con.type, con.target.name if getattr(con, "target", None) else None, getattr(con, "mix_mode", None)] for con in obj.constraints],
     }
     if n and m and (loop_totals == 3).all():
         tris = pos[corner_verts.reshape(-1, 3)].astype(np.float64)

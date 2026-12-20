@@ -1,7 +1,7 @@
 # pyright: reportInvalidTypeForm=false
 import bpy
 
-from .handlers import property_callback, update_callback, update_copy_transforms_constraints
+from .handlers import property_callback, update_callback, get_entry_match_transforms, set_entry_match_transforms, get_all_match_transforms, set_all_match_transforms
 
 class SPSF_Error_Message_Properties(bpy.types.PropertyGroup):
     obj: bpy.props.StringProperty(
@@ -46,7 +46,20 @@ class SPSF_Data_Obj_Properties(bpy.types.PropertyGroup):
         description="Pointer to the generated surface object",
         type=bpy.types.Object
     )
-    
+
+    match_transforms: bpy.props.BoolProperty(
+        name="Match Transforms",
+        description="Constrain the transform of the reconstructed surface to the transform of the input data object. The surface's own transform is applied on top, relative to the input (like for a child of the input)",
+        get=get_entry_match_transforms,
+        set=set_entry_match_transforms,
+    )
+
+    # Stored setting for surfaces that are (re)created; for an existing surface its constraint is the actual state
+    match_transforms_value: bpy.props.BoolProperty(
+        default=True,
+        options={'HIDDEN'},
+    )
+
 class SPSF_Frame_Properties(bpy.types.PropertyGroup):
     frame: bpy.props.IntProperty(
         name="Frame",
@@ -120,11 +133,17 @@ class SPSF_Scene_Properties(bpy.types.PropertyGroup):
         default=True
     )
     
+    # Setting of version 1.1.0, only used to read older files (see `migrate_match_transforms`)
     match_transforms: bpy.props.BoolProperty(
-        name="Match Transforms",
-        description="Add constraints to match the transform of each reconstructed surface mesh to the transform of its input data object",
         default=True,
-        update=update_copy_transforms_constraints,
+        options={'HIDDEN'},
+    )
+    
+    match_all_transforms: bpy.props.BoolProperty(
+        name="Match Transforms of All",
+        description="Match the transform of the reconstructed surface to the transform of its input data object for all registered objects (on if it is on for all of them)",
+        get=get_all_match_transforms,
+        set=set_all_match_transforms,
     )
 
 class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
