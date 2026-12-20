@@ -1,7 +1,7 @@
 import bpy
 from bpy.app.handlers import persistent
 
-from .utils import get_selected_data_object
+from .utils import get_selected_data_object, find_copy_transforms_constraint, set_match_transforms
 from .updater import update_entries, update_reconstruction, cached_meshes
 
 def generate_mesh(scene):
@@ -89,27 +89,28 @@ def update_callback(_, context):
     property_callback(get_selected_data_object(context).viewport_reconstruction_properties, context)
     property_callback(get_selected_data_object(context).render_reconstruction_properties, context)
     
-def update_copy_transforms_constraints(self, context):
-    if self.match_transforms:
-        # Add constraint to all data objects
-        for entry in context.scene.splashsurf_studio.data_objs:
-            if entry.surface_pointer is not None:
-                # Check if constraint already exists
-                exists = False
-                for constraint in entry.surface_pointer.constraints:
-                    if constraint.type == 'COPY_TRANSFORMS' and constraint.target == entry.data_pointer:
-                        exists = True
-                        break
-                
-                if not exists:
-                    constraint = entry.surface_pointer.constraints.new(type='COPY_TRANSFORMS')
-                    constraint.target = entry.data_pointer     
-    else:
-        # Remove constraints from all data objects
-        for entry in context.scene.splashsurf_studio.data_objs:
-            if entry.surface_pointer is not None:
-                for constraint in entry.surface_pointer.constraints:
-                    if constraint.type == 'COPY_TRANSFORMS' and constraint.target == entry.data_pointer:
-                        entry.surface_pointer.constraints.remove(constraint)
-                        break
-                    
+def get_entry_match_transforms(self):
+    # The constraint of an existing surface is the actual state (it can also be added or removed by hand)
+    if self.surface_pointer is not None:
+        return find_copy_transforms_constraint(self) is not None
+    return self.match_transforms_value
+
+def set_entry_match_transforms(self, value):
+    set_match_transforms(self, value)
+
+@persistent
+def migrate_match_transforms(_):
+    """Moves the setting of files from version 1.1.0, which was the same for all objects, to the objects"""
+    for scene in bpy.data.scenes:
+        props = scene.splashsurf_studio
+        if scene.library is None and not props.match_transforms:
+            for entry in props.data_objs:
+                entry.match_transforms_value = False
+            props.match_transforms = True
+
+def get_all_match_transforms(self):
+    return all(entry.match_transforms for entry in self.data_objs)
+
+def set_all_match_transforms(self, value):
+    for entry in self.data_objs:
+        set_match_transforms(entry, value)

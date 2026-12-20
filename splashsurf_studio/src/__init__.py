@@ -1,5 +1,5 @@
 import bpy
-from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers
+from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms
 from .properties import *
 from .operators import *
 from .panels import *
@@ -53,6 +53,7 @@ def register():
     bpy.types.Mesh.cached = bpy.props.BoolProperty(default=False)
     
     bpy.app.handlers.load_post.append(ensure_frame_change_handlers)
+    bpy.app.handlers.load_post.append(migrate_match_transforms)
 
     # Run once to ensure handlers are added when script is reloaded
     ensure_frame_change_handlers(None)
@@ -62,6 +63,7 @@ def unregister():
         bpy.utils.unregister_class(cls)
     
     bpy.app.handlers.load_post.remove(ensure_frame_change_handlers)
+    bpy.app.handlers.load_post.remove(migrate_match_transforms)
     
     if generate_mesh in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.remove(generate_mesh)

@@ -1,7 +1,7 @@
 import bpy
 import importlib
 
-from .utils import get_selected_data_object, reconstruction_properties_panel, draw_attribute_list
+from .utils import get_selected_data_object, get_selected_entry, reconstruction_properties_panel, draw_attribute_list
 
 class SPSF_Panel:
     bl_space_type = 'VIEW_3D'
@@ -18,6 +18,8 @@ class SPSF_UL_Data_Object_List(bpy.types.UIList):
         row = layout.row()
         row.prop(item, "generate", text="")
         row.label(text=item.data_pointer.name)
+        # Without emboss, a toggle looks the same on and off: the icon shows the state
+        row.prop(item, "match_transforms", text="", icon='LINKED' if item.match_transforms else 'UNLINKED', emboss=False)
 
 class SPSF_UL_Error_List(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
@@ -65,7 +67,10 @@ class SPSF_Selection_Panel(SPSF_Panel, bpy.types.Panel):
         layout.operator("splashsurf_studio.activate")
         layout.operator("splashsurf_studio.deactivate")
         
-        layout.prop(context.scene.splashsurf_studio, "match_transforms")
+        layout.prop(context.scene.splashsurf_studio, "match_all_transforms")
+        entry = get_selected_entry(context)
+        if entry is not None:
+            layout.prop(entry, "match_transforms", text=f"Match Transforms of '{entry.data_pointer.name}'")
         
 class SPSF_Viewport_Settings_Panel(SPSF_Panel, bpy.types.Panel):
     bl_label = "Viewport Settings"

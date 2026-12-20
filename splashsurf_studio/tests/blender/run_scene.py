@@ -167,7 +167,7 @@ def check_surface_basics(name, s, materials, target=None):
     REC.check(f"{name}: no degenerate faces", s.get("degenerate_faces", 1) == 0, s.get("degenerate_faces"))
     REC.check(f"{name}: positive volume (outward normals)", s.get("volume", 0) > 0, s.get("volume"))
     REC.check(f"{name}: materials {materials}", s["materials"] == materials, s["materials"])
-    REC.check(f"{name}: Copy Transforms constraint", s["constraints"] == [["COPY_TRANSFORMS", target]], s["constraints"])
+    REC.check(f"{name}: Copy Transforms constraint", s["constraints"] == match_constraint(target), s["constraints"])
     return True
 
 
@@ -205,13 +205,31 @@ def check_surface_follows_input(name, entry, tolerance):
     REC.check(f"{name}: surface bounding box matches evaluated particles", error < tolerance, f"max deviation {error:.4f}")
 
 
-def check_world(label, entry, expected=None):
-    """With "Match Transforms" the surface has the transform of the input and covers the particles in world space"""
+def match_constraint(target):
+    """Constraints of a surface with "Match Transforms": a Copy Transforms constraint that composes like a parent"""
+    return [["COPY_TRANSFORMS", target, "BEFORE_FULL"]]
+
+
+def translation(x, y, z):
+    matrix = np.eye(4)
+    matrix[:3, 3] = (x, y, z)
+    return matrix
+
+
+def check_world(label, entry, expected=None, offset=None):
+    """With "Match Transforms" the surface has the transform of the input (composed with its own transform `offset`,
+    a translation, like for a child of the input) and covers the particles in world space"""
     s, inp = entry["surface"], entry["input"]
     if s is None:
         return
-    REC.check(f"{label}: surface has the transform of the input", np.allclose(s["matrix_world"], inp["matrix_world"], atol=1e-4), (s["matrix_world"], inp["matrix_world"]))
-    lo, hi = np.array(s["world_bbox"]), np.array(inp["evaluated_world_bbox"])
+    offset = np.eye(4) if offset is None else np.asarray(offset)
+    assert np.allclose(offset[:3, :3], np.eye(3)), "only translations are supported as offset"
+    input_matrix = np.array(inp["matrix_world"])
+    what = "the transform of the input" if np.allclose(offset, np.eye(4)) else "the transform of the input and its own offset"
+    REC.check(f"{label}: surface has {what}", np.allclose(s["matrix_world"], input_matrix @ offset, atol=1e-4), (s["matrix_world"], (input_matrix @ offset).tolist()))
+    # The offset (in the coordinates of the input) moves the surface by the transformed translation in world space
+    shift = input_matrix[:3, :3] @ offset[:3, 3]
+    lo, hi = np.array(s["world_bbox"]) - shift, np.array(inp["evaluated_world_bbox"])
     error = max(np.abs(lo[0] - hi[0]).max(), np.abs(lo[1] - hi[1]).max())
     REC.check(f"{label}: surface covers the particles in world space", error < 0.1, f"max deviation {error:.4f}")
     if expected is not None:
@@ -300,18 +318,27 @@ def run_single_object():
         REC.check("transformed render: same local surface as the render of frame 1", rs is not None and rs5["vertices"] == rs["vertices"], f"{rs5['vertices']} vs {rs and rs['vertices']}")
 
     # "Match Transforms" off: the surface has no keyframes of its own and stays at the origin
-    scene.splashsurf_studio.match_transforms = False
+    scene.splashsurf_studio.match_all_transforms = False
     scene.frame_set(3)
     st = surface(REC.step("transform_match_off"), name)
     if REC.check("Match Transforms off: surface exists", st is not None):
         REC.check("Match Transforms off: no constraint", st["constraints"] == [], st["constraints"])
         REC.check("Match Transforms off: surface keeps its own (identity) transform", np.allclose(st["matrix_world"], np.eye(4), atol=1e-4), st["matrix_world"])
-    scene.splashsurf_studio.match_transforms = True
+    scene.splashsurf_studio.match_all_transforms = True
     scene.frame_set(3)
     entry = entries_by_name(REC.step("transform_match_on_again"))[name]
     if REC.check("Match Transforms on again: surface exists", entry["surface"] is not None):
-        REC.check("Match Transforms on again: one constraint", entry["surface"]["constraints"] == [["COPY_TRANSFORMS", name]], entry["surface"]["constraints"])
+        REC.check("Match Transforms on again: one constraint", entry["surface"]["constraints"] == match_constraint(name), entry["surface"]["constraints"])
         check_world("Match Transforms on again", entry, expected_matrix(3))
+
+    # The surface's own transform is applied on top of the input's, relative to the input (like for a child)
+    surface_object = common.entry_for(bpy.data.objects[name]).surface_pointer
+    surface_object.location = (0.0, 0.0, 0.2)
+    scene.frame_set(3)
+    entry = entries_by_name(REC.step("transform_own_offset"))[name]
+    if REC.check("own offset: surface exists", entry["surface"] is not None):
+        check_world("own offset", entry, expected_matrix(3), offset=translation(0.0, 0.0, 0.2))
+    surface_object.location = (0.0, 0.0, 0.0)
 
 
 # Keyframes of the bunny scene (see build_scenes.py)
@@ -388,7 +415,7 @@ def run_sequence():
             check_interpolated(f"{name} frame {frame}", s, SEQUENCE_ATTRIBUTES)
             REC.check(f"frame {frame}: speed attribute reaches 1 (falling drop)", s["attributes"]["bseq_speed"]["max"] > 0.9, s["attributes"]["bseq_speed"]["max"])
             check_surface_follows_input(f"{name} frame {frame}", entry, 0.1)
-            check_world(f"{name} frame {frame}", entry, keyframed_matrix(SEQUENCE_INPUT_KEYS, frame))
+            check_world(f"{name} frame {frame}", entry, keyframed_matrix(SEQUENCE_INPUT_KEYS, frame), offset=keyframed_matrix(SEQUENCE_SURFACE_KEYS, frame))
         REC.check(f"frame {frame}: no errors", stats["errors"] == [], stats["errors"])
     hashes = [in_order[f]["positions_hash"] for f in range(1, 9) if in_order[f]]
     REC.check("surface changes every frame", len(set(hashes)) == 8, hashes)
@@ -399,7 +426,7 @@ def run_sequence():
         scene.frame_set(frame)
         stats = REC.step(f"out_of_order_{frame}")
         s = surface(stats, name)
-        check_world(f"out of order frame {frame}", entries_by_name(stats)[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame))
+        check_world(f"out of order frame {frame}", entries_by_name(stats)[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame), offset=keyframed_matrix(SEQUENCE_SURFACE_KEYS, frame))
         ref = in_order[frame]
         if s is None or ref is None:
             REC.check(f"out of order frame {frame}: surface exists", False)
@@ -417,7 +444,7 @@ def run_sequence():
         if not REC.check(f"render frame {frame}: surface rendered", rs is not None):
             continue
         REC.check(f"render frame {frame}: materials kept", rs["materials"] == ["DropSpeed"], rs["materials"])
-        check_world(f"render frame {frame}", entries_by_name(rendered[frame])[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame))
+        check_world(f"render frame {frame}", entries_by_name(rendered[frame])[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame), offset=keyframed_matrix(SEQUENCE_SURFACE_KEYS, frame))
         check_normals(f"{name} render frame {frame}", rs, custom=True)
         check_interpolated(f"{name} render frame {frame}", rs, SEQUENCE_ATTRIBUTES)
         if frame in (3, 6):
@@ -444,8 +471,8 @@ def run_sequence():
     REC.check("viewport after render: viewport settings again", s and s["vertices"] == in_order[4]["vertices"] and not s["has_custom_normals"], s and s["vertices"])
     REC.check("viewport after render: materials kept", s and s["materials"] == ["DropSpeed"], s and s["materials"])
 
-    # "Match Transforms" off: the surface keeps its own (keyframed) transform
-    props.match_transforms = False
+    # "Match Transforms" off: the surface only has its own (keyframed) transform
+    props.match_all_transforms = False
     for frame in (2, 7):
         scene.frame_set(frame)
         entry = entries_by_name(REC.step(f"match_transforms_off_{frame}"))[name]
@@ -457,12 +484,12 @@ def run_sequence():
         REC.check(f"Match Transforms off, frame {frame}: surface at its own keyframed location", np.allclose(location, expected, atol=1e-4), (location.tolist(), expected.tolist()))
         check_surface_follows_input(f"Match Transforms off, frame {frame}", entry, 0.1)
         REC.check(f"Match Transforms off, frame {frame}: materials kept", s["materials"] == ["DropSpeed"], s["materials"])
-    props.match_transforms = True
+    props.match_all_transforms = True
     scene.frame_set(5)
     entry = entries_by_name(REC.step("match_transforms_on_again"))[name]
     if REC.check("Match Transforms on again: surface exists", entry["surface"] is not None):
-        REC.check("Match Transforms on again: one constraint", entry["surface"]["constraints"] == [["COPY_TRANSFORMS", name]], entry["surface"]["constraints"])
-        check_world("Match Transforms on again", entry, keyframed_matrix(SEQUENCE_INPUT_KEYS, 5))
+        REC.check("Match Transforms on again: one constraint", entry["surface"]["constraints"] == match_constraint(name), entry["surface"]["constraints"])
+        check_world("Match Transforms on again", entry, keyframed_matrix(SEQUENCE_INPUT_KEYS, 5), offset=keyframed_matrix(SEQUENCE_SURFACE_KEYS, 5))
 
     check_failed_reconstruction_is_not_cached(scene, name, render_vertices[5])
 
@@ -479,7 +506,7 @@ def run_sequence():
         if not REC.check(f"motion blur frame {frame}: surface rendered", rs is not None):
             continue
         REC.check(f"motion blur frame {frame}: surface of the frame (render settings)", rs["vertices"] == render_vertices.get(frame), f"{rs['vertices']} vs {render_vertices.get(frame)}")
-        check_world(f"motion blur frame {frame}", entries_by_name(rendered[frame])[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame))
+        check_world(f"motion blur frame {frame}", entries_by_name(rendered[frame])[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame), offset=keyframed_matrix(SEQUENCE_SURFACE_KEYS, frame))
         REC.check(f"motion blur frame {frame}: materials kept", rs["materials"] == ["DropSpeed"], rs["materials"])
         # Rebuilding the surface at subframes multiplies the reconstruction time and changes the topology within the
         # shutter time (the particles of a subframe before the frame belong to the previous file of the sequence)
@@ -603,6 +630,33 @@ def run_multi_object():
         if key != "interpolate":
             setattr(knot_obj.render_reconstruction_properties, key, value)
 
+    # "Match Transforms" per object: switching it off for one object keeps the constraints of the others
+    props = scene.splashsurf_studio
+    knot_entry = common.entry_for(bpy.data.objects["Knot"])
+    knot_entry.match_transforms = False
+    scene.frame_set(1)
+    entries = entries_by_name(REC.step("match_transforms_knot_off"))
+    REC.check("Knot Match Transforms off: no constraint", entries["Knot"]["surface"]["constraints"] == [], entries["Knot"]["surface"]["constraints"])
+    REC.check("Knot Match Transforms off: Hilbert keeps its constraint", entries["Hilbert"]["surface"]["constraints"] == match_constraint("Hilbert"), entries["Hilbert"]["surface"]["constraints"])
+    REC.check("Knot Match Transforms off: setting of all objects is off", not props.match_all_transforms)
+    knot_entry.match_transforms = True
+    REC.check("Knot Match Transforms on again: constraint", common.entry_for(bpy.data.objects["Knot"]).surface_pointer.constraints[0].mix_mode == "BEFORE_FULL")
+    REC.check("Knot Match Transforms on again: setting of all objects is on", props.match_all_transforms)
+    # A constraint of an older version (mix mode "Replace") counts as matching and is kept
+    hilbert_entry = common.entry_for(bpy.data.objects["Hilbert"])
+    hilbert_entry.surface_pointer.constraints[0].mix_mode = "REPLACE"
+    REC.check("old constraint: Hilbert matches transforms", hilbert_entry.match_transforms)
+    props.match_all_transforms = True
+    REC.check("old constraint: kept by the setting of all objects", [c.mix_mode for c in hilbert_entry.surface_pointer.constraints] == ["REPLACE"], [c.mix_mode for c in hilbert_entry.surface_pointer.constraints])
+    hilbert_entry.surface_pointer.constraints[0].mix_mode = "BEFORE_FULL"
+    # The setting of an object without a surface is kept for when the surface is created
+    cube_entry = common.entry_for(bpy.data.objects["CubeGenerateOff"])
+    cube_entry.match_transforms = False
+    REC.check("no surface: setting stored", not cube_entry.match_transforms and not props.match_all_transforms)
+    cube_entry.match_transforms = True
+    # Switched off for the Knot again, to check that it is kept in the saved file
+    knot_entry.match_transforms = False
+
     # Saving and reopening the file keeps the setup working
     # Next to the scene (not in the results, which become the references)
     path = os.path.join(os.path.dirname(bpy.data.filepath), "multi_object_saved.blend")
@@ -616,6 +670,8 @@ def run_multi_object():
     reopened_stats = REC.step("reopened")
     check_updated("reopened file", reopened_stats, ["Knot", "Hilbert"])
     reopened = entries_by_name(reopened_stats)
+    REC.check("reopened file: Knot without constraint", reopened["Knot"]["surface"]["constraints"] == [], reopened["Knot"]["surface"]["constraints"])
+    REC.check("reopened file: Hilbert with constraint", reopened["Hilbert"]["surface"]["constraints"] == match_constraint("Hilbert"), reopened["Hilbert"]["surface"]["constraints"])
     for name, before in (("Knot", knot), ("Hilbert", hilbert)):
         s = reopened[name]["surface"]
         REC.check(f"reopened file: {name} surface unchanged", s is not None and before is not None and s["vertices"] == before["vertices"], s and s["vertices"])
@@ -630,7 +686,7 @@ def run_multi_object():
     scene.frame_set(1)
     s = surface(REC.step("after_delete"), "Hilbert")
     if REC.check("deleted surface object regenerated", s is not None and s["vertices"] == reopened['Hilbert']['surface']['vertices'], s and s["vertices"]):
-        REC.check("regenerated surface: Copy Transforms constraint", s["constraints"] == [["COPY_TRANSFORMS", "Hilbert"]], s["constraints"])
+        REC.check("regenerated surface: Copy Transforms constraint", s["constraints"] == match_constraint("Hilbert"), s["constraints"])
         REC.note(f"regenerated surface after deleting the surface object has the materials {s['materials']} (before: ['HilbertColor'])")
         REC.check("regenerated surface: in the scene", s["object"] in scene.objects, s["object"])
 

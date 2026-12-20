@@ -19,7 +19,7 @@ BASE = dict(particle_radius=PARTICLE_RADIUS, smoothing_length=2.0, iso_surface_t
 
 
 def activate(scene):
-    scene.splashsurf_studio.match_transforms = True
+    scene.splashsurf_studio.match_all_transforms = True
     scene.splashsurf_studio.use_render_for_viewport = False
     scene.splashsurf_studio.update_on_change = False
     result = bpy.ops.splashsurf_studio.activate()
@@ -121,7 +121,7 @@ BUNNY_PARENT_KEYS = {1: ((0.0, 0.0, 0.0), 0.0), 5: ((0.35, 0.2, 0.0), 30.0)}
 BUNNY_KEYS = {1: ((0.0, 0.0, 0.0), 20.0), 5: ((0.0, 0.0, 0.15), 50.0)}
 
 SEQUENCE_FRAMES = range(1, 9)
-# Keyframes (linear) of the sequence object and of its surface (only used with "Match Transforms" off)
+# Keyframes (linear) of the sequence object and of its surface (applied on top of the transform of the input with "Match Transforms", like for a child)
 SEQUENCE_INPUT_KEYS = {1: ((0.0, 0.0, 0.0), 0.0), 8: ((0.35, 0.1, 0.0), 25.0)}
 SEQUENCE_SURFACE_KEYS = {1: ((0.0, 0.0, 0.3), 0.0), 8: ((0.0, 0.0, 0.65), 0.0)}
 
