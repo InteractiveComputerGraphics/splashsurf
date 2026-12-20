@@ -67,6 +67,7 @@ All cached reconstructions can be updated manually using the "Regenerate Cache" 
 
 ## Version History
 
+ - **Unreleased**: Fix attribute interpolation for objects with modifiers that change the number of points (e.g. Array), an error during the update of one object no longer stops the update of the other objects (it is shown in the error panel), "Copy to Render/Viewport" also copies "Clamp Vertices" of the mesh AABB, no reconstruction at the subframes of motion blur (the surface of the frame is used), frames whose reconstruction failed are no longer cached with the surface of another frame
  - **Version 1.1.0**: Update to `pySplashsurf 0.15.0.0` (much faster reconstruction, fixed weighted Laplacian smoothing, default smoothing weights normalization changed from 13 to 15), drop macOS on Intel (no `pySplashsurf` wheels anymore), macOS on Apple silicon requires macOS 15 or newer
  - **Version 1.0.1**: Split extension into packages per platform, remove image files from package
  - **Version 1.0.0**: Initial submission, based on `pySplashsurf 0.14.0.0`

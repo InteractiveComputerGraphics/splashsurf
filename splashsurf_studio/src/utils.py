@@ -45,41 +45,50 @@ def copy_reconstruction_props(source_props, target_props):
     target_props.mesh_aabb = source_props.mesh_aabb
     target_props.mesh_aabb_min = source_props.mesh_aabb_min
     target_props.mesh_aabb_max = source_props.mesh_aabb_max
+    target_props.mesh_aabb_clamp_vertices = source_props.mesh_aabb_clamp_vertices
 
 def get_reconstructed_mesh_from_props(data_obj, props):
     depsgraph = bpy.context.evaluated_depsgraph_get()
     data_obj_eval = data_obj.evaluated_get(depsgraph)
     mesh_eval = data_obj_eval.to_mesh()
     
-    n = len(mesh_eval.vertices)
-    particles = np.empty(n*3, dtype=np.float32)  
-    mesh_eval.vertices.foreach_get('co', particles)  
-    particles.shape = (n, 3)
-    
-    # Collect attributes to interpolate
-    attributes = {}
-    for attr in props.attributes:
-        if not attr.interpolate:
-            continue
+    try:
+        n = len(mesh_eval.vertices)
+        particles = np.empty(n*3, dtype=np.float32)  
+        mesh_eval.vertices.foreach_get('co', particles)  
+        particles.shape = (n, 3)
+        
+        # Collect attributes to interpolate. They are read from the evaluated mesh like the positions, so that they
+        # match the particles also if a modifier changes their number (e.g. an Array modifier)
+        attributes = {}
+        for attr in props.attributes:
+            if not attr.interpolate:
+                continue
 
-        if attr.name in data_obj.data.attributes:
-            attr = data_obj.data.attributes[attr.name]
-            if attr.data_type == 'FLOAT_VECTOR':
-                data = np.empty(n*3, dtype=np.float32)
-                attr.data.foreach_get("vector", data)
-                data.shape = (n, 3)
-                attributes[attr.name] = data
-                
-            elif attr.data_type == 'FLOAT':
-                data = np.empty(n, dtype=np.float32)
-                attr.data.foreach_get("value", data)
-                attributes[attr.name] = data
-                
+            if attr.name in mesh_eval.attributes:
+                attr = mesh_eval.attributes[attr.name]
+                if attr.domain != 'POINT':
+                    print(f"Attribute '{attr.name}' is not stored on the points (domain {attr.domain}) and is skipped.")
+
+                elif attr.data_type == 'FLOAT_VECTOR':
+                    data = np.empty(n*3, dtype=np.float32)
+                    attr.data.foreach_get("vector", data)
+                    data.shape = (n, 3)
+                    attributes[attr.name] = data
+                    
+                elif attr.data_type == 'FLOAT':
+                    data = np.empty(n, dtype=np.float32)
+                    attr.data.foreach_get("value", data)
+                    attributes[attr.name] = data
+                    
+                else:
+                    print(f"Unsupported attribute data type: {attr.data_type}; Only FLOAT_VECTOR and FLOAT are supported.")
+                    
             else:
-                print(f"Unsupported attribute data type: {attr.data_type}; Only FLOAT_VECTOR and FLOAT are supported.")
-                
-        else:
-            print(f"Attribute '{attr.name}' not found in the mesh data.")
+                print(f"Attribute '{attr.name}' not found in the mesh data.")
+    finally:
+        # The arrays above are copies: the temporary evaluated mesh can be freed
+        data_obj_eval.to_mesh_clear()
     
     try:
         # Pysplashsurf reconstruction

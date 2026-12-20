@@ -325,6 +325,46 @@ SEQUENCE_INPUT_KEYS = {1: ((0.0, 0.0, 0.0), 0.0), 8: ((0.35, 0.1, 0.0), 25.0)}
 SEQUENCE_SURFACE_KEYS = {1: ((0.0, 0.0, 0.3), 0.0), 8: ((0.0, 0.0, 0.65), 0.0)}
 
 
+def check_failed_reconstruction_is_not_cached(scene, name, expected_vertices):
+    """A frame is only cached if its reconstruction succeeded, on a frame change and when a setting is changed"""
+    props = scene.splashsurf_studio
+    cached_meshes = common.addon_module("updater").cached_meshes
+    data_obj = bpy.data.objects[name]
+    settings = data_obj.render_reconstruction_properties  # used for the cache
+    cube_size = settings.cube_size
+
+    def is_cached():
+        return data_obj in cached_meshes.get(5, {})
+
+    def check_cached(label):
+        mesh = common.entry_for(data_obj).surface_pointer.data
+        REC.check(f"failed cached frame: {label}", is_cached() and mesh.cached and len(mesh.vertices) == expected_vertices, f"{len(mesh.vertices)} vs {expected_vertices}")
+
+    bpy.context.view_layer.objects.active = data_obj
+    scene.frame_set(4)
+    settings.cube_size = 0.0
+    props.cached_frames.add().frame = 5
+    scene.frame_set(5)
+    REC.check("failed cached frame: error logged", [e.obj for e in props.errors] == [name], [e.error for e in props.errors])
+    REC.check("failed cached frame: surface of the previous frame not cached", not is_cached())
+    settings.cube_size = cube_size
+    scene.frame_set(4)
+    scene.frame_set(5)
+    check_cached("reconstructed and cached after fixing the settings")
+
+    # The same if the settings are changed while the cached frame is shown (switched off in the scene)
+    props.update_on_change = True
+    settings.cube_size = 0.0
+    REC.check("failed cached frame: removed from the cache by a change that fails", not is_cached())
+    settings.cube_size = cube_size
+    check_cached("cached again after changing the settings back")
+    props.update_on_change = False
+
+    props.selected_cached_frame_index = len(props.cached_frames) - 1
+    bpy.ops.splashsurf_studio.remove_frame()
+    bpy.ops.splashsurf_studio.clear_errors()
+
+
 def run_sequence():
     scene = bpy.context.scene
     name = "DropSequence"
@@ -424,6 +464,8 @@ def run_sequence():
         REC.check("Match Transforms on again: one constraint", entry["surface"]["constraints"] == [["COPY_TRANSFORMS", name]], entry["surface"]["constraints"])
         check_world("Match Transforms on again", entry, keyframed_matrix(SEQUENCE_INPUT_KEYS, 5))
 
+    check_failed_reconstruction_is_not_cached(scene, name, render_vertices[5])
+
     # Motion blur: Blender evaluates subframes around each rendered frame (frame 6 is cached, frame 5 before it is not)
     scene.render.use_motion_blur = True
     first_event = len(REC.events)
@@ -471,6 +513,25 @@ def run_multi_object():
     REC.check("CubeEmptyAabb: empty surface", empty is not None and empty["vertices"] == 0, empty and empty["vertices"])
     error_objects = [e[0] for e in stats["errors"]]
     REC.check("errors: only expected objects", set(error_objects) <= {"CubeEmptyAabb", "BunnyArray"}, stats["errors"])
+
+    # An exception for one object (injected for the first registered object) is logged and the others are updated
+    updater = common.addon_module("updater")
+    original = updater.update_reconstruction
+
+    def failing_update(scene, entry, use_render_props):
+        if entry.data_pointer.name == "Knot":
+            raise RuntimeError("injected test failure")
+        return original(scene, entry, use_render_props)
+
+    updater.update_reconstruction = failing_update
+    try:
+        mark_surfaces()
+        scene.frame_set(1)
+        injected = REC.step("injected_failure")
+    finally:
+        updater.update_reconstruction = original
+    REC.check("injected failure: error logged for the object", ["Knot", "RuntimeError: injected test failure"] in [list(e) for e in injected["errors"]], injected["errors"])
+    check_updated("injected failure", injected, ["Hilbert", "BunnyArray", "CubeEmptyAabb"])
 
     still = render("still")
     rs = still.get(1)

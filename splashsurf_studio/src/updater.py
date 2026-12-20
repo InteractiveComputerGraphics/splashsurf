@@ -1,3 +1,5 @@
+import traceback
+
 import bpy
 import numpy as np
 
@@ -7,10 +9,11 @@ cached_meshes = {}
 uncached_mesh = None
 
 def update_reconstruction(scene, entry, use_render_props):
+    """Updates the surface of a registered object, returns False if this failed and the surface was not changed"""
     cloud = entry.data_pointer
     if cloud is None:
         print(f"Object '{entry.data_pointer}' not found in the scene.")
-        return
+        return False
     
     surface = get_valid_surface_object(scene, cloud, entry)
     
@@ -34,7 +37,7 @@ def update_reconstruction(scene, entry, use_render_props):
         new_error = scene.splashsurf_studio.errors.add()
         new_error.error = error
         new_error.obj = cloud.name
-        return
+        return False
     
     mesh = mesh_with_data.mesh
     verts = mesh.vertices
@@ -66,6 +69,7 @@ def update_reconstruction(scene, entry, use_render_props):
             print(f"Unsupported attribute shape {data.shape} or dtype {data.dtype} for attribute '{attr_name}'")
     
     mesh.update()
+    return True
 
 def update_entries(scene):
     frame = scene.frame_current
@@ -89,35 +93,48 @@ def update_entries(scene):
     use_cache = scene.splashsurf_studio.use_cache_during_render or not scene.splashsurf_studio.rendering
     
     for entry in scene.splashsurf_studio.data_objs:
-        if not entry.generate:
-            continue
+        # An exception for one object must not stop the update of the other objects: it is logged like the errors
+        # of the reconstruction
+        try:
+            update_entry(scene, entry, frame, cache_frame, use_render_props, use_cache)
+        except Exception as e:
+            traceback.print_exc()
+            new_error = scene.splashsurf_studio.errors.add()
+            new_error.error = f"{type(e).__name__}: {e}"
+            new_error.obj = entry.data_pointer.name if entry.data_pointer is not None else ""
+
+
+def update_entry(scene, entry, frame, cache_frame, use_render_props, use_cache):
+    if not entry.generate:
+        return
+    
+    if use_cache and frame in cached_meshes and entry.data_pointer in cached_meshes[frame]:
+        cloud = entry.data_pointer
+        if cloud is None:
+            print(f"Object '{entry.data_pointer}' not found in the scene.")
+            return
         
-        if use_cache and frame in cached_meshes and entry.data_pointer in cached_meshes[frame]:
-            cloud = entry.data_pointer
-            if cloud is None:
-                print(f"Object '{entry.data_pointer}' not found in the scene.")
-                continue
+        # Try to get old surface object
+        surface = get_valid_surface_object(scene, cloud, entry)
+        
+        old_mesh = surface.data
+        if old_mesh is not None and not old_mesh.cached:
+            global uncached_mesh
+            uncached_mesh = old_mesh
+        
+        surface.data = cached_meshes[frame][entry.data_pointer]
+        
+        copy_materials(old_mesh, surface.data)
+        
+    else:
+        updated = update_reconstruction(scene, entry, use_render_props)
+        
+        # After an error the surface still shows another frame, which must not be cached for this one
+        if updated and use_cache and cache_frame:
+            if frame not in cached_meshes:
+                cached_meshes[frame] = {}
             
-            # Try to get old surface object
-            surface = get_valid_surface_object(scene, cloud, entry)
+            mesh = entry.surface_pointer.data
+            mesh.cached = True
             
-            old_mesh = surface.data
-            if old_mesh is not None and not old_mesh.cached:
-                global uncached_mesh
-                uncached_mesh = old_mesh
-            
-            surface.data = cached_meshes[frame][entry.data_pointer]
-            
-            copy_materials(old_mesh, surface.data)
-            
-        else:
-            update_reconstruction(scene, entry, use_render_props)
-            
-            if use_cache and cache_frame:
-                if frame not in cached_meshes:
-                    cached_meshes[frame] = {}
-                
-                mesh = entry.surface_pointer.data
-                mesh.cached = True
-                
-                cached_meshes[frame][entry.data_pointer] = mesh
+            cached_meshes[frame][entry.data_pointer] = mesh
