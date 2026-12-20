@@ -2,9 +2,8 @@ use crate::io::vtk_format::VtkFile;
 use anyhow::{Context, anyhow};
 use log::{info, warn};
 use splashsurf_lib::Real;
-use splashsurf_lib::mesh::{
-    IntoVtkUnstructuredGridPiece, Mesh3d, MeshWithData, OwnedMeshAttribute, TriMesh3d,
-};
+use splashsurf_lib::mesh::vtk_helper::HasVtkCellType;
+use splashsurf_lib::mesh::{Mesh3d, MeshWithData, OwnedMeshAttribute, TriMesh3d};
 use splashsurf_lib::nalgebra::Vector3;
 use splashsurf_lib::{io, profile};
 use std::collections::HashSet;
@@ -279,7 +278,7 @@ pub fn write_mesh<'a, R: Real, MeshT: Mesh3d<R>, P: AsRef<Path>>(
     _format_params: &OutputFormatParameters,
 ) -> Result<(), anyhow::Error>
 where
-    for<'b> &'b MeshWithData<R, MeshT>: IntoVtkUnstructuredGridPiece,
+    MeshT::Cell: HasVtkCellType + Sync,
 {
     let output_file = output_file.as_ref();
     info!(
@@ -295,7 +294,7 @@ where
             .ok_or(anyhow!("Invalid extension of output file"))?;
 
         match extension.to_lowercase().as_str() {
-            "vtk" => vtk_format::write_vtk(mesh, output_file, "mesh"),
+            "vtk" => vtk_format::write_mesh_vtk(mesh, output_file, "mesh"),
             "ply" => ply_format::mesh_to_ply(mesh, output_file),
             "obj" => obj_format::mesh_to_obj(mesh, output_file),
             _ => Err(anyhow!(
