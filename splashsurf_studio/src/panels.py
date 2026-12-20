@@ -1,7 +1,7 @@
 import bpy
 import importlib
 
-from .utils import get_selected_data_object, get_selected_entry, reconstruction_properties_panel, draw_attribute_list
+from .utils import get_selected_data_object, get_selected_entry, registration_problem, evaluated_particle_count, reconstruction_properties_panel, draw_attribute_list
 
 class SPSF_Panel:
     bl_space_type = 'VIEW_3D'
@@ -17,7 +17,11 @@ class SPSF_UL_Data_Object_List(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         row = layout.row()
         row.prop(item, "generate", text="")
-        row.label(text=item.data_pointer.name)
+        obj = item.data_pointer
+        if obj is None or len(obj.users_collection) == 0:
+            row.label(text=f"{obj.name if obj is not None else 'Input'} (deleted)", icon='ERROR')
+            return
+        row.label(text=obj.name)
         # Without emboss, a toggle looks the same on and off: the icon shows the state
         row.prop(item, "match_transforms", text="", icon='LINKED' if item.match_transforms else 'UNLINKED', emboss=False)
 
@@ -55,22 +59,53 @@ class SPSF_Selection_Panel(SPSF_Panel, bpy.types.Panel):
     
     def draw(self, context):
         layout = self.layout
+        props = context.scene.splashsurf_studio
         
-        layout.label(text=f"Using pySplashsurf v{importlib.metadata.version('pysplashsurf')}")
+        if len(props.data_objs) == 0:
+            # First steps, as long as nothing is registered
+            col = layout.box().column(align=True)
+            col.label(text="1. Select the particle object (a mesh)")
+            col.label(text="2. Click + to add it")
+            col.label(text="3. Click Activate Reconstruction")
         
         row = layout.row()
-        row.template_list("SPSF_UL_Data_Object_List", "", context.scene.splashsurf_studio, "data_objs", context.scene.splashsurf_studio, "selected_data_obj_index", rows=2)
+        row.template_list("SPSF_UL_Data_Object_List", "", props, "data_objs", props, "selected_data_obj_index", rows=2)
         col = row.column(align=True)
         col.operator("splashsurf_studio.register", text="", icon='ADD')
         col.operator("splashsurf_studio.unregister", text="", icon='REMOVE')
         
-        layout.operator("splashsurf_studio.activate")
-        layout.operator("splashsurf_studio.deactivate")
-        
-        layout.prop(context.scene.splashsurf_studio, "match_all_transforms")
+        # The registered object of the active object, or what + would do with the active object
         entry = get_selected_entry(context)
         if entry is not None:
+            count = evaluated_particle_count(context, entry.data_pointer)
+            if count == 0:
+                layout.label(text=f"'{entry.data_pointer.name}' has no particles (vertices)", icon='ERROR')
+            elif count is not None:
+                layout.label(text=f"'{entry.data_pointer.name}': {count:,} particles", icon='POINTCLOUD_DATA')
             layout.prop(entry, "match_transforms", text=f"Match Transforms of '{entry.data_pointer.name}'")
+        else:
+            problem = registration_problem(context)
+            if problem is not None:
+                layout.label(text=problem, icon='INFO')
+            else:
+                obj = context.active_object
+                count = evaluated_particle_count(context, obj)
+                if count is not None:
+                    layout.label(text=f"'{obj.name}': {count:,} particles", icon='POINTCLOUD_DATA' if count > 0 else 'ERROR')
+                layout.label(text="Click + to add it", icon='INFO')
+        
+        if len(props.data_objs) > 1:
+            layout.prop(props, "match_all_transforms")
+        
+        if props.active:
+            layout.label(text="Active: updates on frame change", icon='CHECKMARK')
+            layout.operator("splashsurf_studio.deactivate", icon='PAUSE')
+        else:
+            layout.operator("splashsurf_studio.activate", text="Activate Reconstruction", icon='PLAY')
+        
+        row = layout.row()
+        row.enabled = False
+        row.label(text=f"pySplashsurf v{importlib.metadata.version('pysplashsurf')}")
         
 class SPSF_Viewport_Settings_Panel(SPSF_Panel, bpy.types.Panel):
     bl_label = "Viewport Settings"
@@ -173,6 +208,10 @@ class SPSF_Caching_Panel(SPSF_Panel, bpy.types.Panel):
     bl_label = "Cached Frames"
     bl_idname = "SPSF_PT_caching"
     bl_options = {'DEFAULT_CLOSED'}
+    
+    @classmethod
+    def poll(cls, context):
+        return len(context.scene.splashsurf_studio.data_objs) > 0
     
     def draw(self, context):
         layout = self.layout

@@ -7,17 +7,18 @@ from .handlers import generate_mesh, cached_meshes
 from .utils import *
 
 class SPSF_OT_Register(bpy.types.Operator):
-    """Register active object"""
+    """Add the active object: its vertices are the particles of the surface reconstruction"""
     bl_idname = "splashsurf_studio.register"
     bl_label = "Register Object"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
-        if obj is None or not obj.type == 'MESH':
+        problem = registration_problem(context)
+        if problem is not None:
+            # Shown in the tooltip of the disabled button
+            cls.poll_message_set(problem)
             return False
-        
         return True
 
     def execute(self, context):
@@ -52,17 +53,20 @@ class SPSF_OT_Register(bpy.types.Operator):
         return {'FINISHED'}
     
 class SPSF_OT_Unregister(bpy.types.Operator):
-    """Unregister selected data object"""
+    """Unregister the selected object (the registered object of the active object)"""
     bl_idname = "splashsurf_studio.unregister"
     bl_label = "Unregister Object"
     bl_options = {'REGISTER', 'UNDO'}
     
     @classmethod
     def poll(cls, context):
-        return len(context.scene.splashsurf_studio.data_objs) > 0
+        # The selected entry is the one of the active object
+        return context.scene.splashsurf_studio.selected_data_obj_index >= 0
 
     def execute(self, context):
-        context.scene.splashsurf_studio.data_objs.remove(context.scene.splashsurf_studio.selected_data_obj_index)
+        props = context.scene.splashsurf_studio
+        props.data_objs.remove(props.selected_data_obj_index)
+        props.unavailable_data_obj_index = -1
         return {'FINISHED'}
 
 class SPSF_OT_Activate(bpy.types.Operator):
@@ -73,7 +77,11 @@ class SPSF_OT_Activate(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return not context.scene.splashsurf_studio.active
+        props = context.scene.splashsurf_studio
+        if len(props.data_objs) == 0:
+            cls.poll_message_set("Add a particle object first")
+            return False
+        return not props.active
     
     def execute(self, context):
         context.scene.render.use_lock_interface = True

@@ -1,7 +1,7 @@
 # pyright: reportInvalidTypeForm=false
 import bpy
 
-from .handlers import property_callback, update_callback, get_entry_match_transforms, set_entry_match_transforms, get_all_match_transforms, set_all_match_transforms
+from .handlers import property_callback, update_callback, get_selected_data_obj_index, set_selected_data_obj_index, get_entry_match_transforms, set_entry_match_transforms, get_all_match_transforms, set_all_match_transforms
 
 class SPSF_Error_Message_Properties(bpy.types.PropertyGroup):
     obj: bpy.props.StringProperty(
@@ -74,7 +74,15 @@ class SPSF_Scene_Properties(bpy.types.PropertyGroup):
     
     selected_data_obj_index: bpy.props.IntProperty(
         name="Selected Data Object Index",
-        default=0
+        description="The registered object of the active object (its input or its surface); selecting an entry makes its input the active object",
+        get=get_selected_data_obj_index,
+        set=set_selected_data_obj_index,
+    )
+    
+    # The selected entry if its input cannot be the active object (e.g. because it was deleted)
+    unavailable_data_obj_index: bpy.props.IntProperty(
+        default=-1,
+        options={'HIDDEN'},
     )
     
     rendering: bpy.props.BoolProperty(
