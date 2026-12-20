@@ -3,7 +3,7 @@ import traceback
 import bpy
 import numpy as np
 
-from .utils import get_reconstructed_mesh_from_props, build_mesh_from_verts_tris, copy_materials, get_valid_surface_object
+from .utils import get_reconstructed_mesh_from_props, build_mesh_from_verts_tris, set_custom_normals, copy_materials, get_valid_surface_object
 
 cached_meshes = {}
 uncached_mesh = None
@@ -42,6 +42,7 @@ def update_reconstruction(scene, entry, use_render_props):
     mesh = mesh_with_data.mesh
     verts = mesh.vertices
     tris = mesh.triangles
+    point_attributes = mesh_with_data.point_attributes
     
     # Update mesh
     mesh = surface.data
@@ -49,22 +50,21 @@ def update_reconstruction(scene, entry, use_render_props):
     
     # Set normals
     if props.compute_normals and props.set_split_normals:
-        normals = mesh_with_data.point_attributes["normals"]
-        mesh.normals_split_custom_set_from_vertices(normals)
+        set_custom_normals(mesh, point_attributes["normals"])
     
     # Add all attributes to mesh
-    for attr_name in mesh_with_data.point_attributes:
-        data = mesh_with_data.point_attributes[attr_name]
+    for attr_name, data in point_attributes.items():
         if len(data.shape) > 1 and data.shape[1] == 3:
             attribute = mesh.attributes.new(name=attr_name, type='FLOAT_VECTOR', domain='POINT')
-            attribute.data.foreach_set("vector", data.ravel())
+            attribute.data.foreach_set("vector", np.ascontiguousarray(data, dtype=np.float32).ravel())
         elif len(data.shape) == 1 or data.shape[1] == 1:
             if data.dtype == np.float32:
                 attribute = mesh.attributes.new(name=attr_name, type='FLOAT', domain='POINT')
-                attribute.data.foreach_set("value", data)
+                attribute.data.foreach_set("value", data.ravel())
             elif data.dtype == np.uint64:
+                # INT attributes are 32 bit: converting in numpy is much faster than letting Blender convert
                 attribute = mesh.attributes.new(name=attr_name, type='INT', domain='POINT')
-                attribute.data.foreach_set("value", data)
+                attribute.data.foreach_set("value", data.ravel().astype(np.int32))
         else:
             print(f"Unsupported attribute shape {data.shape} or dtype {data.dtype} for attribute '{attr_name}'")
     
@@ -123,6 +123,9 @@ def update_entry(scene, entry, frame, cache_frame, use_render_props, use_cache):
             uncached_mesh = old_mesh
         
         surface.data = cached_meshes[frame][entry.data_pointer]
+        # Blender (5.3) can render a cached mesh with garbled normals if its 'custom_normal' attribute was accessed
+        # through Python while it was shown before (e.g. by a script); tagging the mesh for an update avoids that
+        surface.data.update()
         
         copy_materials(old_mesh, surface.data)
         

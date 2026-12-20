@@ -54,8 +54,8 @@ def get_reconstructed_mesh_from_props(data_obj, props):
     
     try:
         n = len(mesh_eval.vertices)
-        particles = np.empty(n*3, dtype=np.float32)  
-        mesh_eval.vertices.foreach_get('co', particles)  
+        particles = np.empty(n*3, dtype=np.float32)
+        mesh_eval.attributes["position"].data.foreach_get("vector", particles)
         particles.shape = (n, 3)
         
         # Collect attributes to interpolate. They are read from the evaluated mesh like the positions, so that they
@@ -126,20 +126,44 @@ def get_reconstructed_mesh_from_props(data_obj, props):
         return None, str(e)
 
 def build_mesh_from_verts_tris(mesh, verts, tris):
+    """Replaces the geometry of the mesh by flat shaded triangles
+
+    Positions and corner vertices are written as attributes, which is much faster than the MeshVertex/MeshLoop API
+    for large meshes, and the edges are computed by Blender.
+    """
+    verts = np.ascontiguousarray(verts, dtype=np.float32).reshape(-1)
+    corner_verts = np.ascontiguousarray(tris).astype(np.int32, copy=False).reshape(-1)
+    n_verts, n_tris = len(verts) // 3, len(corner_verts) // 3
+
     mesh.clear_geometry()
-    mesh.update()
-    mesh.validate()
-    mesh.vertices.add(len(verts))
-    mesh.polygons.add(len(tris))
-    mesh.loops.add(len(tris) * 3)
-    mesh.vertices.foreach_set("co", np.array(verts).ravel())
-    loop_start = np.arange(len(tris)) * 3
-    loop_total = np.full(len(tris), 3)
-    mesh.polygons.foreach_set("loop_start", loop_start)
-    mesh.polygons.foreach_set("loop_total", loop_total)
-    mesh.polygons.foreach_set("use_smooth", np.full(len(tris), False))
-    mesh.loops.foreach_set("vertex_index", np.array(tris).ravel())
-    mesh.validate()
+    mesh.vertices.add(n_verts)
+    mesh.loops.add(3 * n_tris)
+    mesh.polygons.add(n_tris)
+    mesh.attributes["position"].data.foreach_set("vector", verts)
+    if ".corner_vert" in mesh.attributes:
+        mesh.attributes[".corner_vert"].data.foreach_set("value", corner_verts)
+    else:
+        mesh.loops.foreach_set("vertex_index", corner_verts)
+    mesh.polygons.foreach_set("loop_start", np.arange(0, 3 * n_tris, 3, dtype=np.int32))
+    mesh.update(calc_edges=True)
+
+    # Flat shading (like use_smooth = False on all faces)
+    sharp_face = mesh.attributes.new("sharp_face", 'BOOLEAN', 'FACE')
+    sharp_face.data.foreach_set("value", np.ones(n_tris, dtype=bool))
+
+def set_custom_normals(mesh, normals):
+    """Sets custom normals per vertex
+
+    Blender versions with float custom normals use a 'custom_normal' attribute on the points, which is much faster
+    than normals_split_custom_set_from_vertices (which converts the normals to an encoding per corner).
+    """
+    normals = np.ascontiguousarray(normals, dtype=np.float32)
+    attribute = mesh.attributes.new(name="custom_normal", type='FLOAT_VECTOR', domain='POINT')
+    attribute.data.foreach_set("vector", normals.reshape(-1))
+    if not mesh.has_custom_normals:
+        # Blender does not treat the attribute as custom normals (versions without float custom normals)
+        mesh.attributes.remove(mesh.attributes["custom_normal"])
+        mesh.normals_split_custom_set_from_vertices(normals)
 
 def create_empty_surface_object(scene, cloud, entry):
     collection = cloud.users_collection[0]
