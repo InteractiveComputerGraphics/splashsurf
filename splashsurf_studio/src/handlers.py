@@ -1,7 +1,7 @@
 import bpy
 from bpy.app.handlers import persistent
 
-from .utils import get_selected_data_object, find_copy_transforms_constraint, set_match_transforms
+from .utils import get_selected_data_object, find_copy_transforms_constraint, set_match_transforms, refresh_attribute_lists
 from .updater import update_entries, update_reconstruction, cached_meshes
 
 def generate_mesh(scene):
@@ -143,3 +143,8 @@ def set_selected_data_obj_index(self, index):
         selected.select_set(False)
     obj.select_set(True)
     view_layer.objects.active = obj
+
+def update_particle_source(self, context):
+    # The attributes that can be interpolated depend on the particle source
+    if self.viewport_reconstruction_properties is not None:
+        refresh_attribute_lists(self)

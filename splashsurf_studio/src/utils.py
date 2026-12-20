@@ -17,27 +17,31 @@ def registration_problem(context):
     """Why the active object cannot be registered (None if it can)"""
     obj = context.active_object
     if obj is None:
-        return "Select the particle object (a mesh)"
+        return "Select a mesh or point cloud object"
     for entry in context.scene.splashsurf_studio.data_objs:
         if entry.data_pointer == obj:
             return f"'{obj.name}' is already added"
         if entry.surface_pointer == obj and entry.data_pointer is not None:
             return f"'{obj.name}' is the surface of '{entry.data_pointer.name}'"
-    if obj.type != 'MESH':
-        return f"'{obj.name}' is not a mesh"
+    if obj.type not in INPUT_OBJECT_TYPES:
+        return f"'{obj.name}' is not a mesh or point cloud"
     return None
 
 def evaluated_particle_count(context, obj):
-    """Number of particles of an input object: the vertices of its evaluated mesh (after modifiers)
+    """Number of particles of an input object as (mesh vertices, points) of its evaluated geometry
 
     Uses the last evaluation of the view layer (it does not trigger one, so it can be called while drawing).
     """
-    if obj is None or obj.type != 'MESH':
+    if obj is None or obj.type not in INPUT_OBJECT_TYPES:
         return None
     try:
-        evaluated = obj.evaluated_get(context.view_layer.depsgraph)
-        return len(evaluated.data.vertices)
-    except (ReferenceError, RuntimeError, AttributeError):
+        geometry = obj.evaluated_get(context.view_layer.depsgraph).evaluated_geometry()
+        mesh = len(geometry.mesh.vertices) if geometry.mesh is not None else 0
+        points = len(geometry.pointcloud.points) if geometry.pointcloud is not None else 0
+        source = obj.splashsurf_particle_source
+        return (mesh if source != 'POINTS' else 0, points if source != 'MESH' else 0)
+    except (ReferenceError, RuntimeError, AttributeError, TypeError):
+        # TypeError: the geometry is not evaluated yet
         return None
 
 def get_selected_data_object(context):
@@ -85,48 +89,98 @@ def copy_reconstruction_props(source_props, target_props):
     target_props.mesh_aabb_max = source_props.mesh_aabb_max
     target_props.mesh_aabb_clamp_vertices = source_props.mesh_aabb_clamp_vertices
 
-def get_reconstructed_mesh_from_props(data_obj, props):
+# Object types whose evaluated geometry provides particles (mesh vertices and/or points)
+INPUT_OBJECT_TYPES = {'MESH', 'POINTCLOUD'}
+# Attribute types that can be interpolated onto the surface
+SUPPORTED_ATTRIBUTE_TYPES = {'FLOAT': 1, 'FLOAT_VECTOR': 3}
+
+def component_size(component):
+    return len(component.vertices) if isinstance(component, bpy.types.Mesh) else len(component.points)
+
+def particle_components(geometry, source, keep_empty=False):
+    """The mesh and/or point cloud of an evaluated geometry set whose points are the particles
+
+    source: 'ALL' (mesh vertices and points), 'MESH' or 'POINTS'. Instances, curves etc. are not used.
+    """
+    components = []
+    if source in ('ALL', 'MESH') and geometry.mesh is not None:
+        components.append(geometry.mesh)
+    if source in ('ALL', 'POINTS') and geometry.pointcloud is not None:
+        components.append(geometry.pointcloud)
+    return [c for c in components if keep_empty or component_size(c) > 0]
+
+def evaluated_input_geometry(data_obj):
+    """The evaluated geometry set of an input object (keep it referenced while reading its components)"""
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    data_obj_eval = data_obj.evaluated_get(depsgraph)
-    mesh_eval = data_obj_eval.to_mesh()
+    return data_obj.evaluated_get(depsgraph).evaluated_geometry()
+
+def available_attributes(components):
+    """Names of the point attributes that can be interpolated: supported type and present on all components"""
+    names = None
+    for component in components:
+        found = [a.name for a in component.attributes
+                 if a.domain == 'POINT' and a.data_type in SUPPORTED_ATTRIBUTE_TYPES
+                 and a.name != 'position' and not a.name.startswith('.')]
+        names = found if names is None else [n for n in names if n in found]
+    return names or []
+
+def refresh_attribute_lists(data_obj, names=None):
+    """Updates the lists of attributes to interpolate to the attributes of the evaluated input
+
+    Selections are kept by name, also for attributes that are currently missing (e.g. in some frames of a sequence).
+    """
+    if names is None:
+        geometry = evaluated_input_geometry(data_obj)
+        names = available_attributes(particle_components(geometry, data_obj.splashsurf_particle_source))
+    for props in (data_obj.viewport_reconstruction_properties, data_obj.render_reconstruction_properties):
+        selected = [a.name for a in props.attributes if a.interpolate]
+        new_names = list(names) + [n for n in selected if n not in names]
+        if new_names == [a.name for a in props.attributes]:
+            continue
+        props.attributes.clear()
+        for name in new_names:
+            attr = props.attributes.add()
+            attr.name = name
+            attr.interpolate = name in selected
+        props.selected_attribute_num = min(props.selected_attribute_num, max(len(new_names) - 1, 0))
+
+def read_point_attribute(attribute, n):
+    width = SUPPORTED_ATTRIBUTE_TYPES[attribute.data_type]
+    data = np.empty(n * width, dtype=np.float32)
+    attribute.data.foreach_get("vector" if width == 3 else "value", data)
+    return data.reshape(n, 3) if width == 3 else data
+
+def read_input(data_obj, props):
+    """Particle positions and the selected attributes of the evaluated input (mesh vertices and/or points)"""
+    geometry = evaluated_input_geometry(data_obj)
+    components = particle_components(geometry, data_obj.splashsurf_particle_source)
     
-    try:
-        n = len(mesh_eval.vertices)
-        particles = np.empty(n*3, dtype=np.float32)
-        mesh_eval.attributes["position"].data.foreach_get("vector", particles)
-        particles.shape = (n, 3)
-        
-        # Collect attributes to interpolate. They are read from the evaluated mesh like the positions, so that they
-        # match the particles also if a modifier changes their number (e.g. an Array modifier)
-        attributes = {}
-        for attr in props.attributes:
-            if not attr.interpolate:
-                continue
+    # The list of attributes follows the input (not during rendering, where the UI data is not changed)
+    if not bpy.context.scene.splashsurf_studio.rendering:
+        refresh_attribute_lists(data_obj, available_attributes(components))
+    
+    sizes = [component_size(c) for c in components]
+    if not components:
+        return np.empty((0, 3), dtype=np.float32), {}
+    particles = np.concatenate([read_point_attribute(c.attributes["position"], n) for c, n in zip(components, sizes)])
+    
+    # Attributes are read from the evaluated geometry like the positions, so that they match the particles also if
+    # a modifier changes their number (e.g. an Array modifier)
+    attributes = {}
+    for selected in props.attributes:
+        if not selected.interpolate:
+            continue
+        found = [c.attributes.get(selected.name) for c in components]
+        if any(a is None or a.domain != 'POINT' for a in found):
+            print(f"Attribute '{selected.name}' is not found on the points of all particle sources and is skipped.")
+        elif any(a.data_type not in SUPPORTED_ATTRIBUTE_TYPES or a.data_type != found[0].data_type for a in found):
+            print(f"Attribute '{selected.name}' has an unsupported or mixed data type ({', '.join(a.data_type for a in found)}); only FLOAT and FLOAT_VECTOR are supported.")
+        else:
+            attributes[selected.name] = np.concatenate([read_point_attribute(a, n) for a, n in zip(found, sizes)])
+    return particles, attributes
 
-            if attr.name in mesh_eval.attributes:
-                attr = mesh_eval.attributes[attr.name]
-                if attr.domain != 'POINT':
-                    print(f"Attribute '{attr.name}' is not stored on the points (domain {attr.domain}) and is skipped.")
-
-                elif attr.data_type == 'FLOAT_VECTOR':
-                    data = np.empty(n*3, dtype=np.float32)
-                    attr.data.foreach_get("vector", data)
-                    data.shape = (n, 3)
-                    attributes[attr.name] = data
-                    
-                elif attr.data_type == 'FLOAT':
-                    data = np.empty(n, dtype=np.float32)
-                    attr.data.foreach_get("value", data)
-                    attributes[attr.name] = data
-                    
-                else:
-                    print(f"Unsupported attribute data type: {attr.data_type}; Only FLOAT_VECTOR and FLOAT are supported.")
-                    
-            else:
-                print(f"Attribute '{attr.name}' not found in the mesh data.")
-    finally:
-        # The arrays above are copies: the temporary evaluated mesh can be freed
-        data_obj_eval.to_mesh_clear()
+def get_reconstructed_mesh_from_props(data_obj, props):
+    particles, attributes = read_input(data_obj, props)
     
     try:
         # Pysplashsurf reconstruction
@@ -403,6 +457,9 @@ def clear_cache(cached_meshes):
 
 def draw_attribute_list(layout, props):
     layout.template_list("SPSF_UL_Attribute_List", "", props, "attributes", props, "selected_attribute_num", rows=4)
+    if len(props.attributes) == 0:
+        layout.label(text="No float or vector point attributes", icon='INFO')
+    layout.operator("splashsurf_studio.refresh_attributes", icon='FILE_REFRESH')
 
 def reconstruction_properties_panel(layout, props):
     layout.prop(props, "particle_radius")

@@ -1,5 +1,5 @@
 import bpy
-from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms
+from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms, update_particle_source
 from .properties import *
 from .operators import *
 from .panels import *
@@ -19,6 +19,7 @@ classes = [
     SPSF_OT_Get_CLI_String,
     SPSF_OT_Parse_CLI_Args,
     SPSF_OT_Register,
+    SPSF_OT_Refresh_Attributes,
     SPSF_OT_Unregister,
     SPSF_OT_Test_Render_Params,
     SPSF_OT_Clear_Errors,
@@ -50,6 +51,17 @@ def register():
     bpy.types.Object.viewport_reconstruction_properties = bpy.props.PointerProperty(type=SPSF_Reconstruction_Properties)
     bpy.types.Object.render_reconstruction_properties = bpy.props.PointerProperty(type=SPSF_Reconstruction_Properties)
     bpy.types.Scene.splashsurf_studio = bpy.props.PointerProperty(type=SPSF_Scene_Properties)
+    bpy.types.Object.splashsurf_particle_source = bpy.props.EnumProperty(
+        name="Particles From",
+        description="Which part of the evaluated geometry of the input object provides the particles",
+        items=[
+            ('ALL', "Mesh and Points", "The vertices of the mesh and the points (e.g. from Geometry Nodes or a point cloud object)"),
+            ('MESH', "Mesh Vertices", "Only the vertices of the mesh"),
+            ('POINTS', "Points", "Only the points (e.g. from Geometry Nodes or a point cloud object)"),
+        ],
+        default='ALL',
+        update=update_particle_source,
+    )
     bpy.types.Mesh.cached = bpy.props.BoolProperty(default=False)
     
     bpy.app.handlers.load_post.append(ensure_frame_change_handlers)
@@ -77,6 +89,7 @@ def unregister():
     del bpy.types.Object.viewport_reconstruction_properties
     del bpy.types.Object.render_reconstruction_properties
     del bpy.types.Scene.splashsurf_studio
+    del bpy.types.Object.splashsurf_particle_source
     del bpy.types.Mesh.cached
 
     # Unload cached meshes, only relevant if addon is reloaded

@@ -3,21 +3,21 @@ Splashsurf Studio is a Blender add-on for on-the-fly surface reconstruction of f
 
 The add-on interface can be found in the 3D Viewport toolbar (accessible via the `N` key) while in Object Mode.
 
-Splashsurf Studio interprets the vertices of a mesh object as particles and reconstructs a surface from them using `pySplashsurf`.
+Splashsurf Studio interprets the vertices of a mesh object (or the points of a point cloud) as particles and reconstructs a surface from them using `pySplashsurf`.
 A common workflow involves loading particle data from SPH (Smoothed Particle Hydrodynamics) simulations using the [Sequence Loader add-on](https://extensions.blender.org/add-ons/sequence-loader/).
 As the Sequence Loader updates the input file on each frame change, Splashsurf Studio automatically refreshes the surface reconstruction to reflect the new data.
 
 ## Input
 
-- **Mesh objects:** every vertex of the mesh is one particle; edges and faces are ignored. Other object types (e.g. point clouds) cannot be added. The number of particles of the selected object is shown below the list in the "Select Input" panel.
-- **After modifiers:** the particles are the vertices of the evaluated mesh, i.e. after all modifiers of the object (e.g. an Array modifier or Geometry Nodes that change the vertex positions).
+- **Mesh and point cloud objects:** every vertex of the mesh and every point is one particle; edges and faces are ignored. The number of particles of the selected object is shown below the list in the "Select Input" panel. If the object has both mesh vertices and points (e.g. from Geometry Nodes), "From" selects whether both, only the mesh vertices or only the points are used.
+- **After modifiers:** the particles are read from the evaluated geometry, i.e. after all modifiers of the object (e.g. an Array modifier or Geometry Nodes).
 - **Local coordinates:** the positions are used in the local coordinates of the object, so the particle radius and the other parameters are in the units of the object (not scaled by the object's transform). With "Match Transforms" (default) the surface gets the transform of the input object, see [Notes](#notes).
-- **Attributes:** attributes on the points of type float or vector can be interpolated onto the surface ("Attributes to Interpolate" in the viewport and render settings), e.g. velocities loaded by the Sequence Loader (which prefixes them with `bseq_`). Other attributes are skipped (with a message in the console).
+- **Attributes:** point attributes of type float or vector can be interpolated onto the surface ("Attributes to Interpolate" in the viewport and render settings), e.g. velocities loaded by the Sequence Loader (which prefixes them with `bseq_`). With both mesh vertices and points, an attribute has to exist on both. The list follows the input: it is updated on frame changes (and with "Refresh Attributes"); a selected attribute stays in the list while it is missing, e.g. in some frames of a sequence.
 
 ### Note on Geometry Nodes and particle systems
 
-Geometry Nodes on the input object are evaluated like other modifiers, but only their **mesh** output is used: points (e.g. from "Mesh to Points" or "Distribute Points on Faces") and instances give no particles.
-End the node tree with "Points to Vertices" (or "Realize Instances" for instanced meshes) to use them as input.
+Geometry Nodes on the input object are evaluated like other modifiers: their mesh vertices and points (e.g. from "Distribute Points on Faces" or "Mesh to Points") are used as particles.
+Instances are not used: convert them with "Instances to Points" (or "Realize Instances" for instanced meshes).
 Particle systems are not used either: the vertices of the emitter mesh are the particles, not the particles of the system.
 The reconstructed surface itself can be used as an input for Geometry Nodes.
 
@@ -28,7 +28,7 @@ Assuming you have already imported your particle data (e.g., using the [Sequence
 
 1. Select your particle data in the Outliner.  
    ![](img/select_input.jpg)
-1. Click the "+" button in the "Select Input" panel to use the active object's vertices for reconstruction (the panel shows which object would be added, or why it cannot be added).  
+1. Click the "+" button in the "Select Input" panel to use the vertices or points of the active object for the reconstruction (the panel shows which object would be added, or why it cannot be added).  
    ![](img/register_input.jpg)
 2. Edit the reconstruction parameters in the "Viewport Settings" and "Render Settings" panels. 
    Viewport settings are used when reconstructions are updated in the 3D Viewport, while render settings are applied to update reconstructions during rendering.
@@ -73,7 +73,7 @@ All cached reconstructions can be updated manually using the "Regenerate Cache" 
 
 ## Version History
 
- - **Unreleased**: Much faster transfer of the surface into Blender (about 19x for large meshes with "Set Split Normals", e.g. 10.9 s → 0.6 s for 7.7M vertices; custom normals are stored as float point attribute in Blender versions that support it), fix attribute interpolation for objects with modifiers that change the number of points (e.g. Array), an error during the update of one object no longer stops the update of the other objects (it is shown in the error panel), "Copy to Render/Viewport" also copies "Clamp Vertices" of the mesh AABB, no reconstruction at the subframes of motion blur (the surface of the frame is used), frames whose reconstruction failed are no longer cached with the surface of another frame, "Match Transforms" can be switched per object and the surface's own transform is now applied on top of the transform of the particle data (like for a child object) instead of being ignored (constraints of existing files keep their previous behavior), the list of registered objects follows the active object (selecting an entry activates its input; "-" removes the entry of the active object), clearer "Select Input" panel (first steps while nothing is added, number of particles of the active object, why an object cannot be added, one button to activate or deactivate the reconstruction, "Cached Frames" only once an object is added), README section on the expected input
+ - **Unreleased**: Much faster transfer of the surface into Blender (about 19x for large meshes with "Set Split Normals", e.g. 10.9 s → 0.6 s for 7.7M vertices; custom normals are stored as float point attribute in Blender versions that support it), fix attribute interpolation for objects with modifiers that change the number of points (e.g. Array), an error during the update of one object no longer stops the update of the other objects (it is shown in the error panel), "Copy to Render/Viewport" also copies "Clamp Vertices" of the mesh AABB, no reconstruction at the subframes of motion blur (the surface of the frame is used), frames whose reconstruction failed are no longer cached with the surface of another frame, "Match Transforms" can be switched per object and the surface's own transform is now applied on top of the transform of the particle data (like for a child object) instead of being ignored (constraints of existing files keep their previous behavior), the list of registered objects follows the active object (selecting an entry activates its input; "-" removes the entry of the active object), clearer "Select Input" panel (first steps while nothing is added, number of particles of the active object, why an object cannot be added, one button to activate or deactivate the reconstruction, "Cached Frames" only once an object is added), README section on the expected input, point clouds as input (point cloud objects and points from Geometry Nodes, with a choice between mesh vertices and points), the list of attributes to interpolate follows the evaluated input (including attributes created by Geometry Nodes or added later in a sequence) and only offers float and vector attributes
  - **Version 1.1.0**: Update to `pySplashsurf 0.15.0.0` (much faster reconstruction, fixed weighted Laplacian smoothing, default smoothing weights normalization changed from 13 to 15), drop macOS on Intel (no `pySplashsurf` wheels anymore), macOS on Apple silicon requires macOS 15 or newer
  - **Version 1.0.1**: Split extension into packages per platform, remove image files from package
  - **Version 1.0.0**: Initial submission, based on `pySplashsurf 0.14.0.0`

@@ -7,7 +7,7 @@ from .handlers import generate_mesh, cached_meshes
 from .utils import *
 
 class SPSF_OT_Register(bpy.types.Operator):
-    """Add the active object: its vertices are the particles of the surface reconstruction"""
+    """Add the active object: its vertices or points are the particles of the surface reconstruction"""
     bl_idname = "splashsurf_studio.register"
     bl_label = "Register Object"
     bl_options = {'REGISTER', 'UNDO'}
@@ -40,18 +40,25 @@ class SPSF_OT_Register(bpy.types.Operator):
         obj.render_reconstruction_properties.attributes.clear()
         obj.render_reconstruction_properties.type = 'RENDER'
 
-        for attr in obj.data.attributes:
-            if attr.domain != 'POINT':
-                continue
-            
-            new_attr = obj.viewport_reconstruction_properties.attributes.add()
-            new_attr.name = attr.name
-
-            new_attr = obj.render_reconstruction_properties.attributes.add()
-            new_attr.name = attr.name
+        # The attributes of the evaluated input that can be interpolated (the lists follow the input later on)
+        refresh_attribute_lists(obj)
         
         return {'FINISHED'}
     
+class SPSF_OT_Refresh_Attributes(bpy.types.Operator):
+    """Update the attributes to interpolate to the point attributes of the evaluated input (selections are kept)"""
+    bl_idname = "splashsurf_studio.refresh_attributes"
+    bl_label = "Refresh Attributes"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return get_selected_data_object(context) is not None
+
+    def execute(self, context):
+        refresh_attribute_lists(get_selected_data_object(context))
+        return {'FINISHED'}
+
 class SPSF_OT_Unregister(bpy.types.Operator):
     """Unregister the selected object (the registered object of the active object)"""
     bl_idname = "splashsurf_studio.unregister"
