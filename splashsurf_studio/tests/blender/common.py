@@ -118,6 +118,25 @@ def solid_material(name, color):
     return mat
 
 
+def new_point_cloud(name, points):
+    """Point cloud data with the given positions"""
+    if "resize" in bpy.types.PointCloud.bl_rna.functions:
+        data = bpy.data.pointclouds.new(name)
+        data.resize(len(points))
+    else:
+        # Blender 4.5 cannot add points from Python: convert a mesh
+        mesh = bpy.data.meshes.new(name)
+        mesh.vertices.add(len(points))
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
+            bpy.ops.object.convert(target="POINTCLOUD")
+        data = obj.data
+        bpy.data.objects.remove(obj)
+    data.attributes["position"].data.foreach_set("vector", np.asarray(points, dtype=np.float32).ravel())
+    return data
+
+
 def particle_object(scene, name, points, attributes=None):
     """Creates a vertex-only mesh object with the given points and point attributes"""
     mesh = bpy.data.meshes.new(name)
@@ -312,13 +331,24 @@ def surface_stats(obj):
 def input_stats(obj, depsgraph=None):
     depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
     ev = obj.evaluated_get(depsgraph)
-    n = len(ev.data.vertices)
-    pos = np.empty(3 * n, np.float32)
-    ev.data.attributes["position"].data.foreach_get("vector", pos)
-    pos = pos.reshape(-1, 3)
+    # The particles: mesh vertices and/or points of the evaluated geometry, as selected for the object
+    geometry = ev.evaluated_geometry()
+    source = getattr(obj, "splashsurf_particle_source", "ALL")
+    parts = []
+    if source in ("ALL", "MESH") and geometry.mesh is not None and len(geometry.mesh.vertices):
+        parts.append((geometry.mesh, len(geometry.mesh.vertices)))
+    if source in ("ALL", "POINTS") and geometry.pointcloud is not None and len(geometry.pointcloud.points):
+        parts.append((geometry.pointcloud, len(geometry.pointcloud.points)))
+    arrays = []
+    for component, count in parts:
+        data = np.empty(3 * count, np.float32)
+        component.attributes["position"].data.foreach_get("vector", data)
+        arrays.append(data.reshape(-1, 3))
+    pos = np.concatenate(arrays) if arrays else np.empty((0, 3), np.float32)
+    n = len(pos)
     result = {
         "object": obj.name,
-        "particles": len(obj.data.vertices),
+        "particles": len(obj.data.vertices) if obj.type == "MESH" else len(obj.data.points),
         "evaluated_particles": n,
         "evaluated_bbox": [_round(pos.min(0)), _round(pos.max(0))] if n else None,
         "evaluated_world_bbox": _world_bbox(pos, ev.matrix_world) if n else None,

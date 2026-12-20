@@ -674,7 +674,7 @@ def run_multi_object():
     utils = common.addon_module("utils")
     depsgraph = bpy.context.evaluated_depsgraph_get()
     count = utils.evaluated_particle_count(bpy.context, bpy.data.objects["BunnyArray"])
-    REC.check("particle count of the input after modifiers", count == 2 * 7706, count)
+    REC.check("particle count of the input after modifiers", count == (2 * 7706, 0), count)
     problem = utils.registration_problem(bpy.context)
     REC.check("camera cannot be added: not a mesh", problem is not None and "not a mesh" in problem and not bpy.ops.splashsurf_studio.register.poll(), problem)
     bpy.context.view_layer.objects.active = common.entry_for(bpy.data.objects["Knot"]).surface_pointer
@@ -687,6 +687,8 @@ def run_multi_object():
     bpy.context.view_layer.objects.active = plain
     REC.check("an unregistered mesh can be added", utils.registration_problem(bpy.context) is None and bpy.ops.splashsurf_studio.register.poll(), utils.registration_problem(bpy.context))
     bpy.data.objects.remove(plain)
+
+    run_point_inputs(scene, utils)
 
     # Saving and reopening the file keeps the setup working
     # Next to the scene (not in the results, which become the references)
@@ -720,6 +722,111 @@ def run_multi_object():
         REC.check("regenerated surface: Copy Transforms constraint", s["constraints"] == match_constraint("Hilbert"), s["constraints"])
         REC.note(f"regenerated surface after deleting the surface object has the materials {s['materials']} (before: ['HilbertColor'])")
         REC.check("regenerated surface: in the scene", s["object"] in scene.objects, s["object"])
+
+
+def points_and_grid_tree(name):
+    """Geometry Nodes: the input vertices as points (with their attributes) and a separate 3 x 3 grid mesh at z = 5"""
+    tree = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    tree.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    nodes, links = tree.nodes, tree.links
+    group_in, group_out = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput")
+    to_points = nodes.new("GeometryNodeMeshToPoints")
+    links.new(group_in.outputs[0], to_points.inputs["Mesh"])
+    grid = nodes.new("GeometryNodeMeshGrid")
+    grid.inputs["Vertices X"].default_value = 3
+    grid.inputs["Vertices Y"].default_value = 3
+    move = nodes.new("GeometryNodeTransform")
+    move.inputs["Translation"].default_value = (0.0, 0.0, 5.0)
+    links.new(grid.outputs[0], move.inputs["Geometry"])
+    join = nodes.new("GeometryNodeJoinGeometry")
+    links.new(move.outputs[0], join.inputs[0])
+    links.new(to_points.outputs[0], join.inputs[0])
+    links.new(join.outputs[0], group_out.inputs[0])
+    return tree
+
+
+def attribute_names(obj):
+    return [a.name for a in obj.viewport_reconstruction_properties.attributes]
+
+
+def run_point_inputs(scene, utils):
+    """Points as input: Geometry Nodes points (with a mesh next to them) and a point cloud object"""
+    points, _ = common.read_particles("cube_2366_particles.vtk")
+    points = np.asarray(points, dtype=np.float32)
+    temperature = points[:, 0] - points[:, 0].min()
+    template = bpy.data.objects["CubeGenerateOff"].viewport_reconstruction_properties
+    settings = {k: getattr(template, k) for k in ("particle_radius", "smoothing_length", "iso_surface_threshold", "rest_density", "cube_size")}
+    lo, hi = points.min(0), points.max(0)
+
+    def surface_covers_points(label, s):
+        if not REC.check(f"{label}: surface exists", s is not None and s["vertices"] > 0, s and s["vertices"]):
+            return
+        bbox = np.array(s["bbox"])
+        error = max(np.abs(bbox[0] - lo).max(), np.abs(bbox[1] - hi).max())
+        REC.check(f"{label}: surface covers the points (and nothing else)", error < 0.1, f"max deviation {error:.4f}")
+
+    # Geometry Nodes that output the particles as points plus a separate mesh
+    obj = common.particle_object(scene, "PointsGN", points, {"temperature": temperature})
+    obj.location = (3.0, 0.0, 0.0)
+    obj.modifiers.new("PointsAndGrid", "NODES").node_group = points_and_grid_tree("PointsAndGrid")
+    bpy.context.view_layer.update()
+    common.register_object(obj, viewport=settings, render=settings)
+    bpy.context.view_layer.update()
+    counts = utils.evaluated_particle_count(bpy.context, obj)
+    REC.check("Geometry Nodes points: counted next to the mesh vertices", counts == (9, len(points)), counts)
+    REC.check("Geometry Nodes points: attribute missing on the mesh not offered with mesh and points", "temperature" not in attribute_names(obj), attribute_names(obj))
+
+    obj.splashsurf_particle_source = "MESH"
+    bpy.context.view_layer.update()
+    counts = utils.evaluated_particle_count(bpy.context, obj)
+    REC.check("particles from the mesh vertices only", counts == (9, 0), counts)
+
+    obj.splashsurf_particle_source = "POINTS"
+    bpy.context.view_layer.update()
+    counts = utils.evaluated_particle_count(bpy.context, obj)
+    REC.check("particles from the points only", counts == (0, len(points)), counts)
+    REC.check("points only: attribute of the points offered", "temperature" in attribute_names(obj), attribute_names(obj))
+    for attr in obj.viewport_reconstruction_properties.attributes:
+        attr.interpolate = attr.name == "temperature"
+    scene.frame_set(2)
+    scene.frame_set(1)
+    s = surface(REC.step("points_gn"), "PointsGN")
+    surface_covers_points("Geometry Nodes points", s)
+    if s is not None:
+        check_interpolated("Geometry Nodes points", s, {"temperature": (0.0, float(temperature.max()))})
+
+    # The attribute lists follow the input: new attributes appear, selected ones are kept while they are missing
+    pressure = obj.data.attributes.new("pressure", "FLOAT", "POINT")
+    pressure.data.foreach_set("value", np.ones(len(points), np.float32))
+    obj.data.attributes.remove(obj.data.attributes["temperature"])
+    obj.data.update()
+    scene.frame_set(2)
+    names = attribute_names(obj)
+    REC.check("attribute list: new attribute added on frame change", "pressure" in names, names)
+    selected = [a.name for a in obj.viewport_reconstruction_properties.attributes if a.interpolate]
+    REC.check("attribute list: missing selected attribute kept", selected == ["temperature"], selected)
+    s = surface(REC.step("points_gn_attribute_missing"), "PointsGN")
+    REC.check("missing attribute skipped, surface still reconstructed", s is not None and s["vertices"] > 0 and "temperature" not in s["attributes"], s and list(s["attributes"]))
+    unselected = obj.render_reconstruction_properties.attributes
+    # (Mesh to Points also gives the points a radius attribute)
+    REC.check("attribute list: unselected missing attribute removed (render list)", sorted(a.name for a in unselected) == ["pressure", "radius"], [a.name for a in unselected])
+
+    # A point cloud object
+    cloud = bpy.data.objects.new("PointCloudInput", common.new_point_cloud("PointCloudInput", points))
+    scene.collection.objects.link(cloud)
+    cloud.location = (3.0, 2.0, 0.0)
+    bpy.context.view_layer.objects.active = cloud
+    REC.check("point cloud object can be added", utils.registration_problem(bpy.context) is None, utils.registration_problem(bpy.context))
+    common.register_object(cloud, viewport=settings, render=settings)
+    bpy.context.view_layer.update()
+    counts = utils.evaluated_particle_count(bpy.context, cloud)
+    REC.check("point cloud object: particle count", counts == (0, len(points)), counts)
+    scene.frame_set(1)
+    entry = entries_by_name(REC.step("point_cloud_object"))["PointCloudInput"]
+    surface_covers_points("point cloud object", entry["surface"])
+    if entry["surface"] is not None:
+        REC.check("point cloud object: Copy Transforms constraint", entry["surface"]["constraints"] == match_constraint("PointCloudInput"), entry["surface"]["constraints"])
 
 
 # ---------------------------------------------------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 import bpy
 import importlib
 
-from .utils import get_selected_data_object, get_selected_entry, registration_problem, evaluated_particle_count, reconstruction_properties_panel, draw_attribute_list
+from .utils import get_selected_data_object, get_selected_entry, registration_problem, evaluated_particle_count, reconstruction_properties_panel, draw_attribute_list, INPUT_OBJECT_TYPES
 
 class SPSF_Panel:
     bl_space_type = 'VIEW_3D'
@@ -53,6 +53,20 @@ class SPSF_Error_Log_Panel(SPSF_Panel, bpy.types.Panel):
         layout.operator("splashsurf_studio.show_error", icon='INFO', text="Expand Error")
         layout.operator("splashsurf_studio.clear_errors", icon='TRASH')
 
+def draw_particle_count(layout, obj, counts):
+    """Number of particles of an input object, split into mesh vertices and points if it has both"""
+    if counts is None:
+        return
+    vertices, points = counts
+    if vertices + points == 0:
+        layout.label(text=f"'{obj.name}' has no particles", icon='ERROR')
+        return
+    layout.label(text=f"'{obj.name}': {vertices + points:,} particles", icon='POINTCLOUD_DATA')
+    if vertices > 0 and points > 0:
+        row = layout.row()
+        row.enabled = False
+        row.label(text=f"{vertices:,} vertices, {points:,} points", icon='BLANK1')
+
 class SPSF_Selection_Panel(SPSF_Panel, bpy.types.Panel):
     bl_label = "Select Input"
     bl_idname = "SPSF_PT_select"
@@ -64,7 +78,7 @@ class SPSF_Selection_Panel(SPSF_Panel, bpy.types.Panel):
         if len(props.data_objs) == 0:
             # First steps, as long as nothing is registered
             col = layout.box().column(align=True)
-            col.label(text="1. Select the particle object (a mesh)")
+            col.label(text="1. Select a mesh or point cloud object")
             col.label(text="2. Click + to add it")
             col.label(text="3. Click Activate Reconstruction")
         
@@ -77,21 +91,17 @@ class SPSF_Selection_Panel(SPSF_Panel, bpy.types.Panel):
         # The registered object of the active object, or what + would do with the active object
         entry = get_selected_entry(context)
         if entry is not None:
-            count = evaluated_particle_count(context, entry.data_pointer)
-            if count == 0:
-                layout.label(text=f"'{entry.data_pointer.name}' has no particles (vertices)", icon='ERROR')
-            elif count is not None:
-                layout.label(text=f"'{entry.data_pointer.name}': {count:,} particles", icon='POINTCLOUD_DATA')
-            layout.prop(entry, "match_transforms", text=f"Match Transforms of '{entry.data_pointer.name}'")
+            obj = entry.data_pointer
+            draw_particle_count(layout, obj, evaluated_particle_count(context, obj))
+            layout.prop(obj, "splashsurf_particle_source", text="From")
+            layout.prop(entry, "match_transforms", text=f"Match Transforms of '{obj.name}'")
         else:
             problem = registration_problem(context)
             if problem is not None:
                 layout.label(text=problem, icon='INFO')
             else:
                 obj = context.active_object
-                count = evaluated_particle_count(context, obj)
-                if count is not None:
-                    layout.label(text=f"'{obj.name}': {count:,} particles", icon='POINTCLOUD_DATA' if count > 0 else 'ERROR')
+                draw_particle_count(layout, obj, evaluated_particle_count(context, obj))
                 layout.label(text="Click + to add it", icon='INFO')
         
         if len(props.data_objs) > 1:
@@ -165,7 +175,7 @@ class SPSF_Render_Settings_Panel(SPSF_Panel, bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         obj = get_selected_data_object(context)
-        return obj is not None and obj.type == 'MESH'
+        return obj is not None and obj.type in INPUT_OBJECT_TYPES
     
     def draw(self, context):
         layout = self.layout
