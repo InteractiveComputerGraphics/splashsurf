@@ -1,0 +1,599 @@
+"""Runs the scenario of one test scene: renders it, records statistics of the surfaces and checks the expected behavior
+
+Usage: blender -b <scene>.blend --python run_scene.py -- <result dir>
+
+Writes <result dir>/<scene>/results.json and the rendered images. Every step stores the statistics of all registered
+objects ("stats"), and the checks of the expected behavior are listed in "checks".
+"""
+
+import json
+import os
+import sys
+import traceback
+
+import bpy
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import common  # noqa: E402
+
+PROPERTY_SKIP = {"rna_type", "name", "type", "attributes", "selected_attribute_num"}
+MARKER = "test_marker"
+
+
+class Recorder:
+    def __init__(self, out_dir):
+        self.out_dir = out_dir
+        self.steps = []
+        self.checks = []
+        self.notes = []
+        self.events = []
+        self.render_stats = {}
+        os.makedirs(out_dir, exist_ok=True)
+
+    def step(self, name, stats=None, **extra):
+        stats = stats if stats is not None else common.scene_stats(bpy.context.scene)
+        self.steps.append({"name": name, "stats": stats, **extra})
+        return stats
+
+    def check(self, name, passed, detail=""):
+        passed = bool(passed)
+        self.checks.append({"name": name, "passed": passed, "detail": str(detail)})
+        print(f"[{'PASS' if passed else 'FAIL'}] {name}" + (f" ({detail})" if detail and not passed else ""), flush=True)
+        return passed
+
+    def note(self, text):
+        """An observation that is not a pass/fail criterion"""
+        self.notes.append(text)
+        print(f"[NOTE] {text}", flush=True)
+
+    def write(self, extra=None):
+        path = os.path.join(self.out_dir, "results.json")
+        with open(path, "w") as f:
+            json.dump({"steps": self.steps, "checks": self.checks, "notes": self.notes, "events": self.events, **(extra or {})}, f, indent=1)
+        print(f"Wrote {path}")
+
+
+REC = None
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Probes and helpers
+
+
+def probe_frame_change(scene, *_):
+    """Appended after the add-on's handler: records the settings and the surfaces after each frame change"""
+    surfaces = {}
+    for entry in scene.splashsurf_studio.data_objs:
+        if entry.data_pointer is not None:
+            surface = entry.surface_pointer
+            surfaces[entry.data_pointer.name] = len(surface.data.vertices) if surface is not None else None
+    REC.events.append(
+        {
+            "event": "frame_change_post",
+            "frame": scene.frame_current,
+            "subframe": round(scene.frame_subframe, 4),
+            "rendering": scene.splashsurf_studio.rendering,
+            "surface_vertices": surfaces,
+        }
+    )
+
+
+def probe_render_post(scene, *_):
+    """Records the state of the surfaces that were just rendered"""
+    REC.events.append({"event": "render_post", "frame": scene.frame_current, "rendering": scene.splashsurf_studio.rendering})
+    try:
+        REC.render_stats[scene.frame_current] = common.scene_stats(scene)
+    except Exception:
+        REC.render_stats[scene.frame_current] = {"exception": traceback.format_exc()}
+
+
+def install_probes():
+    bpy.app.handlers.frame_change_post.append(probe_frame_change)
+    bpy.app.handlers.render_post.append(probe_render_post)
+
+
+def render(name, frames=None):
+    """Renders the frames as an animation (or a still of the current frame if frames is None)"""
+    scene = bpy.context.scene
+    REC.render_stats = {}
+    REC.events.append({"event": "render", "name": name})
+    if frames is None:
+        scene.render.filepath = os.path.join(REC.out_dir, f"{name}.png")
+        bpy.ops.render.render(write_still=True)
+        images = [os.path.basename(scene.render.filepath)]
+    else:
+        old = scene.frame_start, scene.frame_end
+        images = []
+        # Each frame is rendered as an animation of one frame to allow an arbitrary order
+        for frame in frames:
+            scene.frame_start = scene.frame_end = frame
+            scene.render.filepath = os.path.join(REC.out_dir, f"{name}_####")
+            bpy.ops.render.render(animation=True)
+            images.append(f"{name}_{frame:04d}.png")
+        scene.frame_start, scene.frame_end = old
+    stats = dict(REC.render_stats)
+    REC.steps.append({"name": name, "render": True, "images": images, "stats_per_frame": {str(k): v for k, v in stats.items()}})
+    return stats
+
+
+def entries_by_name(stats):
+    return {e["input"]["object"]: e for e in stats["entries"]}
+
+
+def surface(stats, name):
+    return entries_by_name(stats)[name]["surface"]
+
+
+def props_dict(props):
+    result = {}
+    for prop in props.bl_rna.properties:
+        if prop.identifier in PROPERTY_SKIP:
+            continue
+        value = getattr(props, prop.identifier)
+        if hasattr(value, "__len__") and not isinstance(value, str):
+            value = [round(v, 5) for v in value]
+        elif isinstance(value, float):
+            value = round(value, 5)
+        result[prop.identifier] = value
+    result["interpolate"] = sorted(a.name for a in props.attributes if a.interpolate)
+    return result
+
+
+def differing(a, b):
+    return {k: (a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)}
+
+
+def mark_surfaces():
+    """Adds a marker attribute to all surfaces: an update of a surface replaces its geometry and removes the marker"""
+    for entry in bpy.context.scene.splashsurf_studio.data_objs:
+        surface = entry.surface_pointer
+        if surface is not None and surface.type == "MESH" and MARKER not in surface.data.attributes:
+            surface.data.attributes.new(MARKER, "FLOAT", "POINT")
+
+
+def check_updated(label, stats, names):
+    for name in names:
+        s = entries_by_name(stats)[name]["surface"]
+        REC.check(f"{label}: {name} surface updated", s is not None and MARKER not in s["attributes"], s and list(s["attributes"]))
+
+
+def check_surface_basics(name, s, materials, target=None):
+    target = target or name
+    ok = REC.check(f"{name}: surface exists", s is not None and s["vertices"] > 0, s and s["vertices"])
+    if not ok:
+        return False
+    REC.check(f"{name}: only triangles", s["non_triangles"] == 0, s["non_triangles"])
+    REC.check(f"{name}: no degenerate faces", s.get("degenerate_faces", 1) == 0, s.get("degenerate_faces"))
+    REC.check(f"{name}: positive volume (outward normals)", s.get("volume", 0) > 0, s.get("volume"))
+    REC.check(f"{name}: materials {materials}", s["materials"] == materials, s["materials"])
+    REC.check(f"{name}: Copy Transforms constraint", s["constraints"] == [["COPY_TRANSFORMS", target]], s["constraints"])
+    return True
+
+
+def check_normals(name, s, custom):
+    if s is None:
+        return
+    if custom:
+        REC.check(f"{name}: custom normals set", s["has_custom_normals"], s["has_custom_normals"])
+        dot = s["corner_normal_face_dot"]
+        REC.check(f"{name}: smooth custom normals (not faceted)", dot["mean"] < 0.9999, dot)
+        REC.check(f"{name}: custom normals face outwards", dot["below_0"] < 0.001 * s["corners"], dot)
+    else:
+        REC.check(f"{name}: no custom normals", not s["has_custom_normals"], s["has_custom_normals"])
+
+
+def check_interpolated(name, s, attributes):
+    for attr, (lo, hi) in attributes.items():
+        stats = s["attributes"].get(attr) if s else None
+        if REC.check(f"{name}: attribute '{attr}' on points", stats is not None and stats["domain"] == "POINT", stats):
+            REC.check(f"{name}: attribute '{attr}' finite", stats["non_finite"] == 0, stats["non_finite"])
+            REC.check(
+                f"{name}: attribute '{attr}' range within [{lo}, {hi}]",
+                stats["min"] >= lo - 1e-3 and stats["max"] <= hi + 1e-3,
+                (stats["min"], stats["max"]),
+            )
+
+
+def check_surface_follows_input(name, entry, tolerance):
+    """The surface (in the local coordinates of the input) has to enclose the evaluated particles"""
+    s, inp = entry["surface"], entry["input"]
+    if s is None or inp["evaluated_bbox"] is None:
+        return
+    lo, hi = np.array(s["bbox"]), np.array(inp["evaluated_bbox"])
+    error = max(np.abs(lo[0] - hi[0]).max(), np.abs(lo[1] - hi[1]).max())
+    REC.check(f"{name}: surface bounding box matches evaluated particles", error < tolerance, f"max deviation {error:.4f}")
+
+
+def check_world(label, entry, expected=None):
+    """With "Match Transforms" the surface has the transform of the input and covers the particles in world space"""
+    s, inp = entry["surface"], entry["input"]
+    if s is None:
+        return
+    REC.check(f"{label}: surface has the transform of the input", np.allclose(s["matrix_world"], inp["matrix_world"], atol=1e-4), (s["matrix_world"], inp["matrix_world"]))
+    lo, hi = np.array(s["world_bbox"]), np.array(inp["evaluated_world_bbox"])
+    error = max(np.abs(lo[0] - hi[0]).max(), np.abs(lo[1] - hi[1]).max())
+    REC.check(f"{label}: surface covers the particles in world space", error < 0.1, f"max deviation {error:.4f}")
+    if expected is not None:
+        REC.check(f"{label}: input at its keyframed transform", np.allclose(inp["matrix_world"], expected, atol=1e-4), (inp["matrix_world"], np.round(expected, 4).tolist()))
+
+
+def keyframed_matrix(keys, frame, rotation_x=0.0, scale=(1.0, 1.0, 1.0), base=(0.0, 0.0, 0.0)):
+    """Matrix of linear keyframes {frame: (location, rotation around z in degrees)} at a frame (Euler XYZ)"""
+    (f0, (l0, a0)), (f1, (l1, a1)) = sorted(keys.items())
+    t = min(max((frame - f0) / (f1 - f0), 0.0), 1.0)
+    location = np.array(base) + (1 - t) * np.array(l0) + t * np.array(l1)
+    az, ax = np.radians((1 - t) * a0 + t * a1), np.radians(rotation_x)
+    rz = np.array([[np.cos(az), -np.sin(az), 0], [np.sin(az), np.cos(az), 0], [0, 0, 1]])
+    rx = np.array([[1, 0, 0], [0, np.cos(ax), -np.sin(ax)], [0, np.sin(ax), np.cos(ax)]])
+    matrix = np.eye(4)
+    matrix[:3, :3] = rz @ rx @ np.diag(scale)
+    matrix[:3, 3] = location
+    return matrix
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Scenarios
+
+
+def run_single_object():
+    scene = bpy.context.scene
+    name = "Bunny"
+    scene.frame_set(1)
+    viewport = REC.step("viewport")
+    s = surface(viewport, name)
+    if check_surface_basics(name, s, ["BunnyHeight"]):
+        check_normals(name, s, custom=False)
+        check_interpolated(name, s, {"velocity": (-10, 10), "height": (0, 1)})
+        check_surface_follows_input(name, entries_by_name(viewport)[name], 0.1)
+        REC.check(f"{name}: twist modifier evaluated", entries_by_name(viewport)[name]["input"]["evaluated_particles"] == 7706)
+        REC.check(f"{name}: no errors", viewport["errors"] == [], viewport["errors"])
+
+    still = render("still")
+    rs = surface(still[1], name) if 1 in still else None
+    REC.check("still render: surface rendered", rs is not None)
+    if rs is not None:
+        REC.check(
+            "still render: uses the render settings (finer cube size)",
+            rs["vertices"] > 1.5 * s["vertices"],
+            f"{rs['vertices']} render vs {s['vertices']} viewport vertices",
+        )
+
+    anim = render("animation", [1])
+    rs = surface(anim[1], name) if 1 in anim else None
+    if REC.check("animation render: surface rendered", rs is not None):
+        REC.check("animation render: uses the render settings (finer cube size)", rs["vertices"] > 1.5 * s["vertices"], f"{rs['vertices']} vs {s['vertices']}")
+        REC.check("animation render: materials kept", rs["materials"] == ["BunnyHeight"], rs["materials"])
+        check_normals(name + " (render)", rs, custom=True)
+        check_interpolated(name + " (render)", rs, {"velocity": (-10, 10), "height": (0, 1)})
+        REC.check("animation render: mesh cleanup (no degenerate faces)", rs.get("degenerate_faces") == 0, rs.get("degenerate_faces"))
+
+    REC.step("after_render")
+    scene.frame_set(1)
+    again = REC.step("viewport_again")
+    s2 = surface(again, name)
+    REC.check("viewport after render: back to viewport settings", s2 and s2["vertices"] == s["vertices"], s2 and s2["vertices"])
+    REC.check("viewport after render: materials kept", s2 and s2["materials"] == ["BunnyHeight"], s2 and s2["materials"])
+
+    # Keyframed transform of the bunny and of its parent (no Sequence Loader involved)
+    base = tuple(bpy.data.objects[name]["test_base_location"])
+
+    def expected_matrix(frame):
+        parent = keyframed_matrix(BUNNY_PARENT_KEYS, frame)
+        return parent @ keyframed_matrix(BUNNY_KEYS, frame, rotation_x=90.0, scale=(1.15, 1.0, 0.9), base=base)
+
+    for frame in (3, 5, 2):
+        scene.frame_set(frame)
+        entry = entries_by_name(REC.step(f"transform_{frame}"))[name]
+        st = entry["surface"]
+        if not REC.check(f"transform frame {frame}: surface exists", st is not None):
+            continue
+        check_world(f"transform frame {frame}", entry, expected_matrix(frame))
+        # The particles do not change, so the surface in local coordinates does not depend on the transform
+        REC.check(f"transform frame {frame}: same local surface as frame 1", st["vertices"] == s["vertices"] and np.allclose(st["bbox"], s["bbox"], atol=1e-4), f"{st['vertices']} vs {s['vertices']}")
+        REC.check(f"transform frame {frame}: materials kept", st["materials"] == ["BunnyHeight"], st["materials"])
+
+    moved = render("animation_transformed", [5])
+    rs5 = surface(moved[5], name) if 5 in moved else None
+    if REC.check("transformed render: surface rendered", rs5 is not None):
+        check_world("transformed render", entries_by_name(moved[5])[name], expected_matrix(5))
+        REC.check("transformed render: same local surface as the render of frame 1", rs is not None and rs5["vertices"] == rs["vertices"], f"{rs5['vertices']} vs {rs and rs['vertices']}")
+
+    # "Match Transforms" off: the surface has no keyframes of its own and stays at the origin
+    scene.splashsurf_studio.match_transforms = False
+    scene.frame_set(3)
+    st = surface(REC.step("transform_match_off"), name)
+    if REC.check("Match Transforms off: surface exists", st is not None):
+        REC.check("Match Transforms off: no constraint", st["constraints"] == [], st["constraints"])
+        REC.check("Match Transforms off: surface keeps its own (identity) transform", np.allclose(st["matrix_world"], np.eye(4), atol=1e-4), st["matrix_world"])
+    scene.splashsurf_studio.match_transforms = True
+    scene.frame_set(3)
+    entry = entries_by_name(REC.step("transform_match_on_again"))[name]
+    if REC.check("Match Transforms on again: surface exists", entry["surface"] is not None):
+        REC.check("Match Transforms on again: one constraint", entry["surface"]["constraints"] == [["COPY_TRANSFORMS", name]], entry["surface"]["constraints"])
+        check_world("Match Transforms on again", entry, expected_matrix(3))
+
+
+# Keyframes of the bunny scene (see build_scenes.py)
+BUNNY_PARENT_KEYS = {1: ((0.0, 0.0, 0.0), 0.0), 5: ((0.35, 0.2, 0.0), 30.0)}
+BUNNY_KEYS = {1: ((0.0, 0.0, 0.0), 20.0), 5: ((0.0, 0.0, 0.15), 50.0)}
+
+SEQUENCE_COUNTS = {f: 1673 + 4 * (f - 1) for f in range(1, 9)}
+SEQUENCE_ATTRIBUTES = {"bseq_speed": (0.0, 1.0), "bseq_velocity": (-1.0, 0.5)}
+# Keyframes of the scene (see build_scenes.py)
+SEQUENCE_INPUT_KEYS = {1: ((0.0, 0.0, 0.0), 0.0), 8: ((0.35, 0.1, 0.0), 25.0)}
+SEQUENCE_SURFACE_KEYS = {1: ((0.0, 0.0, 0.3), 0.0), 8: ((0.0, 0.0, 0.65), 0.0)}
+
+
+def run_sequence():
+    scene = bpy.context.scene
+    name = "DropSequence"
+    props = scene.splashsurf_studio
+    REC.check("Sequence Loader handler runs before the add-on", bpy.app.handlers.frame_change_post[0].__name__ == "update_obj", [h.__name__ for h in bpy.app.handlers.frame_change_post])
+
+    in_order = {}
+    for frame in range(1, 9):
+        scene.frame_set(frame)
+        stats = REC.step(f"viewport_{frame}")
+        entry = entries_by_name(stats)[name]
+        s = entry["surface"]
+        in_order[frame] = s
+        REC.check(f"frame {frame}: sequence file loaded", entry["input"].get("sequence_file") == f"drop_{frame:04d}.vtk", entry["input"].get("sequence_file"))
+        REC.check(f"frame {frame}: particle count", entry["input"]["particles"] == SEQUENCE_COUNTS[frame], entry["input"]["particles"])
+        if check_surface_basics(f"{name} frame {frame}", s, ["DropSpeed"], target=name):
+            cached = frame in (3, 6)
+            REC.check(f"frame {frame}: cached frame uses cache", s["mesh_cached"] == cached, s["mesh_cached"])
+            # Cached frames are generated with the render settings
+            check_normals(f"{name} frame {frame}", s, custom=cached)
+            check_interpolated(f"{name} frame {frame}", s, SEQUENCE_ATTRIBUTES)
+            REC.check(f"frame {frame}: speed attribute reaches 1 (falling drop)", s["attributes"]["bseq_speed"]["max"] > 0.9, s["attributes"]["bseq_speed"]["max"])
+            check_surface_follows_input(f"{name} frame {frame}", entry, 0.1)
+            check_world(f"{name} frame {frame}", entry, keyframed_matrix(SEQUENCE_INPUT_KEYS, frame))
+        REC.check(f"frame {frame}: no errors", stats["errors"] == [], stats["errors"])
+    hashes = [in_order[f]["positions_hash"] for f in range(1, 9) if in_order[f]]
+    REC.check("surface changes every frame", len(set(hashes)) == 8, hashes)
+    cached_frames = sorted(int(k) for k in common.scene_stats(scene)["cached_meshes"])
+    REC.check("frames 3 and 6 cached", cached_frames == [3, 6], cached_frames)
+
+    for frame in (5, 2, 7, 3, 6, 3):
+        scene.frame_set(frame)
+        stats = REC.step(f"out_of_order_{frame}")
+        s = surface(stats, name)
+        check_world(f"out of order frame {frame}", entries_by_name(stats)[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame))
+        ref = in_order[frame]
+        if s is None or ref is None:
+            REC.check(f"out of order frame {frame}: surface exists", False)
+            continue
+        same_size = s["vertices"] == ref["vertices"] and s["faces"] == ref["faces"]
+        REC.check(f"out of order frame {frame}: same surface as in order", same_size and np.allclose(s["bbox"], ref["bbox"], atol=1e-4), f"{s['vertices']} vs {ref['vertices']}")
+        if frame in (3, 6):
+            REC.check(f"out of order frame {frame}: same cached mesh", s["mesh"] == ref["mesh"] and s["positions_hash"] == ref["positions_hash"], (s["mesh"], ref["mesh"]))
+        REC.check(f"out of order frame {frame}: materials kept", s["materials"] == ["DropSpeed"], s["materials"])
+
+    props.use_cache_during_render = True
+    rendered = render("render_cached", list(range(1, 9)))
+    for frame in range(1, 9):
+        rs = surface(rendered[frame], name) if frame in rendered else None
+        if not REC.check(f"render frame {frame}: surface rendered", rs is not None):
+            continue
+        REC.check(f"render frame {frame}: materials kept", rs["materials"] == ["DropSpeed"], rs["materials"])
+        check_world(f"render frame {frame}", entries_by_name(rendered[frame])[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame))
+        check_normals(f"{name} render frame {frame}", rs, custom=True)
+        check_interpolated(f"{name} render frame {frame}", rs, SEQUENCE_ATTRIBUTES)
+        if frame in (3, 6):
+            REC.check(f"render frame {frame}: cached mesh used", rs["mesh"] == in_order[frame]["mesh"] and rs["positions_hash"] == in_order[frame]["positions_hash"], rs["mesh"])
+        else:
+            REC.check(f"render frame {frame}: render settings (finer than viewport)", rs["vertices"] > 1.5 * in_order[frame]["vertices"], f"{rs['vertices']} vs {in_order[frame]['vertices']}")
+
+    render_vertices = {f: surface(rendered[f], name)["vertices"] for f in rendered if surface(rendered[f], name)}
+
+    props.use_cache_during_render = False
+    rendered = render("render_uncached", [3])
+    rs = surface(rendered[3], name) if 3 in rendered else None
+    if REC.check("render without cache: surface rendered", rs is not None):
+        REC.check("render without cache: not the cached mesh", not rs["mesh_cached"], rs["mesh"])
+        cached = in_order[3]
+        REC.check("render without cache: same result as the cached render settings", rs["vertices"] == cached["vertices"] and np.allclose(rs["bbox"], cached["bbox"], atol=1e-4), f"{rs['vertices']} vs {cached['vertices']}")
+        REC.check("render without cache: materials kept", rs["materials"] == ["DropSpeed"], rs["materials"])
+
+    scene.frame_set(3)
+    s = surface(REC.step("viewport_3_after_render"), name)
+    REC.check("viewport after render: cached frame still cached", s and s["mesh"] == in_order[3]["mesh"], s and s["mesh"])
+    scene.frame_set(4)
+    s = surface(REC.step("viewport_4_after_render"), name)
+    REC.check("viewport after render: viewport settings again", s and s["vertices"] == in_order[4]["vertices"] and not s["has_custom_normals"], s and s["vertices"])
+    REC.check("viewport after render: materials kept", s and s["materials"] == ["DropSpeed"], s and s["materials"])
+
+    # "Match Transforms" off: the surface keeps its own (keyframed) transform
+    props.match_transforms = False
+    for frame in (2, 7):
+        scene.frame_set(frame)
+        entry = entries_by_name(REC.step(f"match_transforms_off_{frame}"))[name]
+        s = entry["surface"]
+        if not REC.check(f"Match Transforms off, frame {frame}: surface exists", s is not None):
+            continue
+        REC.check(f"Match Transforms off, frame {frame}: no constraint", s["constraints"] == [], s["constraints"])
+        location, expected = np.array(s["matrix_world"])[:3, 3], keyframed_matrix(SEQUENCE_SURFACE_KEYS, frame)[:3, 3]
+        REC.check(f"Match Transforms off, frame {frame}: surface at its own keyframed location", np.allclose(location, expected, atol=1e-4), (location.tolist(), expected.tolist()))
+        check_surface_follows_input(f"Match Transforms off, frame {frame}", entry, 0.1)
+        REC.check(f"Match Transforms off, frame {frame}: materials kept", s["materials"] == ["DropSpeed"], s["materials"])
+    props.match_transforms = True
+    scene.frame_set(5)
+    entry = entries_by_name(REC.step("match_transforms_on_again"))[name]
+    if REC.check("Match Transforms on again: surface exists", entry["surface"] is not None):
+        REC.check("Match Transforms on again: one constraint", entry["surface"]["constraints"] == [["COPY_TRANSFORMS", name]], entry["surface"]["constraints"])
+        check_world("Match Transforms on again", entry, keyframed_matrix(SEQUENCE_INPUT_KEYS, 5))
+
+    # Motion blur: Blender evaluates subframes around each rendered frame (frame 6 is cached, frame 5 before it is not)
+    scene.render.use_motion_blur = True
+    first_event = len(REC.events)
+    rendered = render("motion_blur", [4, 6])
+    scene.render.use_motion_blur = False
+    events = [e for e in REC.events[first_event:] if e["event"] == "frame_change_post" and e["rendering"]]
+    subframes = sorted({(e["frame"], e["subframe"]) for e in events})
+    REC.note(f"motion blur render of frames 4 and 6 evaluated the (frame, subframe) pairs {subframes}")
+    for frame in (4, 6):
+        rs = surface(rendered[frame], name) if frame in rendered else None
+        if not REC.check(f"motion blur frame {frame}: surface rendered", rs is not None):
+            continue
+        REC.check(f"motion blur frame {frame}: surface of the frame (render settings)", rs["vertices"] == render_vertices.get(frame), f"{rs['vertices']} vs {render_vertices.get(frame)}")
+        check_world(f"motion blur frame {frame}", entries_by_name(rendered[frame])[name], keyframed_matrix(SEQUENCE_INPUT_KEYS, frame))
+        REC.check(f"motion blur frame {frame}: materials kept", rs["materials"] == ["DropSpeed"], rs["materials"])
+        # Rebuilding the surface at subframes multiplies the reconstruction time and changes the topology within the
+        # shutter time (the particles of a subframe before the frame belong to the previous file of the sequence)
+        counts = sorted({e["surface_vertices"][name] for e in events if frame - 1 < e["frame"] + e["subframe"] < frame + 1})
+        REC.check(f"motion blur frame {frame}: surface not rebuilt at subframes", len(counts) == 1, f"vertex counts within the shutter: {counts}")
+
+
+def run_multi_object():
+    scene = bpy.context.scene
+    mark_surfaces()
+    scene.frame_set(1)
+    stats = REC.step("viewport")
+    entries = entries_by_name(stats)
+    check_updated("viewport", stats, ["Knot", "Hilbert", "BunnyArray", "CubeEmptyAabb"])
+    knot, hilbert, bunny = entries["Knot"]["surface"], entries["Hilbert"]["surface"], entries["BunnyArray"]["surface"]
+
+    if check_surface_basics("Knot", knot, ["KnotColor"]):
+        REC.check("Knot: mesh AABB clamps the surface (x <= 0.4)", knot["bbox"][1][0] <= 0.4 + 1e-4, knot["bbox"])
+        REC.check("Knot: mesh AABB cuts the surface (x reaches 0.4)", knot["bbox"][1][0] >= 0.4 - 1e-3, knot["bbox"])
+    if check_surface_basics("Hilbert", hilbert, ["HilbertColor"]):
+        check_normals("Hilbert", hilbert, custom=True)
+        REC.check("Hilbert: INT attribute not interpolated", "id" not in hilbert["attributes"], list(hilbert["attributes"]))
+        REC.check("Hilbert: smoothing weights in the output", any("weight" in a.lower() or a == "sw" for a in hilbert["attributes"]), list(hilbert["attributes"]))
+        check_surface_follows_input("Hilbert", entries["Hilbert"], 0.1)
+    REC.check("BunnyArray: array modifier doubles the particles", entries["BunnyArray"]["input"]["evaluated_particles"] == 2 * 7706, entries["BunnyArray"]["input"]["evaluated_particles"])
+    if REC.check("BunnyArray: surface with interpolated attribute despite the modifier", bunny is not None and bunny["vertices"] > 0 and MARKER not in bunny["attributes"], stats["errors"]):
+        check_interpolated("BunnyArray", bunny, {"velocity": (-10, 10)})
+        check_surface_follows_input("BunnyArray", entries["BunnyArray"], 0.1)
+    REC.check("CubeGenerateOff: no surface", entries["CubeGenerateOff"]["surface"] is None, entries["CubeGenerateOff"]["surface"])
+    empty = entries["CubeEmptyAabb"]["surface"]
+    REC.check("CubeEmptyAabb: empty surface", empty is not None and empty["vertices"] == 0, empty and empty["vertices"])
+    error_objects = [e[0] for e in stats["errors"]]
+    REC.check("errors: only expected objects", set(error_objects) <= {"CubeEmptyAabb", "BunnyArray"}, stats["errors"])
+
+    still = render("still")
+    rs = still.get(1)
+    REC.check("still render: all surfaces rendered", rs is not None and all(surface(rs, n) is not None for n in ("Knot", "Hilbert")))
+
+    # Property round trips: Copy to Render and the CLI string
+    utils = common.addon_module("utils")
+    knot_obj, cube_obj = bpy.data.objects["Knot"], bpy.data.objects["CubeGenerateOff"]
+    source = knot_obj.viewport_reconstruction_properties
+    nondefault = {
+        "particle_radius": 0.03,
+        "rest_density": 997.0,
+        "cube_size": 0.8,
+        "smoothing_length": 2.5,
+        "iso_surface_threshold": 0.55,
+        "output_smoothing_weights": True,
+        "mesh_smoothing_weights_normalization": 13.0,
+        "mesh_smoothing_iters": 7,
+        "normals_smoothing_iters": 3,
+        "compute_normals": True,
+        "sph_normals": True,
+        "set_split_normals": True,
+        "mesh_cleanup": False,
+        "mesh_cleanup_limit_snapping_distance": True,
+        "mesh_cleanup_snapping_distance": 0.4,
+        "subdomain_grid": False,
+        "subdomain_grid_auto_disable": False,
+        "subdomain_num_cubes_per_dim": 32,
+        "particle_aabb": True,
+        "particle_aabb_min": (-3.0, -2.0, -1.0),
+        "particle_aabb_max": (1.0, 2.0, 3.0),
+        "mesh_aabb": True,
+        "mesh_aabb_min": (-1.5, -1.5, -1.5),
+        "mesh_aabb_max": (0.4, 2.0, 2.0),
+        "mesh_aabb_clamp_vertices": True,
+    }
+    saved = props_dict(source)
+    missing = set(props_dict(source)) - set(nondefault) - {"interpolate"}
+    REC.check("property test covers all reconstruction properties", not missing, sorted(missing))
+    for key, value in nondefault.items():
+        setattr(source, key, value)
+    expected = props_dict(source)
+
+    bpy.context.view_layer.objects.active = knot_obj
+    render_before = props_dict(knot_obj.render_reconstruction_properties)
+    # Different values in the target, such that every property that is not copied shows up
+    for key, value in nondefault.items():
+        if isinstance(value, bool):
+            other = not value
+        elif isinstance(value, tuple):
+            other = tuple(v + 0.25 for v in value)
+        else:
+            other = value + 1
+        setattr(knot_obj.render_reconstruction_properties, key, other)
+    bpy.ops.splashsurf_studio.copy_to_render()
+    REC.check("Copy to Render copies all properties", not differing(expected, props_dict(knot_obj.render_reconstruction_properties)), differing(expected, props_dict(knot_obj.render_reconstruction_properties)))
+    REC.check("Copy to Render keeps the type", knot_obj.render_reconstruction_properties.type == "RENDER", knot_obj.render_reconstruction_properties.type)
+
+    cli = utils.props_to_cli_string(source)
+    REC.events.append({"event": "cli_string", "value": cli})
+    target = cube_obj.viewport_reconstruction_properties
+    utils.args_to_props(utils.get_args_from_cli_string(cli), target)
+    REC.check("CLI string round trip keeps all properties", not differing(expected, props_dict(target)), differing(expected, props_dict(target)))
+
+    # Restore the original properties to not affect the reloaded scene
+    for key in nondefault:
+        setattr(source, key, saved[key])
+    for key, value in render_before.items():
+        if key != "interpolate":
+            setattr(knot_obj.render_reconstruction_properties, key, value)
+
+    # Saving and reopening the file keeps the setup working
+    # Next to the scene (not in the results, which become the references)
+    path = os.path.join(os.path.dirname(bpy.data.filepath), "multi_object_saved.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    scene = bpy.context.scene
+    REC.check("reopened file: frame change handler registered", "generate_mesh" in [h.__name__ for h in bpy.app.handlers.frame_change_post])
+    install_probes()
+    mark_surfaces()
+    scene.frame_set(1)
+    reopened_stats = REC.step("reopened")
+    check_updated("reopened file", reopened_stats, ["Knot", "Hilbert"])
+    reopened = entries_by_name(reopened_stats)
+    for name, before in (("Knot", knot), ("Hilbert", hilbert)):
+        s = reopened[name]["surface"]
+        REC.check(f"reopened file: {name} surface unchanged", s is not None and before is not None and s["vertices"] == before["vertices"], s and s["vertices"])
+        REC.check(f"reopened file: {name} materials kept", s is not None and s["materials"] == [f"{name}Color"], s and s["materials"])
+
+    # Deleting a surface object (like the user would) regenerates it on the next frame change
+    hilbert_surface = common.entry_for(bpy.data.objects["Hilbert"]).surface_pointer
+    bpy.ops.object.select_all(action="DESELECT")
+    hilbert_surface.select_set(True)
+    bpy.context.view_layer.objects.active = hilbert_surface
+    bpy.ops.object.delete()
+    scene.frame_set(1)
+    s = surface(REC.step("after_delete"), "Hilbert")
+    if REC.check("deleted surface object regenerated", s is not None and s["vertices"] == reopened['Hilbert']['surface']['vertices'], s and s["vertices"]):
+        REC.check("regenerated surface: Copy Transforms constraint", s["constraints"] == [["COPY_TRANSFORMS", "Hilbert"]], s["constraints"])
+        REC.note(f"regenerated surface after deleting the surface object has the materials {s['materials']} (before: ['HilbertColor'])")
+        REC.check("regenerated surface: in the scene", s["object"] in scene.objects, s["object"])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def main():
+    global REC
+    result_dir = common.args_after_dashes()[0]
+    scene_name = os.path.splitext(os.path.basename(bpy.data.filepath))[0]
+    REC = Recorder(os.path.join(result_dir, scene_name))
+    install_probes()
+    import pysplashsurf
+
+    info = {"scene": scene_name, "blender": bpy.app.version_string, "pysplashsurf": getattr(pysplashsurf, "__version__", "?")}
+    try:
+        {"single_object": run_single_object, "sequence": run_sequence, "multi_object": run_multi_object}[scene_name]()
+    except Exception:
+        REC.check("scenario finished without exception", False, traceback.format_exc())
+        traceback.print_exc()
+    REC.write(info)
+    failed = [c for c in REC.checks if not c["passed"]]
+    print(f"{scene_name}: {len(REC.checks) - len(failed)}/{len(REC.checks)} checks passed", flush=True)
+
+
+main()
