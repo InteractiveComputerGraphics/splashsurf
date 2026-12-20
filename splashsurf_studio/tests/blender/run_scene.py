@@ -657,6 +657,37 @@ def run_multi_object():
     # Switched off for the Knot again, to check that it is kept in the saved file
     knot_entry.match_transforms = False
 
+    # The list selection follows the active object (input or surface), selecting an entry activates its input
+    names = [e.data_pointer.name for e in props.data_objs]
+    bpy.context.view_layer.objects.active = common.entry_for(bpy.data.objects["Hilbert"]).surface_pointer
+    REC.check("list follows the active surface", props.selected_data_obj_index == names.index("Hilbert"), props.selected_data_obj_index)
+    bpy.context.view_layer.objects.active = bpy.data.objects["BunnyArray"]
+    REC.check("list follows the active input", props.selected_data_obj_index == names.index("BunnyArray"), props.selected_data_obj_index)
+    props.selected_data_obj_index = names.index("Knot")
+    selected = sorted(o.name for o in bpy.context.view_layer.objects.selected)
+    REC.check("selecting an entry activates its input", bpy.context.view_layer.objects.active.name == "Knot" and selected == ["Knot"], (bpy.context.view_layer.objects.active.name, selected))
+    bpy.context.view_layer.objects.active = bpy.data.objects["Camera"]
+    REC.check("no entry for an unregistered active object", props.selected_data_obj_index == -1, props.selected_data_obj_index)
+    REC.check("unregister not possible without a selected entry", not bpy.ops.splashsurf_studio.unregister.poll())
+
+    # Panel helpers: the particle count of an input (after modifiers) and why the active object cannot be added
+    utils = common.addon_module("utils")
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    count = utils.evaluated_particle_count(bpy.context, bpy.data.objects["BunnyArray"])
+    REC.check("particle count of the input after modifiers", count == 2 * 7706, count)
+    problem = utils.registration_problem(bpy.context)
+    REC.check("camera cannot be added: not a mesh", problem is not None and "not a mesh" in problem and not bpy.ops.splashsurf_studio.register.poll(), problem)
+    bpy.context.view_layer.objects.active = common.entry_for(bpy.data.objects["Knot"]).surface_pointer
+    problem = utils.registration_problem(bpy.context)
+    REC.check("surface cannot be added", problem == f"'{bpy.context.view_layer.objects.active.name}' is the surface of 'Knot'", problem)
+    bpy.context.view_layer.objects.active = bpy.data.objects["Knot"]
+    REC.check("input cannot be added twice", utils.registration_problem(bpy.context) == "'Knot' is already added", utils.registration_problem(bpy.context))
+    plain = bpy.data.objects.new("Unregistered", bpy.data.meshes.new("Unregistered"))
+    scene.collection.objects.link(plain)
+    bpy.context.view_layer.objects.active = plain
+    REC.check("an unregistered mesh can be added", utils.registration_problem(bpy.context) is None and bpy.ops.splashsurf_studio.register.poll(), utils.registration_problem(bpy.context))
+    bpy.data.objects.remove(plain)
+
     # Saving and reopening the file keeps the setup working
     # Next to the scene (not in the results, which become the references)
     path = os.path.join(os.path.dirname(bpy.data.filepath), "multi_object_saved.blend")

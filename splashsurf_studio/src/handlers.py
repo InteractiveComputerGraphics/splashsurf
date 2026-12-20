@@ -114,3 +114,32 @@ def get_all_match_transforms(self):
 def set_all_match_transforms(self, value):
     for entry in self.data_objs:
         set_match_transforms(entry, value)
+
+def get_selected_data_obj_index(self):
+    # The list follows the active object (the input or the surface of a registered object)
+    active = bpy.context.view_layer.objects.active if bpy.context.view_layer else None
+    if active is not None:
+        for i, entry in enumerate(self.data_objs):
+            if entry.data_pointer == active or entry.surface_pointer == active:
+                return i
+    elif 0 <= self.unavailable_data_obj_index < len(self.data_objs):
+        return self.unavailable_data_obj_index
+    return -1
+
+def set_selected_data_obj_index(self, index):
+    # Selecting an entry in the list makes its input the active (and only selected) object
+    if not 0 <= index < len(self.data_objs):
+        return
+    obj = self.data_objs[index].data_pointer
+    view_layer = bpy.context.view_layer
+    if view_layer is None:
+        return
+    if obj is None or obj.name not in view_layer.objects:
+        # E.g. a deleted input: it cannot be the active object, but has to be selected to remove it from the list
+        view_layer.objects.active = None
+        self.unavailable_data_obj_index = index
+        return
+    for selected in list(view_layer.objects.selected):
+        selected.select_set(False)
+    obj.select_set(True)
+    view_layer.objects.active = obj

@@ -9,9 +9,36 @@ def get_selected_entry(context):
         return None
     
     for entry in context.scene.splashsurf_studio.data_objs:
-        if entry.data_pointer == obj or entry.surface_pointer == obj:
+        if entry.data_pointer is not None and (entry.data_pointer == obj or entry.surface_pointer == obj):
             return entry
     return None
+
+def registration_problem(context):
+    """Why the active object cannot be registered (None if it can)"""
+    obj = context.active_object
+    if obj is None:
+        return "Select the particle object (a mesh)"
+    for entry in context.scene.splashsurf_studio.data_objs:
+        if entry.data_pointer == obj:
+            return f"'{obj.name}' is already added"
+        if entry.surface_pointer == obj and entry.data_pointer is not None:
+            return f"'{obj.name}' is the surface of '{entry.data_pointer.name}'"
+    if obj.type != 'MESH':
+        return f"'{obj.name}' is not a mesh"
+    return None
+
+def evaluated_particle_count(context, obj):
+    """Number of particles of an input object: the vertices of its evaluated mesh (after modifiers)
+
+    Uses the last evaluation of the view layer (it does not trigger one, so it can be called while drawing).
+    """
+    if obj is None or obj.type != 'MESH':
+        return None
+    try:
+        evaluated = obj.evaluated_get(context.view_layer.depsgraph)
+        return len(evaluated.data.vertices)
+    except (ReferenceError, RuntimeError, AttributeError):
+        return None
 
 def get_selected_data_object(context):
     """Get the currently selected object in the scene that is registered with splashsurf_studio."""
