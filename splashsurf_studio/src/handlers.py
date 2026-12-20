@@ -8,6 +8,12 @@ def generate_mesh(scene):
     if not scene.splashsurf_studio.active:
         return
     
+    # Motion blur evaluates subframes around the rendered frame. The surface of the frame is kept for them: rebuilding
+    # it would multiply the reconstruction time and change its topology within the shutter time (a subframe before the
+    # frame has the particles of the previous frame of a sequence). The motion of the object is still blurred.
+    if scene.frame_subframe != 0.0:
+        return
+    
     update_entries(scene)
 
 def toggle_rendering_on(scene):
@@ -62,10 +68,13 @@ def property_callback(self, context):
                     # Set cached flag to false so that update_reconstruction reuses the mesh data object
                     if entry.surface_pointer is not None and entry.surface_pointer.data.cached:
                         entry.surface_pointer.data.cached = False
+                    
+                    # If the reconstruction fails, the frame is not cached anymore and is reconstructed on the next visit
+                    cached_meshes.get(frame, {}).pop(entry.data_pointer, None)
                 
-                update_reconstruction(scene, entry, use_render_props)
+                updated = update_reconstruction(scene, entry, use_render_props)
                 
-                if cache_frame:
+                if updated and cache_frame:
                     if frame not in cached_meshes:
                         cached_meshes[frame] = {}
                     
