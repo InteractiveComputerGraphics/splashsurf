@@ -109,6 +109,21 @@ def attribute_material(name, attribute, value_range, colors=((0.05, 0.2, 0.8), (
     return mat
 
 
+def color_attribute_material(name, attribute):
+    """Material that emits the color of a "Color Attribute" node, i.e. the render shows the attribute without shading"""
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    color = nt.nodes.new("ShaderNodeVertexColor")
+    color.layer_name = attribute
+    emission = nt.nodes.new("ShaderNodeEmission")
+    output = nt.nodes.new("ShaderNodeOutputMaterial")
+    nt.links.new(color.outputs["Color"], emission.inputs["Color"])
+    nt.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    return mat
+
+
 def solid_material(name, color):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
