@@ -513,6 +513,88 @@ def run_sequence():
         counts = sorted({e["surface_vertices"][name] for e in events if frame - 1 < e["frame"] + e["subframe"] < frame + 1})
         REC.check(f"motion blur frame {frame}: surface not rebuilt at subframes", len(counts) == 1, f"vertex counts within the shutter: {counts}")
 
+    run_motion_blur_velocity(scene, name)
+
+
+def run_motion_blur_velocity(scene, name):
+    """Motion blur of the fluid in Cycles: the streak of the falling drop has to match its motion between frames
+
+    The drop moves by 0.1 per frame but has a velocity of 1 per second, i.e. the simulation has 10 frames per second.
+    Changes the scene (render engine, camera, keyframes), so this has to be the last part of the scenario.
+    """
+    from mathutils import Matrix
+    entry = common.entry_for(bpy.data.objects[name])
+    obj, surf = entry.data_pointer, entry.surface_pointer
+    # Only the motion of the fluid: no transforms, only the surface is rendered
+    surf.animation_data_clear()
+    surf.matrix_basis = Matrix()
+    obj.animation_data.action = None
+    obj.matrix_basis = Matrix()
+    for other in scene.objects:
+        if other.type == "MESH" and other != surf:
+            other.hide_render = True
+    r = scene.render
+    r.engine, r.film_transparent, r.motion_blur_shutter = "CYCLES", True, 1.0
+    r.resolution_x, r.resolution_y, r.resolution_percentage = 200, 200, 100
+    scene.cycles.device, scene.cycles.samples, scene.cycles.use_denoising = "CPU", 128, False
+    scene.cycles.pixel_filter_type = "BOX"
+    scene.camera.animation_data_clear()
+    scene.camera.constraints.clear()
+    scene.camera.parent = None
+    scene.camera.data.type, scene.camera.data.ortho_scale = "ORTHO", 0.5
+    scene.splashsurf_studio.use_cache_during_render = True
+
+    def drop_height(label, frame, blur=True):
+        """Height of the drop in the render and the attributes of the rendered surface"""
+        z = 0.95 - 0.1 * (frame - 1)
+        scene.camera.matrix_world = Matrix.Translation((0.15, -4.0, z)) @ Matrix.Rotation(np.pi / 2, 4, "X")
+        r.use_motion_blur = blur
+        scene.frame_set(frame)
+        r.filepath = os.path.join(REC.out_dir, "streak", f"{label}_{frame}.png")
+        bpy.ops.render.render(write_still=True)
+        image = bpy.data.images.load(r.filepath, check_existing=False)
+        alpha = np.array(image.pixels[:]).reshape(200, 200, 4)[:, :, 3]
+        bpy.data.images.remove(image)
+        rows = np.nonzero(alpha[:, 98:102].max(axis=1) > 0.004)[0]
+        return (rows.max() + 1 - rows.min()) * 0.5 / 200 if len(rows) else 0.0
+
+    def vectors(attr):
+        data = np.empty(3 * len(surf.data.vertices), np.float32)
+        surf.data.attributes[attr].data.foreach_get("vector", data)
+        return data
+
+    frames = {2: "uncached", 3: "cached"}
+    sharp = {frame: drop_height("off", frame, blur=False) for frame in frames}
+    for frame, kind in frames.items():
+        streak = drop_height("no_velocity", frame) - sharp[frame]
+        REC.check(f"motion blur of the fluid ({kind}): none without a velocity attribute", abs(streak) < 0.005, f"{streak:.4f}")
+
+    obj.splashsurf_velocity_attribute = "bseq_velocity"
+    for label, use_fps, expected in (("scene_fps", False, 1.0 / 24.0), ("simulation_fps", True, 0.1)):
+        obj.splashsurf_use_simulation_fps = use_fps
+        obj.splashsurf_simulation_fps = 10.0
+        assert bpy.ops.splashsurf_studio.regenerate_cache() == {"FINISHED"}
+        for frame, kind in frames.items():
+            streak = drop_height(label, frame) - sharp[frame]
+            REC.check(f"motion blur of the fluid ({kind}, {label}): streak matches the motion", abs(streak - expected) < 0.15 * expected + 0.0025, f"{streak:.4f} vs {expected:.4f}")
+            REC.check(f"motion blur of the fluid ({kind}, {label}): cached mesh", surf.data.cached == (kind == "cached"), surf.data.cached)
+            ok = np.allclose(vectors("velocity"), vectors("bseq_velocity") * expected * 24.0, atol=1e-5)
+            REC.check(f"motion blur of the fluid ({kind}, {label}): scaled velocity next to the original attribute", ok)
+
+    # The source does not have to be selected for interpolation
+    for attr in obj.viewport_reconstruction_properties.attributes:
+        attr.interpolate = False
+    scene.frame_set(4)
+    names = set(surf.data.attributes.keys())
+    REC.check("motion blur of the fluid: source not kept on the surface if not selected", "velocity" in names and "bseq_velocity" not in names, sorted(names))
+    for source in ("bseq_speed", "missing"):
+        obj.splashsurf_velocity_attribute = source
+        scene.frame_set(5)
+        names = set(surf.data.attributes.keys())
+        REC.check(f"motion blur of the fluid: unusable attribute '{source}' skipped", len(surf.data.vertices) > 0 and "velocity" not in names, sorted(names))
+        problem = common.addon_module("utils").velocity_attribute_problem(bpy.context, obj)
+        REC.check(f"motion blur of the fluid: unusable attribute '{source}' reported in the panel", problem is not None, problem)
+
 
 def run_multi_object():
     scene = bpy.context.scene

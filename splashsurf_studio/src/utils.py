@@ -167,17 +167,71 @@ def read_input(data_obj, props):
     # Attributes are read from the evaluated geometry like the positions, so that they match the particles also if
     # a modifier changes their number (e.g. an Array modifier)
     attributes = {}
-    for selected in props.attributes:
-        if not selected.interpolate:
-            continue
-        found = [c.attributes.get(selected.name) for c in components]
+    names = [a.name for a in props.attributes if a.interpolate]
+    velocity_name = data_obj.splashsurf_velocity_attribute
+    if velocity_name and velocity_name not in names:
+        names.append(velocity_name)
+    for name in names:
+        found = [c.attributes.get(name) for c in components]
         if any(a is None or a.domain != 'POINT' for a in found):
-            print(f"Attribute '{selected.name}' is not found on the points of all particle sources and is skipped.")
+            print(f"Attribute '{name}' is not found on the points of all particle sources and is skipped.")
         elif any(a.data_type not in SUPPORTED_ATTRIBUTE_TYPES or a.data_type != found[0].data_type for a in found):
-            print(f"Attribute '{selected.name}' has an unsupported or mixed data type ({', '.join(a.data_type for a in found)}); only FLOAT and FLOAT_VECTOR are supported.")
+            print(f"Attribute '{name}' has an unsupported or mixed data type ({', '.join(a.data_type for a in found)}); only FLOAT and FLOAT_VECTOR are supported.")
         else:
-            attributes[selected.name] = np.concatenate([read_point_attribute(a, n) for a, n in zip(found, sizes)])
+            attributes[name] = np.concatenate([read_point_attribute(a, n) for a, n in zip(found, sizes)])
     return particles, attributes
+
+# Cycles uses a vector attribute with this name for the motion blur of meshes (EEVEE ignores it)
+MOTION_BLUR_ATTRIBUTE = "velocity"
+
+def motion_blur_velocity_scale(scene, data_obj):
+    """Factor from the velocities of the simulation to the velocities of the played back animation
+
+    Cycles moves the vertices by velocity / (scene fps) per frame. If every frame shows the next simulation frame, the
+    fluid moves by velocity / (simulation fps) instead.
+    """
+    if not data_obj.splashsurf_use_simulation_fps:
+        return 1.0
+    return scene.render.fps / scene.render.fps_base / data_obj.splashsurf_simulation_fps
+
+def add_motion_blur_velocity(scene, data_obj, props, point_attributes):
+    """Point attributes of the surface including the velocity for motion blur, if it is enabled for the input"""
+    name = data_obj.splashsurf_velocity_attribute
+    if not name:
+        return point_attributes
+    
+    point_attributes = dict(point_attributes)
+    velocity = point_attributes.get(name)
+    # The source is only kept on the surface if it is also selected for interpolation
+    if not any(a.interpolate and a.name == name for a in props.attributes):
+        point_attributes.pop(name, None)
+    if velocity is None:
+        return point_attributes
+    if velocity.ndim != 2 or velocity.shape[1] != 3:
+        print(f"Attribute '{name}' is not a vector attribute and is not used for motion blur.")
+        return point_attributes
+    
+    point_attributes[MOTION_BLUR_ATTRIBUTE] = velocity * np.float32(motion_blur_velocity_scale(scene, data_obj))
+    return point_attributes
+
+def vector_attributes(components):
+    """Names of the vector attributes that are available on the points of all components"""
+    return [name for name in available_attributes(components)
+            if all(c.attributes[name].data_type == 'FLOAT_VECTOR' for c in components)]
+
+def velocity_attribute_problem(context, obj):
+    """Why the selected velocity attribute cannot be used for motion blur, or None (can be called while drawing)"""
+    name = obj.splashsurf_velocity_attribute
+    if not name:
+        return None
+    try:
+        geometry = obj.evaluated_get(context.view_layer.depsgraph).evaluated_geometry()
+        components = particle_components(geometry, obj.splashsurf_particle_source)
+        if components and name not in vector_attributes(components):
+            return f"No vector attribute '{name}'"
+    except (ReferenceError, RuntimeError, AttributeError, TypeError):
+        pass
+    return None
 
 def get_reconstructed_mesh_from_props(data_obj, props):
     particles, attributes = read_input(data_obj, props)
