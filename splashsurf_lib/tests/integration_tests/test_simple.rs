@@ -194,3 +194,36 @@ fn test_weighted_neighbor_counts() {
         }
     }
 }
+
+/// Tests that requesting the global neighborhood lists does not change the densities and the mesh
+#[test]
+fn test_neighborhood_lists_do_not_change_result() {
+    let mut rng = super::TestRng::new(54321);
+    let particle_positions: Vec<Vector3<f32>> = (0..4000)
+        .map(|_| Vector3::from_fn(|_, _| rng.next_f64() as f32))
+        .collect();
+
+    let mut parameters = params(0.025_f32, 4.0, 1.0, 0.6, Strategy::SubdomainGrid);
+    parameters.enable_simd = true;
+    if let SpatialDecomposition::UniformGrid(decomposition) = &mut parameters.spatial_decomposition
+    {
+        decomposition.subdomain_num_cubes_per_dim = 16;
+    }
+    let without_lists =
+        reconstruct_surface::<i64, _>(particle_positions.as_slice(), &parameters).unwrap();
+    parameters.global_neighborhood_list = true;
+    let with_lists =
+        reconstruct_surface::<i64, _>(particle_positions.as_slice(), &parameters).unwrap();
+
+    assert!(without_lists.particle_neighbors.is_none());
+    let neighbors = with_lists.particle_neighbors.as_ref().unwrap();
+    assert_eq!(neighbors.len(), particle_positions.len());
+    assert!(neighbors.iter().map(|n| n.len()).sum::<usize>() > 10 * particle_positions.len());
+    assert_eq!(
+        without_lists.particle_densities,
+        with_lists.particle_densities
+    );
+    assert!(!without_lists.mesh.vertices.is_empty());
+    assert_eq!(without_lists.mesh.vertices, with_lists.mesh.vertices);
+    assert_eq!(without_lists.mesh.triangles, with_lists.mesh.triangles);
+}

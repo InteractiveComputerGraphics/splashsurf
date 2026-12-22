@@ -74,6 +74,8 @@ pub mod mesh;
 pub mod neighborhood_search;
 pub mod postprocessing;
 pub(crate) mod reconstruction;
+pub(crate) mod simd;
+pub(crate) mod simd_sums;
 pub mod sph_interpolation;
 pub mod topology;
 mod traits;

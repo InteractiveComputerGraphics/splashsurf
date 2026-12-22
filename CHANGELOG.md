@@ -5,6 +5,7 @@ The following changes are present in the `main` branch of the repository and are
 ### Performance
 
  - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 1.45 s instead of 1.84 s on an Apple M5 Pro (−21%) and 3.26 s instead of 3.93 s on an AMD Ryzen 9 5950X (−17%). The plain reconstruction takes 0.69 s instead of 1.06 s (−35%) and 1.35 s instead of 2.02 s (−33%)
+ - Lib: Faster particle densities with SIMD, evaluated directly over the common neighbor candidates of all particles in a grid cell instead of building neighborhood lists (45% and 59% less time)
  - Lib: Faster level-set evaluation of dense subdomains with NEON and AVX2: a branch-free form of the cubic spline kernel with fused multiply-adds makes per-row lane masks unnecessary (35% less time on aarch64, 33% less on x86)
  - Lib: Faster marching cubes triangulation of dense subdomains: the cells that cross the surface are found with bit masks of the inside flags of each row of grid points (about a third less time, unchanged output)
  - Lib: Faster writing of legacy VTK files with byte-identical output: `write_vtk` encodes blocks of the file in parallel while the previous block is written, and the new `write_mesh_vtk` (used by the CLI) encodes meshes directly instead of converting them to `vtkio` types first. The plain canyon mesh is written in 64 ms instead of 132 ms on an Apple M5 Pro (205 ms instead of 313 ms on an AMD Ryzen 9 5950X) with 1 GB less peak memory
@@ -16,6 +17,7 @@ The following changes are present in the `main` branch of the repository and are
 
 ### Changed results and behavior
 
+ - Lib: The particle densities and weighted neighbor counts computed with SIMD instructions (see above) differ from the previous results at floating point rounding level. They are identical on x86 and aarch64
  - Lib: The SIMD level-set evaluation (NEON and AVX2) rounds slightly differently, so reconstructed meshes differ from version 0.15.0 by far less than the difference between single and double precision. Meshes reconstructed on x86 and aarch64 are now identical (in single precision with SIMD, which requires AVX2 and FMA on x86)
 
 ## Version 0.15.0

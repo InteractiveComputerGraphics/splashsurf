@@ -422,6 +422,7 @@ impl ChunkSize {
 #[allow(dead_code)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SimdFeatures {
+    /// AVX2, FMA and POPCNT (every CPU with AVX2 supports POPCNT, it is only checked for completeness)
     Avx2Fma,
     Neon,
 }
@@ -430,7 +431,10 @@ pub(crate) enum SimdFeatures {
 pub(crate) fn detect_simd_support() -> Option<SimdFeatures> {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("popcnt")
+        {
             return Some(SimdFeatures::Avx2Fma);
         }
     }
@@ -513,6 +517,17 @@ impl TestRng {
     pub(crate) fn next_below(&mut self, n: u64) -> u64 {
         (self.next_u64() >> 33) % n
     }
+}
+
+/// FNV-1a hash of the bits of all values, for tests that compare the results of different architectures
+#[cfg(test)]
+pub(crate) fn hash_f32_values(values: &[f32]) -> u64 {
+    values
+        .iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+        })
 }
 
 /// Environment variable that turns tests skipping their SIMD code into failures (see [`simd_support_for_tests`])

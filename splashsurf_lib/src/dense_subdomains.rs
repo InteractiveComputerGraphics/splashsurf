@@ -35,7 +35,10 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use thread_local::ThreadLocal;
 
-use crate::density_map::sequential_compute_particle_densities_from_squared_distances_filtered;
+use crate::density_map::{
+    SimdDensityBuffers, compute_particle_densities_simd,
+    sequential_compute_particle_densities_from_squared_distances_filtered,
+};
 use crate::kernel::{CubicSplineKernel, SymmetricKernel3d};
 use crate::marching_cubes::marching_cubes_lut::marching_cubes_triangulation_iter;
 use crate::mesh::{HexMesh3d, TriMesh3d};
@@ -889,6 +892,8 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
         is_inside: Vec<bool>,
         /// Buffers of the neighborhood search
         neighborhood_search_buffers: DenseGridBuffers<R>,
+        /// Buffers of the SIMD density computation
+        simd_density_buffers: SimdDensityBuffers,
     }
 
     let workspace_tls = ThreadLocal::<RefCell<DensityWorkspace<R>>>::new();
@@ -916,6 +921,7 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
                 weighted_neighbor_counts,
                 is_inside,
                 neighborhood_search_buffers,
+                simd_density_buffers,
             } = &mut *workspace;
 
             let flat_subdomain_idx: I = flat_subdomain_idx;
@@ -957,30 +963,49 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
                 );
             }
 
+            // If possible, compute the densities directly from the neighbor candidates (without neighbor lists)
+            let computed_with_simd = enable_simd
+                && compute_particle_densities_simd::<I, R>(
+                    &margin_aabb,
+                    subdomain_particles,
+                    parameters.compact_support_radius,
+                    parameters.particle_rest_mass,
+                    neighborhood_search_buffers,
+                    simd_density_buffers,
+                    particle_densities,
+                    compute_weighted_neighbor_counts.then_some(&mut *weighted_neighbor_counts),
+                    |i| is_inside[i],
+                );
+
             // The neighborhood search stores the squared distances of the neighbors, so the densities and
             // weighted neighbor counts can be computed without accessing the particle positions again.
             // The indices of the neighbors are only stored if the global neighborhood lists are requested.
-            neighborhood_search_dense_grid_flat_filtered_with_squared_distances::<I, R>(
-                &margin_aabb,
-                subdomain_particles,
-                parameters.compact_support_radius,
-                neighborhood_lists,
-                squared_distances,
-                neighborhood_search_buffers,
-                parameters.global_neighborhood_list,
-                enable_simd,
-                |i| is_inside[i],
-            );
+            if !computed_with_simd || parameters.global_neighborhood_list {
+                neighborhood_search_dense_grid_flat_filtered_with_squared_distances::<I, R>(
+                    &margin_aabb,
+                    subdomain_particles,
+                    parameters.compact_support_radius,
+                    neighborhood_lists,
+                    squared_distances,
+                    neighborhood_search_buffers,
+                    parameters.global_neighborhood_list,
+                    |i| is_inside[i],
+                );
+            }
 
-            sequential_compute_particle_densities_from_squared_distances_filtered(
-                &neighborhood_lists.offsets,
-                squared_distances,
-                parameters.compact_support_radius,
-                parameters.particle_rest_mass,
-                particle_densities,
-                compute_weighted_neighbor_counts.then_some(&mut *weighted_neighbor_counts),
-                |i| is_inside[i],
-            );
+            // Requesting the neighborhood lists should not change the densities, so they are only computed from
+            // the lists if the SIMD implementation was not used
+            if !computed_with_simd {
+                sequential_compute_particle_densities_from_squared_distances_filtered(
+                    &neighborhood_lists.offsets,
+                    squared_distances,
+                    parameters.compact_support_radius,
+                    parameters.particle_rest_mass,
+                    particle_densities,
+                    compute_weighted_neighbor_counts.then_some(&mut *weighted_neighbor_counts),
+                    |i| is_inside[i],
+                );
+            }
 
             // Write particle densities into global storage
             {
@@ -4328,8 +4353,7 @@ mod tests {
         {
             return;
         }
-        // FNV-1a hash of the bits of all values
-        let mut hash = 0xcbf29ce484222325_u64;
+        let mut all_values = Vec::new();
         let mut seed = 77;
         for cube_size_factor in [0.75, 1.5] {
             for (subdomain_ijk, global_min) in [
@@ -4344,17 +4368,14 @@ mod tests {
                     global_min,
                     seed,
                 );
-                for v in values {
-                    for byte in v.to_bits().to_le_bytes() {
-                        hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
-                    }
-                }
+                all_values.extend(values);
                 seed += 1;
             }
         }
         // Computed with NEON on aarch64 (Apple M5 Pro) and checked with AVX2 on x86_64 (AMD Ryzen 9 5950X)
         assert_eq!(
-            hash, 0x73cc_1183_6101_1b0a,
+            utils::hash_f32_values(&all_values),
+            0x73cc_1183_6101_1b0a,
             "the SIMD level-set values differ from the values computed on other architectures"
         );
     }
