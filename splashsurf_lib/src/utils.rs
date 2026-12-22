@@ -74,33 +74,6 @@ impl<'a, T> UnsafeSlice<'a, T> {
         // SAFETY: Guaranteed by the caller
         unsafe { &*self.slice.get_unchecked(i).get() }
     }
-
-    /// Returns a shared reference to a range of the wrapped slice without doing bounds checking
-    /// SAFETY: The range must not be modified by other threads while the reference is alive.
-    /// SAFETY: Calling this method with an out-of-bounds range is undefined behavior.
-    pub unsafe fn slice_unchecked(&self, start: usize, len: usize) -> &[T] {
-        debug_assert!(start + len <= self.len(), "range out of bounds");
-        // SAFETY: `UnsafeCell<T>` has the same memory layout as `T`, the caller guarantees that the
-        // range is not modified concurrently
-        unsafe {
-            let cells = self.slice.get_unchecked(start..start + len);
-            &*(cells as *const [UnsafeCell<T>] as *const [T])
-        }
-    }
-
-    /// Returns a mutable reference to a range of the wrapped slice without doing bounds checking
-    /// SAFETY: The range must not be accessed by other threads while the reference is alive.
-    /// SAFETY: Calling this method with an out-of-bounds range is undefined behavior.
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn slice_mut_unchecked(&self, start: usize, len: usize) -> &mut [T] {
-        debug_assert!(start + len <= self.len(), "range out of bounds");
-        // SAFETY: as above, the caller guarantees exclusive access to the range. The pointer is
-        // obtained through `UnsafeCell::raw_get`, which permits writes through a shared reference.
-        unsafe {
-            let cells = self.slice.get_unchecked(start..start + len);
-            std::slice::from_raw_parts_mut(UnsafeCell::raw_get(cells.as_ptr()), len)
-        }
-    }
 }
 
 /// Returns a view of the slice that allows shared mutable access with atomic operations
@@ -240,8 +213,10 @@ pub(crate) fn par_for_each_range_mut<T: Send>(
     offsets: &[usize],
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    /// Number of consecutive ranges that are processed by one task
-    const RANGES_PER_CHUNK: usize = 1 << 12;
+    /// Maximum number of consecutive ranges that are processed by one task
+    const MAX_RANGES_PER_CHUNK: usize = 1 << 12;
+    /// A task gets no further ranges after its ranges contain this many items
+    const TARGET_ITEMS_PER_CHUNK: usize = 1 << 16;
     let n = offsets.len().saturating_sub(1);
     let range_len = |i: usize| {
         offsets[i + 1]
@@ -250,16 +225,20 @@ pub(crate) fn par_for_each_range_mut<T: Send>(
     };
 
     // Split the data into the parts of chunks of consecutive ranges
-    let mut chunks = Vec::with_capacity(n.div_ceil(RANGES_PER_CHUNK));
+    let mut chunks = Vec::with_capacity(n.div_ceil(MAX_RANGES_PER_CHUNK));
     let mut rest = &mut data[offsets.first().copied().unwrap_or(0)..];
-    for start in (0..n).step_by(RANGES_PER_CHUNK) {
-        let end = (start + RANGES_PER_CHUNK).min(n);
+    let mut start = 0;
+    while start < n {
+        let max_end = (start + MAX_RANGES_PER_CHUNK).min(n);
+        let target = offsets[start].saturating_add(TARGET_ITEMS_PER_CHUNK);
+        let end = (start + 1) + offsets[start + 1..max_end].partition_point(|&end| end < target);
         let chunk_len = offsets[end]
             .checked_sub(offsets[start])
             .expect("offsets have to be non-decreasing");
         let (chunk, remaining) = std::mem::take(&mut rest).split_at_mut(chunk_len);
         chunks.push((start..end, chunk));
         rest = remaining;
+        start = end;
     }
 
     chunks.into_par_iter().for_each(|(indices, mut chunk)| {
@@ -665,6 +644,21 @@ mod tests {
             assert!(data[offsets[i]..offsets[i + 1]].iter().all(|&v| v == i));
         }
         assert!(data[offsets[10_000]..].iter().all(|&v| v == usize::MAX));
+    }
+
+    /// Few large ranges are distributed to several tasks
+    #[test]
+    fn test_par_for_each_range_mut_large_ranges() {
+        let lens = [0, 70_000, 1, 0, 65_535, 1, 200_000, 3, 0];
+        let offsets = par_offsets_from_lengths(lens.len(), |i| lens[i]);
+        let mut data = vec![usize::MAX; offsets[lens.len()]];
+        par_for_each_range_mut(&mut data[..], &offsets, |i, range| {
+            assert_eq!(range.len(), lens[i]);
+            range.fill(i);
+        });
+        for i in 0..lens.len() {
+            assert!(data[offsets[i]..offsets[i + 1]].iter().all(|&v| v == i));
+        }
     }
 
     /// The parts are appended in order, also to a non-empty vector and with empty parts

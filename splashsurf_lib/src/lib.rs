@@ -72,6 +72,7 @@ pub mod kernel;
 pub mod limits;
 pub mod marching_cubes;
 pub mod mesh;
+pub(crate) mod mesh_cleanup;
 pub mod neighborhood_search;
 pub mod postprocessing;
 pub(crate) mod reconstruction;

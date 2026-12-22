@@ -1078,11 +1078,15 @@ impl<R: Real> TriMesh3d<R> {
     /// Returns the indices of the adjacent triangles of each vertex in ascending order (parallel implementation)
     ///
     /// The adjacent triangles of vertex `v` are `adjacent_triangles[offsets[v]..offsets[v + 1]]` (a triangle
-    /// appears once per occurrence of the vertex). Returns `None` if the triangle indices do not fit into `u32`.
+    /// appears once per occurrence of the vertex). Returns `None` if the total number of triangle corners does not
+    /// fit into `u32` (more than about 1.43 billion triangles).
     fn par_vertex_adjacent_triangles(&self) -> Option<(Vec<usize>, Vec<u32>)> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicU32, Ordering};
 
-        if self.triangles.len() > u32::MAX as usize {
+        // The counters below are only 32 bits wide to touch less memory. A vertex can occur at most once per
+        // triangle corner, so with this limit they cannot overflow (the soundness of the unsafe code relies on it).
+        // It also ensures that the triangle indices fit into `u32`.
+        if self.triangles.len() > u32::MAX as usize / 3 {
             return None;
         }
         let num_vertices = self.vertices.len();
@@ -1090,7 +1094,7 @@ impl<R: Real> TriMesh3d<R> {
         // Count the adjacent triangles of each vertex
         let counts = (0..num_vertices)
             .into_par_iter()
-            .map(|_| AtomicUsize::new(0))
+            .map(|_| AtomicU32::new(0))
             .collect::<Vec<_>>();
         self.triangles
             .par_iter()
@@ -1100,14 +1104,16 @@ impl<R: Real> TriMesh3d<R> {
                     counts[v].fetch_add(1, Ordering::Relaxed);
                 }
             });
-        let offsets = par_offsets_from_lengths(num_vertices, |v| counts[v].load(Ordering::Relaxed));
+        let offsets =
+            par_offsets_from_lengths(num_vertices, |v| counts[v].load(Ordering::Relaxed) as usize);
         let total = offsets[num_vertices];
 
-        // Fill in the adjacent triangles of each vertex (in arbitrary order), the counters are reused as cursors
+        // Fill in the adjacent triangles of each vertex (in arbitrary order), the counters are reused for the
+        // number of triangles that were already stored per vertex
         counts
             .par_iter()
-            .zip(offsets.par_iter())
-            .for_each(|(c, &start)| c.store(start, Ordering::Relaxed));
+            .with_min_len(4096)
+            .for_each(|c| c.store(0, Ordering::Relaxed));
         let mut adjacent_triangles = vec![0_u32; total];
         {
             let adjacent_triangles = UnsafeSlice::new(&mut adjacent_triangles);
@@ -1117,11 +1123,12 @@ impl<R: Real> TriMesh3d<R> {
                 .enumerate()
                 .for_each(|(tri_idx, tri_verts)| {
                     for &v in tri_verts {
-                        let pos = counts[v].fetch_add(1, Ordering::Relaxed);
+                        let pos = offsets[v] + counts[v].fetch_add(1, Ordering::Relaxed) as usize;
                         assert!(pos < offsets[v + 1]);
-                        // SAFETY: the cursor of `v` starts at `offsets[v]` and only grows, so it hands out
-                        // every position in the range `offsets[v]..offsets[v + 1]` at most once (checked
-                        // above). The ranges of the vertices are disjoint and in bounds of the slice.
+                        // SAFETY: the counter of `v` starts at zero and only grows (it cannot overflow due to
+                        // the limit above), so every position in the range `offsets[v]..offsets[v + 1]` is
+                        // used at most once (checked above). The ranges of the vertices are disjoint and in
+                        // bounds of the slice.
                         unsafe { *adjacent_triangles.get_mut_unchecked(pos) = tri_idx as u32 };
                     }
                 });
