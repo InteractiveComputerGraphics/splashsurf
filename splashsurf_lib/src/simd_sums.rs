@@ -1,6 +1,7 @@
 //! Vectorized evaluation of SPH sums for groups of nearby points (`f32` with NEON or AVX2)
 //!
-//! The particle densities are sums over all particles in the support of many points (the particles). Points in the same cell of a background grid have the same neighbor candidates (the
+//! The particle densities and the interpolation of scalar quantities evaluate sums over all particles in the
+//! support of many points. Points in the same cell of a background grid have the same neighbor candidates (the
 //! particles in the 27 cells around them), so the candidates are collected only once per cell:
 //!  1. [`CandidateBuffer::gather`] copies the candidates into separate arrays per coordinate and omits those
 //!     that are outside of the support of every point of the group (tested with the bounding box of the points).
@@ -155,6 +156,20 @@ impl CandidateBuffer {
             let dy = V::load(ptr.add(self.stride)).sub(point[1]);
             let dz = V::load(ptr.add(2 * self.stride)).sub(point[2]);
             dz.mul_add(dz, dy.mul_add(dy, dx.mul(dx)))
+        }
+    }
+
+    /// Returns the values per particle of the candidates of vector `i` (only available if they were collected)
+    ///
+    /// # Safety
+    /// The CPU has to support the instruction set extensions of the vector type and `i` has to be less than [`Self::num_vectors`].
+    #[inline(always)]
+    pub(crate) unsafe fn values<V: SimdF32x8>(&self, i: usize) -> [V; 2] {
+        debug_assert!(i < self.num_vectors);
+        // SAFETY: Vector `i` is inside of all arrays (guaranteed by the caller)
+        unsafe {
+            let ptr = self.data.as_ptr().add(3 * self.stride + i * LANES);
+            [V::load(ptr), V::load(ptr.add(self.stride))]
         }
     }
 }

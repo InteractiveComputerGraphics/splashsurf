@@ -1119,12 +1119,20 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         let interpolator_required = smoothing_weights_required
             || (postprocessing.compute_normals && postprocessing.sph_normals)
             || attributes_to_interpolate.is_some();
+        // The smoothing weights are interpolated to the current vertices, everything else after the smoothing
+        let vertices_are_smoothed = postprocessing
+            .mesh_smoothing_iters
+            .is_some_and(|iters| iters > 0);
+        let only_smoothing_weights = !(postprocessing.compute_normals
+            && postprocessing.sph_normals)
+            && attributes_to_interpolate.is_none();
         let interpolator = if interpolator_required {
             Some(sph_interpolator(
                 particle_positions,
                 &reconstruction,
                 &params,
-                mesh_with_data.vertices().len(),
+                mesh_with_data.vertices(),
+                only_smoothing_weights || !vertices_are_smoothed,
             )?)
         } else {
             None
@@ -1320,18 +1328,21 @@ fn cleanup_and_decimate_mesh<I: Index, R: Real>(
 }
 
 /// Builds the SPH interpolator from the particles inside the reconstruction domain
+///
+/// If `only_for_vertices` is set, it can only be used for the interpolation to exactly the given vertices.
 fn sph_interpolator<I: Index, R: Real>(
     particle_positions: &[Vector3<R>],
     reconstruction: &SurfaceReconstruction<I, R>,
     params: &splashsurf_lib::Parameters<R>,
-    num_vertices: usize,
+    vertices: &[Vector3<R>],
+    only_for_vertices: bool,
 ) -> Result<SphInterpolator<R>, anyhow::Error> {
     profile!("initialize interpolator");
     info!("Post-processing: Initializing interpolator...");
 
     info!(
         "Constructing global acceleration structure for SPH interpolation to {} vertices...",
-        num_vertices
+        vertices.len()
     );
 
     // TODO: Re-use filtered particles from reconstruction?
@@ -1354,12 +1365,23 @@ fn sph_interpolator<I: Index, R: Real>(
         "There has to be one density value per particle"
     );
 
-    Ok(SphInterpolator::new(
-        &filtered_particle_positions,
-        particle_densities,
-        particle_rest_mass,
-        params.compact_support_radius,
-    ))
+    let interpolator = if only_for_vertices {
+        SphInterpolator::new_for_points(
+            &filtered_particle_positions,
+            particle_densities,
+            particle_rest_mass,
+            params.compact_support_radius,
+            vertices,
+        )
+    } else {
+        SphInterpolator::new(
+            &filtered_particle_positions,
+            particle_densities,
+            particle_rest_mass,
+            params.compact_support_radius,
+        )
+    };
+    Ok(interpolator.with_simd(params.enable_simd))
 }
 
 /// Computes the smoothing weights of the mesh vertices from the weighted neighbor counts of the particles, adds them as attributes if requested

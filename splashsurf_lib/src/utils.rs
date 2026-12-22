@@ -3,6 +3,7 @@
 use log::info;
 use rayon::prelude::*;
 use std::cell::UnsafeCell;
+use std::sync::atomic::AtomicU32;
 
 /// Macro version of Option::map that allows using e.g. using the ?-operator in the map expression
 ///
@@ -90,6 +91,14 @@ impl<'a, T> UnsafeSlice<'a, T> {
             std::slice::from_raw_parts_mut(UnsafeCell::raw_get(cells.as_ptr()), len)
         }
     }
+}
+
+/// Returns a view of the slice that allows shared mutable access with atomic operations
+pub(crate) fn as_atomic_u32(slice: &mut [u32]) -> &[AtomicU32] {
+    const _: () = assert!(align_of::<AtomicU32>() == align_of::<u32>());
+    // SAFETY: `AtomicU32` has the same size as `u32` (guaranteed) and the same alignment (checked above), `&mut` ensures that there
+    // are no non-atomic accesses during the lifetime of the returned slice
+    unsafe { &*(slice as *mut [u32] as *const [AtomicU32]) }
 }
 
 /// Returns the exclusive prefix sum of the given values
