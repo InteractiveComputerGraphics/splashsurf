@@ -21,13 +21,17 @@ macro_rules! map_option {
 }
 
 /// Wrapper for unsafe shared mutable access to a slice, disjoint access has to be ensured separately
+///
 /// Implementation based on: <https://stackoverflow.com/a/65182786/929037>
 #[derive(Copy, Clone)]
 pub(crate) struct UnsafeSlice<'a, T> {
     slice: &'a [UnsafeCell<T>],
 }
 
+// SAFETY: The wrapper allows to obtain `&mut T` (requires `T: Send`) and `&T` (requires `T: Sync`) on other threads. The
+// callers of the unsafe functions have to ensure that there are no conflicting accesses.
 unsafe impl<T: Send + Sync> Send for UnsafeSlice<'_, T> {}
+// SAFETY: See `Send`
 unsafe impl<T: Send + Sync> Sync for UnsafeSlice<'_, T> {}
 
 impl<'a, T> UnsafeSlice<'a, T> {
@@ -49,19 +53,25 @@ impl<'a, T> UnsafeSlice<'a, T> {
     }
 
     /// Returns a mutable reference to an element of the wrapped slice without doing bounds checking, simultaneous access has to be disjoint!
-    /// SAFETY: It is unsound to obtain two mutable references to the same index.
-    /// SAFETY: Calling this method with an out-of-bounds index is undefined behavior.
+    ///
+    /// # Safety
+    /// The index has to be in bounds. While the reference is alive, there must not be any other reference (mutable or
+    /// shared) to the same element, and accesses by different threads have to be synchronized.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn get_mut_unchecked(&self, i: usize) -> &mut T {
         debug_assert!(i < self.len(), "index out of bounds");
+        // SAFETY: Guaranteed by the caller
         unsafe { &mut *self.slice.get_unchecked(i).get() }
     }
 
     /// Returns a shared reference to an element of the wrapped slice without doing bounds checking
-    /// SAFETY: The element must not be modified by other threads while the reference is alive.
-    /// SAFETY: Calling this method with an out-of-bounds index is undefined behavior.
+    ///
+    /// # Safety
+    /// The index has to be in bounds. While the reference is alive, there must not be a mutable reference to the same
+    /// element, and previous writes by other threads have to be synchronized.
     pub unsafe fn get_unchecked(&self, i: usize) -> &T {
         debug_assert!(i < self.len(), "index out of bounds");
+        // SAFETY: Guaranteed by the caller
         unsafe { &*self.slice.get_unchecked(i).get() }
     }
 
@@ -99,6 +109,62 @@ pub(crate) fn as_atomic_u32(slice: &mut [u32]) -> &[AtomicU32] {
     // SAFETY: `AtomicU32` has the same size as `u32` (guaranteed) and the same alignment (checked above), `&mut` ensures that there
     // are no non-atomic accesses during the lifetime of the returned slice
     unsafe { &*(slice as *mut [u32] as *const [AtomicU32]) }
+}
+
+/// Appends the items of all parts to `out`, the items of the parts are written in parallel
+///
+/// Part `i` has `offsets[i + 1] - offsets[i]` items, given by the iterator `items(i)`, which are written to
+/// `out[len + offsets[i]..len + offsets[i + 1]]` (where `len` is the length of `out` before). Unlike `par_extend`
+/// with an unindexed iterator (which collects the items of each task into temporary vectors and copies them
+/// afterwards), this writes the items directly to their final position.
+///
+/// # Panics
+/// Panics if `offsets` does not start at zero or if an iterator does not yield exactly the number of items of
+/// its part (`out` is unchanged then).
+pub(crate) fn par_extend_by_offsets<T: Send, It: Iterator<Item = T>>(
+    out: &mut Vec<T>,
+    offsets: &[usize],
+    items: impl Fn(usize) -> It + Sync,
+) {
+    assert_eq!(
+        offsets.first().copied().unwrap_or(0),
+        0,
+        "offsets have to start at zero"
+    );
+    let total = offsets.last().copied().unwrap_or(0);
+    out.reserve(total);
+    let len = out.len();
+
+    let mut chunks = Vec::with_capacity(offsets.len().saturating_sub(1));
+    let mut remaining = &mut out.spare_capacity_mut()[..total];
+    for range in offsets.windows(2) {
+        let (chunk, rest) = std::mem::take(&mut remaining).split_at_mut(range[1] - range[0]);
+        chunks.push(chunk);
+        remaining = rest;
+    }
+    chunks.into_par_iter().enumerate().for_each(|(i, chunk)| {
+        let mut items = items(i);
+        let mut written = 0;
+        for (slot, item) in chunk.iter_mut().zip(items.by_ref()) {
+            slot.write(item);
+            written += 1;
+        }
+        // Required for soundness of `set_len` below: every element has to be initialized
+        assert_eq!(
+            written,
+            chunk.len(),
+            "part {i} has fewer items than expected"
+        );
+        assert!(
+            items.next().is_none(),
+            "part {i} has more items than expected"
+        );
+    });
+
+    // SAFETY: The capacity was reserved above, the chunks cover `len..len + total` (the offsets start at zero
+    // and the chunks are consecutive) and all their elements were initialized (checked above, a panic in a
+    // task propagates before this point)
+    unsafe { out.set_len(len + total) };
 }
 
 /// Returns the exclusive prefix sum of the given values
@@ -599,5 +665,46 @@ mod tests {
             assert!(data[offsets[i]..offsets[i + 1]].iter().all(|&v| v == i));
         }
         assert!(data[offsets[10_000]..].iter().all(|&v| v == usize::MAX));
+    }
+
+    /// The parts are appended in order, also to a non-empty vector and with empty parts
+    #[test]
+    fn test_par_extend_by_offsets() {
+        let parts: Vec<Vec<usize>> = vec![
+            vec![],
+            vec![1, 2, 3],
+            vec![],
+            (4..10_000).collect(),
+            vec![10_000],
+        ];
+        let offsets = std::iter::once(0)
+            .chain(parts.iter().scan(0, |offset, part| {
+                *offset += part.len();
+                Some(*offset)
+            }))
+            .collect::<Vec<_>>();
+        let mut out = vec![0];
+        par_extend_by_offsets(&mut out, &offsets, |i| parts[i].iter().copied());
+        assert_eq!(out, (0..=10_000).collect::<Vec<_>>());
+
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[], |_| std::iter::empty());
+        par_extend_by_offsets(&mut out, &[0], |_| std::iter::empty());
+        assert!(out.is_empty());
+    }
+
+    /// A part with fewer or more items than given by the offsets panics (instead of exposing uninitialized memory)
+    #[test]
+    #[should_panic(expected = "fewer items")]
+    fn test_par_extend_by_offsets_too_few_items() {
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[0, 2, 4], |i| 0..(if i == 1 { 1 } else { 2 }));
+    }
+
+    #[test]
+    #[should_panic(expected = "more items")]
+    fn test_par_extend_by_offsets_too_many_items() {
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[0, 2], |_| 0..3);
     }
 }

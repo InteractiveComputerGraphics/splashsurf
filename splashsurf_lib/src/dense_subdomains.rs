@@ -35,6 +35,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use thread_local::ThreadLocal;
 
+use crate::chunked_storage::{ChunkedSlice, ChunkedStorage, PerThread};
 use crate::density_map::{
     SimdDensityBuffers, compute_particle_densities_simd,
     sequential_compute_particle_densities_from_squared_distances_filtered,
@@ -52,8 +53,8 @@ use crate::uniform_grid::{
     EdgeIndex, GridConstructionError, PointIndex, UniformCartesianCubeGrid3d,
 };
 use crate::utils::{
-    self, UnsafeSlice, reserve_total, try_cast_mut, try_cast_ref, try_cast_slice,
-    try_cast_slice_mut,
+    self, UnsafeSlice, par_extend_by_offsets, reserve_total, try_cast_mut, try_cast_ref,
+    try_cast_slice, try_cast_slice_mut,
 };
 use crate::{
     Aabb3d, MapType, Parameters, RealConvert, SpatialDecomposition, SurfaceReconstruction, kernel,
@@ -1064,62 +1065,6 @@ pub(crate) fn compute_global_densities_and_neighbors<I: Index, R: Real>(
     }
 }
 
-/// Appends the items of all parts to `out`, the items of the parts are written in parallel
-///
-/// Part `i` has `offsets[i + 1] - offsets[i]` items, given by the iterator `items(i)`, which are written to
-/// `out[len + offsets[i]..len + offsets[i + 1]]` (where `len` is the length of `out` before). Unlike `par_extend`
-/// with an unindexed iterator (which collects the items of each task into temporary vectors and copies them
-/// afterwards), this writes the items directly to their final position.
-///
-/// # Panics
-/// Panics if `offsets` does not start at zero or if an iterator does not yield exactly the number of items of
-/// its part (`out` is unchanged then).
-fn par_extend_by_offsets<T: Send, It: Iterator<Item = T>>(
-    out: &mut Vec<T>,
-    offsets: &[usize],
-    items: impl Fn(usize) -> It + Sync,
-) {
-    assert_eq!(
-        offsets.first().copied().unwrap_or(0),
-        0,
-        "offsets have to start at zero"
-    );
-    let total = offsets.last().copied().unwrap_or(0);
-    out.reserve(total);
-    let len = out.len();
-
-    let mut chunks = Vec::with_capacity(offsets.len().saturating_sub(1));
-    let mut remaining = &mut out.spare_capacity_mut()[..total];
-    for range in offsets.windows(2) {
-        let (chunk, rest) = std::mem::take(&mut remaining).split_at_mut(range[1] - range[0]);
-        chunks.push(chunk);
-        remaining = rest;
-    }
-    chunks.into_par_iter().enumerate().for_each(|(i, chunk)| {
-        let mut items = items(i);
-        let written = chunk
-            .iter_mut()
-            .zip(items.by_ref())
-            .map(|(slot, item)| slot.write(item))
-            .count();
-        // Required for soundness of `set_len` below: every element has to be initialized
-        assert_eq!(
-            written,
-            chunk.len(),
-            "part {i} has fewer items than expected"
-        );
-        assert!(
-            items.next().is_none(),
-            "part {i} has more items than expected"
-        );
-    });
-
-    // SAFETY: The capacity was reserved above, the chunks cover `len..len + total` (the offsets start at zero
-    // and the chunks are consecutive) and all their elements were initialized (checked above, a panic in a
-    // task propagates before this point)
-    unsafe { out.set_len(len + total) };
-}
-
 /// Values that can be written concurrently by multiple threads without locking
 ///
 /// Each subdomain only writes the values of the particles inside of it (the subdomains are half-open boxes, so
@@ -1202,70 +1147,6 @@ struct PatchBuffers<I: Index, R: Real> {
     vertex_inside_flags: Vec<bool>,
     triangle_inside_flags: Vec<bool>,
     exterior_vertex_edge_indices: Vec<(I, EdgeIndex<I>)>,
-}
-
-/// Append-only storage of slices in large chunks
-///
-/// Storing the arrays of all patches of a thread in a few large chunks instead of individual vectors avoids
-/// thousands of medium-sized allocations, which are slow to free with the default heap of Windows (about
-/// 100-300 ms per GB in blocks of 64 KiB, compared to about 1 ms on macOS).
-struct ChunkedStorage<T> {
-    chunks: Vec<Vec<T>>,
-}
-
-impl<T> Default for ChunkedStorage<T> {
-    fn default() -> Self {
-        Self { chunks: Vec::new() }
-    }
-}
-
-/// Location of a slice in a [`ChunkedStorage`]
-#[derive(Copy, Clone, Default)]
-struct ChunkedSlice {
-    chunk: u32,
-    start: usize,
-    len: usize,
-}
-
-impl<T: Copy> ChunkedStorage<T> {
-    /// Minimum size of a chunk in bytes
-    ///
-    /// Larger than the default thresholds above which glibc (128 KiB) and the default heap of Windows (about
-    /// 512 KiB) allocate directly from the operating system, so freeing a chunk returns it directly. Small
-    /// compared to the patches of a thread (tens to hundreds of MiB for large inputs), so little memory is
-    /// wasted at the end of the last chunk.
-    const CHUNK_BYTES: usize = 2 * 1024 * 1024;
-
-    /// Appends a copy of the slice to the storage and returns its location
-    fn push(&mut self, data: &[T]) -> ChunkedSlice {
-        if data.is_empty() {
-            return ChunkedSlice::default();
-        }
-        let fits = self
-            .chunks
-            .last()
-            .is_some_and(|chunk| chunk.capacity() - chunk.len() >= data.len());
-        if !fits {
-            let capacity = (Self::CHUNK_BYTES / size_of::<T>().max(1)).max(data.len());
-            self.chunks.push(Vec::with_capacity(capacity));
-        }
-        let chunk = self.chunks.len() - 1;
-        let storage = &mut self.chunks[chunk];
-        let start = storage.len();
-        storage.extend_from_slice(data);
-        ChunkedSlice {
-            chunk: chunk as u32,
-            start,
-            len: data.len(),
-        }
-    }
-
-    fn get(&self, slice: ChunkedSlice) -> &[T] {
-        if slice.len == 0 {
-            return &[];
-        }
-        &self.chunks[slice.chunk as usize][slice.start..slice.start + slice.len]
-    }
 }
 
 /// Storage of the patches triangulated by one thread
@@ -2611,9 +2492,6 @@ struct SubdomainWorkspace<I: Index, R: Real> {
     patch_buffers: PatchBuffers<I, R>,
     /// Storage of all patches triangulated with this workspace
     patch_storage: PatchStorage<I, R>,
-    /// Index of `patch_storage` in [`SurfacePatches`] (in the order in which the workspaces were created, which
-    /// depends on the scheduling but not the result, see [`SurfacePatches`])
-    storage_index: usize,
 }
 
 /// Returns a unique identifier for an edge of a subdomain that is used for the stitching
@@ -2722,6 +2600,7 @@ fn triangulate_subdomain<I: Index, R: Real>(
     subdomain_ijk: [I; 3],
     flat_subdomain_idx: I,
     sparse: bool,
+    storage_index: usize,
 ) -> PatchLocation {
     let SubdomainWorkspace {
         levelset_grid,
@@ -2731,7 +2610,6 @@ fn triangulate_subdomain<I: Index, R: Real>(
         row_bits,
         patch_buffers,
         patch_storage,
-        storage_index,
         ..
     } = workspace;
     let num_points = mc_grid
@@ -2998,7 +2876,7 @@ fn triangulate_subdomain<I: Index, R: Real>(
     }
 
     patch_storage.push(
-        *storage_index,
+        storage_index,
         patch_buffers,
         vertex_inside_count,
         triangle_inside_count,
@@ -3049,23 +2927,14 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
 
     info!("Starting reconstruction (level-set evaluation and local triangulation).");
 
-    let workspace_tls = ThreadLocal::<RefCell<SubdomainWorkspace<I, R>>>::new();
-    // Each workspace stores the patches of its thread, the storages are numbered in the order of creation
-    let num_storages = std::sync::atomic::AtomicUsize::new(0);
+    // Each workspace stores the patches of its thread
+    let workspaces = PerThread::<SubdomainWorkspace<I, R>>::default();
 
-    let reconstruct_patch = |flat_subdomain_idx: I,
+    let reconstruct_patch = |storage_index: usize,
+                             workspace: &mut SubdomainWorkspace<I, R>,
+                             flat_subdomain_idx: I,
                              subdomain_particle_indices: &[usize],
                              sparse: bool| {
-        let mut workspace = workspace_tls
-            .get_or(|| {
-                RefCell::new(SubdomainWorkspace {
-                    storage_index: num_storages.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    ..Default::default()
-                })
-            })
-            .borrow_mut();
-        let workspace = &mut *workspace;
-
         // Collect all particle positions and densities of this subdomain
         gather_subdomain_data(
             global_particles,
@@ -3126,6 +2995,7 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
             *subdomain_idx.index(),
             flat_subdomain_idx,
             sparse,
+            storage_index,
         )
     };
 
@@ -3141,14 +3011,25 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
             )
         })
         .map(|(flat_subdomain_idx, subdomain_particle_indices)| {
+            let reconstruct = |sparse| {
+                workspaces.with(|storage_index, workspace| {
+                    reconstruct_patch(
+                        storage_index,
+                        workspace,
+                        flat_subdomain_idx,
+                        subdomain_particle_indices,
+                        sparse,
+                    )
+                })
+            };
             // TODO: Decision should consider size of compact support radius in relation to subdomain
             //  If support radius is huge, the dense method might be better even for few particles
             if subdomain_particle_indices.len() <= sparse_limit {
                 profile!("subdomain reconstruction (sparse)", parent = parent);
-                reconstruct_patch(flat_subdomain_idx, subdomain_particle_indices, true)
+                reconstruct(true)
             } else {
                 profile!("subdomain reconstruction (dense)", parent = parent);
-                reconstruct_patch(flat_subdomain_idx, subdomain_particle_indices, false)
+                reconstruct(false)
             }
         })
         .collect_into_vec(&mut patches_in_processing_order);
@@ -3162,17 +3043,11 @@ pub(crate) fn reconstruct_subdomains<I: Index, R: Real>(
         .map(|location| location.expect("every subdomain has a patch"))
         .collect();
 
-    let mut storages = (0..num_storages.into_inner())
-        .map(|_| None)
-        .collect::<Vec<_>>();
-    for workspace in workspace_tls {
-        let workspace = workspace.into_inner();
-        storages[workspace.storage_index] = Some(workspace.patch_storage);
-    }
     SurfacePatches {
-        storages: storages
+        storages: workspaces
+            .into_values()
             .into_iter()
-            .map(|storage| storage.expect("every workspace has a storage"))
+            .map(|workspace| workspace.patch_storage)
             .collect(),
         locations,
     }
@@ -3863,70 +3738,6 @@ fn gather_subdomain_data<T: Copy>(
 mod tests {
     use super::*;
     use crate::utils::TestRng;
-
-    /// Slices of all sizes (empty, small, larger than a chunk) are stored and returned unchanged
-    #[test]
-    fn test_chunked_storage() {
-        let mut storage = ChunkedStorage::<u64>::default();
-        let chunk_len = ChunkedStorage::<u64>::CHUNK_BYTES / size_of::<u64>();
-        let lens = [0, 3, chunk_len - 2, 5, 0, 2 * chunk_len + 1, 1, chunk_len];
-        let data = lens
-            .iter()
-            .enumerate()
-            .map(|(i, &len)| {
-                (0..len as u64)
-                    .map(|v| v * 31 + i as u64)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let slices = data.iter().map(|d| storage.push(d)).collect::<Vec<_>>();
-        for (d, &slice) in data.iter().zip(&slices) {
-            assert_eq!(storage.get(slice), d.as_slice());
-        }
-        // A slice that does not fit into the current chunk starts a new one (no chunk grows beyond its capacity)
-        assert!(storage.chunks.iter().all(|c| c.len() <= c.capacity()));
-    }
-
-    /// The parts are appended in order, also to a non-empty vector and with empty parts
-    #[test]
-    fn test_par_extend_by_offsets() {
-        let parts: Vec<Vec<usize>> = vec![
-            vec![],
-            vec![1, 2, 3],
-            vec![],
-            (4..10_000).collect(),
-            vec![10_000],
-        ];
-        let offsets = std::iter::once(0)
-            .chain(parts.iter().scan(0, |offset, part| {
-                *offset += part.len();
-                Some(*offset)
-            }))
-            .collect::<Vec<_>>();
-        let mut out = vec![0];
-        par_extend_by_offsets(&mut out, &offsets, |i| parts[i].iter().copied());
-        assert_eq!(out, (0..=10_000).collect::<Vec<_>>());
-
-        let mut out = Vec::<usize>::new();
-        par_extend_by_offsets(&mut out, &[], |_| std::iter::empty());
-        par_extend_by_offsets(&mut out, &[0], |_| std::iter::empty());
-        assert!(out.is_empty());
-    }
-
-    /// A part with fewer or more items than given by the offsets panics (instead of exposing uninitialized memory)
-    #[test]
-    #[should_panic(expected = "fewer items")]
-    fn test_par_extend_by_offsets_too_few_items() {
-        let mut out = Vec::<usize>::new();
-        par_extend_by_offsets(&mut out, &[0, 2, 4], |i| 0..(if i == 1 { 1 } else { 2 }));
-    }
-
-    #[test]
-    #[should_panic(expected = "more items")]
-    fn test_par_extend_by_offsets_too_many_items() {
-        let mut out = Vec::<usize>::new();
-        par_extend_by_offsets(&mut out, &[0, 2], |_| 0..3);
-    }
 
     /// Values of both sizes are stored and returned bit for bit
     #[test]
