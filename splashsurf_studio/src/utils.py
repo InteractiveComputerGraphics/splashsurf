@@ -111,10 +111,30 @@ def particle_components(geometry, source, keep_empty=False):
         components.append(geometry.pointcloud)
     return [c for c in components if keep_empty or component_size(c) > 0]
 
-def evaluated_input_geometry(data_obj):
+class InputNotAvailable(Exception):
+    """The particles of an input object cannot be read, the message is shown to the user"""
+
+def evaluated_depsgraph(scene, data_obj):
+    """The evaluated dependency graph of the scene, which is not always the scene in the window (e.g. while rendering)"""
+    if scene == bpy.context.scene:
+        return bpy.context.evaluated_depsgraph_get()
+    view_layer = next((layer for layer in scene.view_layers if data_obj.name in layer.objects), scene.view_layers[0])
+    with bpy.context.temp_override(scene=scene, view_layer=view_layer):
+        return bpy.context.evaluated_depsgraph_get()
+
+def evaluated_input_geometry(scene, data_obj):
     """The evaluated geometry set of an input object (keep it referenced while reading its components)"""
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    return data_obj.evaluated_get(depsgraph).evaluated_geometry()
+    # Rendering uses its own dependency graph and does not tag the one of the view layer for the new frame. Without the
+    # tag, the first rendered frame would get the geometry of the frame that was shown before (e.g. for Geometry Nodes).
+    # The graph of the view layer is used because objects that are hidden in renders are missing in the other one.
+    if scene.splashsurf_studio.rendering:
+        data_obj.update_tag()
+    depsgraph = evaluated_depsgraph(scene, data_obj)
+    try:
+        return data_obj.evaluated_get(depsgraph).evaluated_geometry()
+    except TypeError as e:
+        # Blender does not evaluate objects that are disabled in viewports
+        raise InputNotAvailable(f"'{data_obj.name}' is disabled in viewports (monitor icon) or excluded from the view layer: its particles cannot be read. Hide it with the eye icon instead") from e
 
 def available_attributes(components):
     """Names of the point attributes that can be interpolated: supported type and present on all components"""
@@ -126,13 +146,13 @@ def available_attributes(components):
         names = found if names is None else [n for n in names if n in found]
     return names or []
 
-def refresh_attribute_lists(data_obj, names=None):
+def refresh_attribute_lists(scene, data_obj, names=None):
     """Updates the lists of attributes to interpolate to the attributes of the evaluated input
 
     Selections are kept by name, also for attributes that are currently missing (e.g. in some frames of a sequence).
     """
     if names is None:
-        geometry = evaluated_input_geometry(data_obj)
+        geometry = evaluated_input_geometry(scene, data_obj)
         names = available_attributes(particle_components(geometry, data_obj.splashsurf_particle_source))
     for props in (data_obj.viewport_reconstruction_properties, data_obj.render_reconstruction_properties):
         selected = [a.name for a in props.attributes if a.interpolate]
@@ -152,14 +172,14 @@ def read_point_attribute(attribute, n):
     attribute.data.foreach_get(ATTRIBUTE_VALUE_NAMES[width], data)
     return data.reshape(n, width) if width > 1 else data
 
-def read_input(data_obj, props):
+def read_input(scene, data_obj, props):
     """Particle positions and the selected attributes of the evaluated input (mesh vertices and/or points)"""
-    geometry = evaluated_input_geometry(data_obj)
+    geometry = evaluated_input_geometry(scene, data_obj)
     components = particle_components(geometry, data_obj.splashsurf_particle_source)
     
     # The list of attributes follows the input (not during rendering, where the UI data is not changed)
-    if not bpy.context.scene.splashsurf_studio.rendering:
-        refresh_attribute_lists(data_obj, available_attributes(components))
+    if not scene.splashsurf_studio.rendering:
+        refresh_attribute_lists(scene, data_obj, available_attributes(components))
     
     sizes = [component_size(c) for c in components]
     if not components:
@@ -270,9 +290,13 @@ def join_colors(point_attributes, alphas):
         point_attributes[name] = color
     return point_attributes
 
-def get_reconstructed_mesh_from_props(data_obj, props):
+def get_reconstructed_mesh_from_props(scene, data_obj, props):
     """Returns the reconstructed mesh, its point attributes (with joined colors) and an error message or None"""
-    particles, attributes = read_input(data_obj, props)
+    try:
+        particles, attributes = read_input(scene, data_obj, props)
+    except InputNotAvailable as e:
+        print(f"Error during reconstruction: {e}")
+        return None, None, str(e)
     attributes, alphas = split_colors(attributes)
     
     try:

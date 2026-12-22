@@ -1,4 +1,4 @@
-"""Builds the test scenes of the add-on (run inside Blender with the add-ons installed, see ../run_tests.py)
+"""Builds the test scenes of the add-on (run inside Blender with the add-ons installed, see ../harness.py)
 
 Usage: blender -b --python build_scenes.py -- <output dir>
 """
@@ -13,9 +13,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common  # noqa: E402
 
-PARTICLE_RADIUS = 0.025
-SPACING = 2 * PARTICLE_RADIUS
-BASE = dict(particle_radius=PARTICLE_RADIUS, smoothing_length=2.0, iso_surface_threshold=0.6, rest_density=1000.0)
+SPACING = 2 * common.PARTICLE_RADIUS
+BASE = common.BASE_SETTINGS
 
 
 def activate(scene):
@@ -229,8 +228,8 @@ def build_multi_object(out_dir):
     )
     common.register_object(knot, viewport=knot_settings, render=knot_settings)
 
-    # Global approach (no subdomain grid), SPH normals, smoothing weights as output attribute, INT attribute selected
-    # for interpolation (not supported by the add-on: has to be skipped)
+    # Global approach (no subdomain grid), SPH normals, smoothing weights as output attribute, an INT attribute (cannot
+    # be interpolated: the add-on must not offer it)
     points, data = common.read_particles("hilbert2_7954_particles.vtk")
     hilbert = common.particle_object(scene, "Hilbert", points, {"id": data["id"].astype(np.int64)})
     hilbert.rotation_euler = y_up
@@ -246,10 +245,10 @@ def build_multi_object(out_dir):
         sph_normals=True,
         set_split_normals=True,
     )
-    common.register_object(hilbert, viewport=hilbert_settings, render=hilbert_settings, interpolate=("id",))
+    common.register_object(hilbert, viewport=hilbert_settings, render=hilbert_settings)
 
-    # Array modifier that doubles the particles, with an attribute to interpolate: the attribute is read from the
-    # original mesh, the positions from the evaluated one
+    # Array modifier that doubles the particles, with an attribute to interpolate: the positions and the attribute both
+    # have to be read from the evaluated geometry
     points, data = common.read_particles("bunny_frame_14_7705_particles.vtk")
     bunny = common.particle_object(scene, "BunnyArray", points, {"velocity": data["velocity"].astype(np.float32)})
     bunny.rotation_euler = y_up
@@ -258,15 +257,13 @@ def build_multi_object(out_dir):
     array.relative_offset_displace = (1.1, 0, 0)
     place(bunny, 2.9, 0)
     bunny_settings = dict(BASE, cube_size=0.75)
-    # Interpolation is enabled after the surfaces are created (below): the add-on currently raises an exception for
-    # this object, which would abort the activation
-    common.register_object(bunny, viewport=bunny_settings, render=bunny_settings)
+    common.register_object(bunny, viewport=bunny_settings, render=bunny_settings, interpolate=("velocity",))
 
     # Registered but "Generate Surface" disabled
     points, _ = common.read_particles("cube_2366_particles.vtk")
     cube_off = common.particle_object(scene, "CubeGenerateOff", points)
     place(cube_off, -1.0, 2.5)
-    common.register_object(cube_off, viewport=dict(BASE, cube_size=0.75), render=dict(BASE, cube_size=0.75)).generate = False
+    common.register_object(cube_off, viewport=common.CUBE_SETTINGS, render=common.CUBE_SETTINGS).generate = False
 
     # Particle AABB that contains no particles
     cube_empty = common.particle_object(scene, "CubeEmptyAabb", points)
@@ -279,10 +276,6 @@ def build_multi_object(out_dir):
         surface = common.entry_for(obj).surface_pointer
         if surface is not None:
             surface.data.materials.append(common.solid_material(f"{obj.name}Color", color))
-
-    for props in (bunny.viewport_reconstruction_properties, bunny.render_reconstruction_properties):
-        for attr in props.attributes:
-            attr.interpolate = attr.name == "velocity"
 
     # The cubes are left out: they have no visible surface
     lo, hi = common.world_bbox([knot, hilbert, bunny])
