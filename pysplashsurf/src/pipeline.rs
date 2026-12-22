@@ -2,7 +2,7 @@ use numpy::prelude::*;
 use numpy::{
     Element, PyArray1, PyArray2, PyArrayDescr, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
 };
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyString},
@@ -30,7 +30,7 @@ use crate::utils::{IndexT, with_dtype};
 /// attributes_to_interpolate
 ///     Dictionary containing all attributes to interpolate. The keys are the attribute names and the values are the corresponding 1D/2D arrays.
 ///     The arrays must have the same length as the number of particles.
-///     Supported array types are 2D float32/float64 arrays for vector attributes and 1D uint64/float32/float64 arrays for scalar attributes.
+///     Supported array types are 2D float32/float64 arrays of shape (N, 3) for vector attributes and 1D uint64/float32/float64 arrays for scalar attributes.
 /// particle_radius
 ///     Particle radius.
 /// rest_density
@@ -310,12 +310,40 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
         .into_iter()
         .zip(attr_views.iter())
         .map(|(name, view)| -> Result<MeshAttribute<R>, anyhow::Error> {
+            let shape = match view {
+                AttributePyView::U64(view) => view.shape(),
+                AttributePyView::Float(view) => view.shape(),
+                AttributePyView::FloatVec3(view) => view.shape(),
+            };
+            if shape[0] != particle_positions.len() {
+                return Err(PyValueError::new_err(format!(
+                    "attribute '{}' has {} values but there are {} particles",
+                    name,
+                    shape[0],
+                    particle_positions.len()
+                ))
+                .into());
+            }
+
             let data = match view {
                 AttributePyView::U64(view) => {
                     AttributeData::ScalarU64(Cow::Borrowed(view.as_slice()?))
                 }
                 AttributePyView::Float(view) => {
                     AttributeData::ScalarReal(Cow::Borrowed(view.as_slice()?))
+                }
+                // Nx1 arrays are scalars like for `MeshAttribute`
+                AttributePyView::FloatVec3(view) if view.shape()[1] == 1 => {
+                    AttributeData::ScalarReal(Cow::Borrowed(view.as_slice()?))
+                }
+                AttributePyView::FloatVec3(view) if view.shape()[1] != 3 => {
+                    return Err(PyValueError::new_err(format!(
+                        "attribute '{}' has the shape ({}, {}), expected an Nx3 array for vector attributes or an N/Nx1 array for scalar attributes",
+                        name,
+                        view.shape()[0],
+                        view.shape()[1]
+                    ))
+                    .into());
                 }
                 AttributePyView::FloatVec3(view) => {
                     let vec3_slice: &[Vector3<R>] = bytemuck::cast_slice(view.as_slice()?);
