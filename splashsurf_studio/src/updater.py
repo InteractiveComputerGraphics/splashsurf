@@ -31,7 +31,7 @@ def update_reconstruction(scene, entry, use_render_props):
     
     props = cloud.render_reconstruction_properties if use_render_props else cloud.viewport_reconstruction_properties
     
-    mesh_with_data, error = get_reconstructed_mesh_from_props(cloud, props)
+    mesh_with_data, point_attributes, error = get_reconstructed_mesh_from_props(cloud, props)
     
     if error:
         new_error = scene.splashsurf_studio.errors.add()
@@ -42,7 +42,7 @@ def update_reconstruction(scene, entry, use_render_props):
     mesh = mesh_with_data.mesh
     verts = mesh.vertices
     tris = mesh.triangles
-    point_attributes = add_motion_blur_velocity(scene, cloud, props, mesh_with_data.point_attributes)
+    point_attributes = add_motion_blur_velocity(scene, cloud, props, point_attributes)
     
     # Update mesh
     mesh = surface.data
@@ -57,6 +57,9 @@ def update_reconstruction(scene, entry, use_render_props):
         if len(data.shape) > 1 and data.shape[1] == 3:
             attribute = mesh.attributes.new(name=attr_name, type='FLOAT_VECTOR', domain='POINT')
             attribute.data.foreach_set("vector", np.ascontiguousarray(data, dtype=np.float32).ravel())
+        elif len(data.shape) > 1 and data.shape[1] == 4:
+            attribute = mesh.attributes.new(name=attr_name, type='FLOAT_COLOR', domain='POINT')
+            attribute.data.foreach_set("color", np.ascontiguousarray(data, dtype=np.float32).ravel())
         elif len(data.shape) == 1 or data.shape[1] == 1:
             if data.dtype == np.float32:
                 attribute = mesh.attributes.new(name=attr_name, type='FLOAT', domain='POINT')

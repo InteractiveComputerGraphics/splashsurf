@@ -160,7 +160,7 @@ class SPSF_OT_Test_Render_Params(bpy.types.Operator):
         
         start_time = time.time()
         
-        mesh_with_data, error = get_reconstructed_mesh_from_props(obj, props)
+        mesh_with_data, point_attributes, error = get_reconstructed_mesh_from_props(obj, props)
         if error:
             self.report({'ERROR'}, error)
             return {'CANCELLED'}
@@ -173,9 +173,11 @@ class SPSF_OT_Test_Render_Params(bpy.types.Operator):
         
         memory_bytes = 4 * n_verts * 3 + 4 * n_tris * 3
         
-        for _, data in mesh_with_data.point_attributes.items():
+        for data in point_attributes.values():
             if len(data.shape) > 1 and data.shape[1] == 3:
                 memory_bytes += 4 * n_verts * 3  # FLOAT_VECTOR
+            elif len(data.shape) > 1 and data.shape[1] == 4:
+                memory_bytes += 4 * n_verts * 4  # FLOAT_COLOR
             elif len(data.shape) == 1 or data.shape[1] == 1:
                 if data.dtype == np.float32:
                     memory_bytes += 4 * n_verts  # FLOAT

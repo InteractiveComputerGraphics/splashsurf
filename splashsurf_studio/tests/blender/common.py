@@ -231,6 +231,9 @@ def _attribute_stats(mesh):
         if attr.data_type in ("FLOAT_VECTOR",):
             values = np.empty(3 * n, np.float32)
             attr.data.foreach_get("vector", values)
+        elif attr.data_type == "FLOAT_COLOR":
+            values = np.empty(4 * n, np.float32)
+            attr.data.foreach_get("color", values)
         elif attr.data_type in ("FLOAT", "INT", "BOOLEAN"):
             values = np.empty(n, {"FLOAT": np.float32, "INT": np.int32, "BOOLEAN": bool}[attr.data_type])
             attr.data.foreach_get("value", values)
