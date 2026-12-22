@@ -11,3 +11,12 @@
    - [ ] Update version number of crate `pysplashsurf` in `pysplashsurf/Cargo.toml`
    - [ ] Update version number of Python package `pysplashsurf` in `pysplashsurf/pyproject.toml`
    - [ ] Update version number and release date in `CITATION.cff`
+ - [ ] Release the Blender add-on in `splashsurf_studio` if it changed or should use the new version of `pysplashsurf` (after the wheels were published):
+   - [ ] If `pysplashsurf` is updated, replace the wheels in `splashsurf_studio/src/wheels` and update the `wheels` list in `splashsurf_studio/src/blender_manifest.toml`
+   - [ ] Update `version` (and `blender_version_min` if required) in `splashsurf_studio/src/blender_manifest.toml`
+   - [ ] Replace "Unreleased" in the version history of `splashsurf_studio/README.md` with the new version
+   - [ ] Update `splashsurf_studio/EXTENSION_DESCRIPTION.md` with any relevant changes
+   - [ ] Run the test scenes with `pytest --reinstall` in `splashsurf_studio/tests`
+   - [ ] Build one package per platform with `--split-platforms` (see `splashsurf_studio/README.md`) and check that they contain no unused files (e.g. images)
+   - [ ] Upload all packages to the [extension page](https://extensions.blender.org/add-ons/splashsurf-studio/) with the entry of the version history as release notes
+   - [ ] Update the description on the extension page with the content of `splashsurf_studio/EXTENSION_DESCRIPTION.md`

@@ -139,7 +139,7 @@ class SPSF_OT_Copy_To_Render(bpy.types.Operator):
         return {'FINISHED'}
 
 class SPSF_OT_Copy_To_Viewport(bpy.types.Operator):
-    """Copy viewport settings to render settings"""
+    """Copy render settings to viewport settings"""
     bl_idname = "splashsurf_studio.copy_to_viewport"
     bl_label = "Copy to Viewport"
     bl_options = {'REGISTER', 'UNDO'}
@@ -227,7 +227,7 @@ class SPSF_OT_Parse_CLI_Args(bpy.types.Operator):
         layout.prop(self, "cli_string", text="CLI Args")
 
 class SPSF_OT_Get_CLI_String(bpy.types.Operator):
-    """Copy CLI argument string from properties to clipboard"""
+    """Show the settings as arguments of the splashsurf CLI (in the status bar and the Info editor)"""
     bl_idname = "splashsurf_studio.get_cli_string"
     bl_label = "Get CLI String"
     bl_options = {'REGISTER', 'UNDO'}
