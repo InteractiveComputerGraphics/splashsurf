@@ -176,7 +176,7 @@ class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
     
     particle_radius: bpy.props.FloatProperty(
         name="Particle Radius",
-        description="Radius of the particles used in the reconstruction",
+        description="Radius of the particles in the units of the input object, should match the simulation",
         default=0.025,
         step=1,
         precision=3,
@@ -194,7 +194,7 @@ class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
     
     cube_size: bpy.props.FloatProperty(
         name="Cube Size",
-        description="Size of a grid cell for the reconstruction",
+        description="Size of a grid cell in multiples of the particle radius (smaller values give a finer surface and take longer)",
         default=0.5,
         min=0.0,
         update=property_callback
@@ -202,7 +202,7 @@ class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
     
     smoothing_length: bpy.props.FloatProperty(
         name="Smoothing Length",
-        description="Smoothing length for the reconstruction",
+        description="Smoothing length of the SPH kernel in multiples of the particle radius",
         default=2.0,
         min=0.0,
         update=property_callback

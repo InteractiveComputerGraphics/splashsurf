@@ -1,7 +1,7 @@
 # Splashsurf Studio
 Splashsurf Studio is a Blender add-on for on-the-fly surface reconstruction of fluid simulation data. It leverages the `pySplashsurf` Python library, which is based on the [`splashsurf`](https://splashsurf.physics-simulation.org/) tool and library.
 
-The add-on interface can be found in the 3D Viewport toolbar (accessible via the `N` key) while in Object Mode.
+The add-on interface can be found in the sidebar of the 3D Viewport (accessible via the `N` key) while in Object Mode.
 
 Splashsurf Studio interprets the vertices of a mesh object (or the points of a point cloud) as particles and reconstructs a surface from them using `pySplashsurf`.
 A common workflow involves loading particle data from SPH (Smoothed Particle Hydrodynamics) simulations using the [Sequence Loader add-on](https://extensions.blender.org/add-ons/sequence-loader/).
@@ -11,8 +11,8 @@ As the Sequence Loader updates the input file on each frame change, Splashsurf S
 
 - **Mesh and point cloud objects:** every vertex of the mesh and every point is one particle; edges and faces are ignored. The number of particles of the selected object is shown below the list in the "Select Input" panel. If the object has both mesh vertices and points (e.g. from Geometry Nodes), "From" selects whether both, only the mesh vertices or only the points are used.
 - **After modifiers:** the particles are read from the evaluated geometry, i.e. after all modifiers of the object (e.g. an Array modifier or Geometry Nodes).
-- **Local coordinates:** the positions are used in the local coordinates of the object, so the particle radius and the other parameters are in the units of the object (not scaled by the object's transform). With "Match Transforms" (default) the surface gets the transform of the input object, see [Notes](#notes).
-- **Attributes:** point attributes of type float, vector or color can be interpolated onto the surface ("Attributes to Interpolate" in the viewport and render settings), e.g. velocities loaded by the Sequence Loader (which prefixes them with `bseq_`). With both mesh vertices and points, an attribute has to exist on both. The list follows the input: it is updated on frame changes (and with "Refresh Attributes"); a selected attribute stays in the list while it is missing, e.g. in some frames of a sequence. Colors (also byte colors) are interpolated in linear color space and written as float colors with the same name, which materials can read with a "Color Attribute" node.
+- **Local coordinates:** the positions are used in the local coordinates of the object, so the particle radius and the bounding boxes are in the units of the object (not scaled by the object's transform). Set the "Particle Radius" to the radius that was used in the simulation; the smoothing length and the cube size are multiples of it. With "Match Transforms" (default) the surface gets the transform of the input object, see [Notes](#notes).
+- **Attributes:** point attributes of type float, vector or color can be interpolated onto the surface ("Attributes to Interpolate" in the viewport and render settings), e.g. velocities loaded by the Sequence Loader (which prefixes them with `bseq_`). With both mesh vertices and points, an attribute has to exist on both. The list follows the input: it is updated with every reconstruction in the viewport (or with "Refresh Attributes"). Selecting an attribute takes effect with the next reconstruction, e.g. after a frame change; a selected attribute stays in the list while it is missing, e.g. in some frames of a sequence. Colors (also byte colors) are interpolated in linear color space and written as float colors with the same name, which materials can read with a "Color Attribute" node.
 
 ### Note on Geometry Nodes and particle systems
 
@@ -42,7 +42,7 @@ The add-on will now reconstruct a surface from the input vertices and automatica
 You can cache reconstructions for specific frames using the 'Cached Frames' panel.
 For frames added to the cache list, the surface reconstruction is performed once and then loaded from the cache when you switch to that frame.
 This allows you to quickly switch between specific frames to check camera and light settings, for example, without waiting for a new reconstruction.
-Changing reconstruction settings does not affect cached frames unless you manually regenerate them.
+Changing reconstruction settings only updates the current frame (if "Update Mesh on Change" is on), the other cached frames keep their surfaces until you regenerate them.
 
 ![Cached Frames Panel](img/cached_frames.png)
 
@@ -56,7 +56,7 @@ This opens a window where you can input a string of frames to be cached:
 This string adds frames 4, 10, 11, 12, 13, 14, 15, and 23 to the cache list.
 To remove frames, select them and click the "-" button, or use the "Clear Cache" operator to remove all frames.
 
-Reconstructions for newly added frames are generated the next time the frame is changed.
+A newly added frame is reconstructed the next time it is shown. The cache is not saved with the file.
 All cached reconstructions can be updated manually using the "Regenerate Cache" button.
 
 ## Motion Blur
@@ -71,7 +71,7 @@ The motion of the surface object (e.g. keyframes of the input) is blurred like f
 
 ## Other Operators
 - **Parse CLI String**: Extracts parameters from a `splashsurf` CLI command (e.g., `splashsurf reconstruct input_{}.vtk -r=0.025 ...`).
-- **Get CLI String**: Performs the reverse operation, creating a CLI option string from the selected parameters and printing it to the Blender console.
+- **Get CLI String**: Performs the reverse operation, creating a CLI option string from the selected parameters and showing it in the status bar and the Info editor.
 - **Test Render Params**: Runs the surface reconstruction using the render settings without modifying the mesh. It outputs the reconstruction time, vertex and triangle counts, and approximate memory usage.
 
 ## Notes
@@ -79,14 +79,27 @@ The motion of the surface object (e.g. keyframes of the input) is blurred like f
     - Eye icon ("Hide in Viewport"): works for all inputs.
     - Camera icon ("Disable in Renders"): use it for inputs with points (point clouds or Geometry Nodes), as Blender would render them as small spheres. Do not use it for objects of the [Sequence Loader add-on](https://extensions.blender.org/add-ons/sequence-loader/): it does not load the right files for them while rendering. It is also not necessary, because Blender does not render vertices without faces.
     - Monitor icon ("Disable in Viewports"): has to stay enabled for all inputs, otherwise the surface is not updated and an error is shown.
- - By default, a `COPY_TRANSFORMS` constraint is added to the surface reconstruction, matching its transform to the particle data ("Match Transforms", the constraint icon next to each object in the list, or for all objects below the list). The surface's own transform is applied on top, relative to the particle data like for a child object, so the surface can still be offset or animated separately. Switch "Match Transforms" off for an object (or remove the constraint) to give its surface only its own transform.
+ - By default, a `COPY_TRANSFORMS` constraint is added to the surface reconstruction, matching its transform to the particle data ("Match Transforms", the link icon next to each object in the list, or "Match Transforms of All" below the list). The surface's own transform is applied on top, relative to the particle data like for a child object, so the surface can still be offset or animated separately. Switch "Match Transforms" off for an object (or remove the constraint) to give its surface only its own transform.
  - If an error occurs during surface reconstruction, it will be displayed in a dedicated error panel:  
     ![Error log panel](img/error_log.png)
  - The add-on automatically enables `Render > Lock Interface` to prevent crashes during rendering.
 
 ## Version History
 
- - **Unreleased**: Much faster transfer of the surface into Blender (about 19x for large meshes with "Set Split Normals", e.g. 10.9 s → 0.6 s for 7.7M vertices; custom normals are stored as float point attribute in Blender versions that support it), fix attribute interpolation for objects with modifiers that change the number of points (e.g. Array), an error during the update of one object no longer stops the update of the other objects (it is shown in the error panel), "Copy to Render/Viewport" also copies "Clamp Vertices" of the mesh AABB, no reconstruction at the subframes of motion blur (the surface of the frame is used), frames whose reconstruction failed are no longer cached with the surface of another frame, "Match Transforms" can be switched per object and the surface's own transform is now applied on top of the transform of the particle data (like for a child object) instead of being ignored (constraints of existing files keep their previous behavior), the list of registered objects follows the active object (selecting an entry activates its input; "-" removes the entry of the active object), clearer "Select Input" panel (first steps while nothing is added, number of particles of the active object, why an object cannot be added, one button to activate or deactivate the reconstruction, "Cached Frames" only once an object is added), README section on the expected input, point clouds as input (point cloud objects and points from Geometry Nodes, with a choice between mesh vertices and points), the list of attributes to interpolate follows the evaluated input (including attributes created by Geometry Nodes or added later in a sequence) and only offers attributes that can be interpolated, interpolation of color attributes, fix the first frame of a render showing the surface of the previously shown frame for inputs that are animated by modifiers (e.g. Geometry Nodes), motion blur of the fluid in Cycles from the particle velocities ("Motion Blur" panel)
+ - **Unreleased**:
+   - New: point clouds and points from Geometry Nodes as input, with a choice between mesh vertices and points
+   - New: motion blur of the fluid in Cycles from the particle velocities ("Motion Blur" panel)
+   - New: interpolation of color attributes
+   - New: the list of attributes to interpolate follows the evaluated input (including attributes created by Geometry Nodes or added later in a sequence) and only offers attributes that can be interpolated
+   - New: "Match Transforms" can be switched per object, and the surface's own transform is applied on top of the transform of the particle data (like for a child object) instead of being ignored. Constraints of existing files keep their previous behavior
+   - New: clearer "Select Input" panel with first steps, the number of particles and the reason why an object cannot be added. The list follows the active object
+   - Faster transfer of the surface into Blender (up to about 19x for large meshes with "Set Split Normals", e.g. 10.9 s → 0.6 s for 7.7M vertices)
+   - Fixed: attribute interpolation for objects with modifiers that change the number of points (e.g. Array)
+   - Fixed: an error during the update of one object stopped the update of the other objects (it is now shown in the error panel)
+   - Fixed: the first frame of a render showed the surface of the previously shown frame for inputs that are animated by modifiers (e.g. Geometry Nodes)
+   - Fixed: frames whose reconstruction failed were cached with the surface of another frame
+   - Fixed: "Copy to Render/Viewport" did not copy "Clamp Mesh Vertices"
+   - Fixed: a clear error for inputs that are disabled in viewports
  - **Version 1.1.0**: Update to `pySplashsurf 0.15.0.0` (much faster reconstruction, fixed weighted Laplacian smoothing, default smoothing weights normalization changed from 13 to 15), drop macOS on Intel (no `pySplashsurf` wheels anymore), macOS on Apple silicon requires macOS 15 or newer
  - **Version 1.0.1**: Split extension into packages per platform, remove image files from package
  - **Version 1.0.0**: Initial submission, based on `pySplashsurf 0.14.0.0`
@@ -98,6 +111,7 @@ On MacOS the full command to run in this folder is:
 ```
 /Applications/Blender.app/Contents/MacOS/Blender --command extension build --source-dir src --split-platforms
 ```
+The description on the extension page is maintained in [EXTENSION_DESCRIPTION.md](EXTENSION_DESCRIPTION.md). All steps of a release are listed in the [release checklist](../RELEASE_CHECKLIST.md).
 Remember to update the packaged wheels and to update version numbers in the add-on.
 
 ## Acknowledgements
