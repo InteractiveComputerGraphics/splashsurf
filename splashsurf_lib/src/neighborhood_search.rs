@@ -467,7 +467,8 @@ pub fn neighborhood_search_dense_grid_flat_filtered<I: Index, R: Real>(
 /// Particles sorted by the cells of a dense cell grid, the buffers can be reused for repeated searches (e.g. of many subdomains)
 ///
 /// The cells are flattened with z as the fastest varying index, so the cells `k-1, k, k+1` of a column of
-/// cells are contiguous in the sorted storage.
+/// cells are contiguous in the sorted storage. Only the smallest box of cells that contains all particles is
+/// stored, so that the cost for a few particles in a large domain does not depend on the size of the domain.
 #[derive(Default)]
 pub(crate) struct DenseGridBuffers<R: Real> {
     /// Flat index of the cell of each particle
@@ -483,7 +484,7 @@ pub(crate) struct DenseGridBuffers<R: Real> {
 }
 
 impl<R: Real> DenseGridBuffers<R> {
-    /// Sorts the particles by their enclosing cell using a (stable) counting sort, returns the number of cells per dimension
+    /// Sorts the particles by their enclosing cell using a (stable) counting sort, returns the number of stored cells per dimension
     ///
     /// Returns `None` without sorting if the number of cells is excessive compared to the number of particles or
     /// if the cells or particles cannot be indexed with `u32`.
@@ -495,17 +496,40 @@ impl<R: Real> DenseGridBuffers<R> {
         grid: &UniformGrid<I, R>,
         particle_positions: &[Vector3<R>],
     ) -> Option<[usize; 3]> {
-        let n_cells = grid
-            .cells_per_dim()
+        grid.cells_per_dim()
             .iter()
             .try_fold(1usize, |acc, n: &I| acc.checked_mul(n.to_usize()?))
             .filter(|&n_cells| n_cells <= 8 * particle_positions.len() + (1 << 16))
             .filter(|&n_cells| n_cells.max(particle_positions.len()) <= u32::MAX as usize)?;
 
         profile!("sort particles into dense cell grid");
-        let cells_per_dim = grid.cells_per_dim().map(|n| n.to_usize().unwrap());
-        let [_, ny, nz] = cells_per_dim;
+        let grid_cells_per_dim = grid.cells_per_dim().map(|n| n.to_usize().unwrap());
         let (min, cell_size) = (*grid.aabb().min(), grid.cell_size());
+        let enclosing_cell = |particle: &Vector3<R>| {
+            // Same as `UniformGrid::enclosing_cell`, but the coordinates are not negative inside of the domain, so
+            // the conversion rounds down. This avoids `floor`, a function call on x86 without SSE4.1.
+            let x = (particle - min) / cell_size;
+            [0, 1, 2].map(|d| {
+                (x[d] >= R::zero())
+                    .then(|| x[d].to_usize())
+                    .flatten()
+                    .filter(|&i| i < grid_cells_per_dim[d])
+                    .expect("particle has to be inside of the neighborhood search domain")
+            })
+        };
+
+        // Box of the cells with particles. The cell index increases monotonically with the coordinate, so no particle
+        // is in a cell before the cell of the minimum coordinates.
+        let first_particle = particle_positions.first().copied().unwrap_or(min);
+        let (lower, upper) = particle_positions
+            .iter()
+            .fold((first_particle, first_particle), |(lower, upper), x| {
+                (lower.inf(x), upper.sup(x))
+            });
+        let (first_cell, last_cell) = (enclosing_cell(&lower), enclosing_cell(&upper));
+        let cells_per_dim = [0, 1, 2].map(|d| last_cell[d] - first_cell[d] + 1);
+        let [nx, ny, nz] = cells_per_dim;
+        let n_cells = nx * ny * nz;
 
         let Self {
             particle_cells,
@@ -521,17 +545,9 @@ impl<R: Real> DenseGridBuffers<R> {
         cell_start.clear();
         cell_start.resize(n_cells + 1, 0);
         for particle in particle_positions {
-            // Same as `UniformGrid::enclosing_cell`, but the coordinates are not negative inside of the domain, so
-            // the conversion rounds down. This avoids `floor`, a function call on x86 without SSE4.1.
-            let x = (particle - min) / cell_size;
-            let ijk = [0, 1, 2].map(|d| {
-                (x[d] >= R::zero())
-                    .then(|| x[d].to_usize())
-                    .flatten()
-                    .filter(|&i| i < cells_per_dim[d])
-                    .expect("particle has to be inside of the neighborhood search domain")
-            });
-            let cell = (ijk[0] * ny + ijk[1]) * nz + ijk[2];
+            let ijk = enclosing_cell(particle);
+            let [i, j, k] = [0, 1, 2].map(|d| ijk[d] - first_cell[d]);
+            let cell = (i * ny + j) * nz + k;
             cell_start[cell + 1] += 1;
             particle_cells.push(cell as u32);
         }
@@ -792,7 +808,7 @@ fn for_each_candidate_range(
     slot: usize,
     mut visit: impl FnMut(usize, usize),
 ) {
-    // The cell ranges (and the buffers of the SIMD implementations sized by them) are only consistent for cells of the grid
+    // The cell ranges are only consistent for cells of the grid
     assert!(
         ci < nx && cj < ny && ck < nz,
         "cell of the particle has to be in the grid"
@@ -1363,7 +1379,7 @@ mod tests {
         check_squared_distances::<f64>();
     }
 
-    /// The particles have to be sorted into the cells given by [`UniformGrid::enclosing_cell`]
+    /// The particles have to be sorted into the cells given by [`UniformGrid::enclosing_cell`], relative to the first cell with particles
     #[test]
     fn test_sort_particles_matches_enclosing_cell() {
         let h = 0.1_f32;
@@ -1378,16 +1394,40 @@ mod tests {
             particles.extend([x.next_down(), x, x.next_up()].map(Vector3::repeat));
         }
 
+        // All particles, only those in a small part of the domain, a single one and none
+        let is_in_corner = |p: &&Vector3<f32>| p.x > 0.4 && p.y < 0.3 && p.z > 0.2;
+        let in_corner = particles.iter().filter(is_in_corner).copied().collect();
+        let single = vec![particles[17]];
+
         let mut buffers = DenseGridBuffers::default();
-        let [_, ny, nz] = buffers.sort_particles(&grid, &particles).unwrap();
-        let mut slots = vec![false; particles.len()];
-        for (particle, &slot) in particles.iter().zip(&buffers.particle_slots) {
-            let slot = slot as usize;
-            let [i, j, k] = grid.enclosing_cell(particle).map(|i| i as usize);
-            let cell = (i * ny + j) * nz + k;
-            assert!((buffers.cell_start[cell]..buffers.cell_start[cell + 1]).contains(&slot));
-            assert_eq!(buffers.sorted_positions[slot], *particle);
-            assert!(!std::mem::replace(&mut slots[slot], true));
+        for particles in [particles, in_corner, single, vec![]] {
+            let cells = particles
+                .iter()
+                .map(|p| grid.enclosing_cell(p).map(|i| i as usize))
+                .collect::<Vec<_>>();
+            let first_cell = [0, 1, 2].map(|d| cells.iter().map(|c| c[d]).min().unwrap_or(0));
+            let last_cell = [0, 1, 2].map(|d| cells.iter().map(|c| c[d]).max().unwrap_or(0));
+
+            let cells_per_dim = buffers.sort_particles(&grid, &particles).unwrap();
+            assert_eq!(
+                cells_per_dim,
+                [0, 1, 2].map(|d| last_cell[d] - first_cell[d] + 1)
+            );
+            let [nx, ny, nz] = cells_per_dim;
+            assert_eq!(buffers.cell_start.len(), nx * ny * nz + 1);
+            assert_eq!(buffers.particle_slots.len(), particles.len());
+
+            let mut slots = vec![false; particles.len()];
+            for ((particle, cell), &slot) in
+                particles.iter().zip(&cells).zip(&buffers.particle_slots)
+            {
+                let slot = slot as usize;
+                let [i, j, k] = [0, 1, 2].map(|d| cell[d] - first_cell[d]);
+                let cell = (i * ny + j) * nz + k;
+                assert!((buffers.cell_start[cell]..buffers.cell_start[cell + 1]).contains(&slot));
+                assert_eq!(buffers.sorted_positions[slot], *particle);
+                assert!(!std::mem::replace(&mut slots[slot], true));
+            }
         }
     }
 

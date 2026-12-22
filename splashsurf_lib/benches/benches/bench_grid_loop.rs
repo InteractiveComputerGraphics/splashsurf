@@ -11,7 +11,6 @@ use std::time::Duration;
 if subdomain_particles.len() > 6800 {
     println!("{}", subdomain_particles.len());
     let arguments = GridLoopInput {
-        levelset_grid: levelset_grid.clone(),
         subdomain_particles: subdomain_particles.clone(),
         subdomain_particle_densities: subdomain_particle_densities.clone(),
         subdomain_mc_grid: mc_grid.clone(),
@@ -37,7 +36,6 @@ if subdomain_particles.len() > 6800 {
 /// Input data of the level-set evaluation of a subdomain, serialized from a reconstruction (see above)
 #[derive(Clone, Serialize, Deserialize)]
 pub struct GridLoopInput<I: Scalar, R: Scalar> {
-    pub levelset_grid: Vec<R>,
     pub subdomain_particles: Vec<Vector3<R>>,
     pub subdomain_particle_densities: Vec<R>,
     pub subdomain_mc_grid: UniformCartesianCubeGrid3d<I, R>,
@@ -50,6 +48,11 @@ pub struct GridLoopInput<I: Scalar, R: Scalar> {
 }
 
 impl GridLoopInput<i64, f32> {
+    /// Sets all values of the level-set grid to zero
+    fn reset(&self, levelset_grid: &mut dense_subdomains::LevelSetGrid<f32>) {
+        levelset_grid.reset(self.subdomain_mc_grid.points_per_dim().map(|n| n as usize));
+    }
+
     /// Returns the parameters of the level-set evaluation referencing this input
     fn parameters(&self) -> dense_subdomains::DensityGridLoopParameters<'_, i64, f32> {
         dense_subdomains::DensityGridLoopParameters {
@@ -75,9 +78,10 @@ pub fn grid_loop_no_simd(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(20));
 
     group.bench_function("grid_loop_no_simd", |b| {
+        let mut levelset_grid = dense_subdomains::LevelSetGrid::default();
         b.iter(|| {
             let kernel = CubicSplineKernel::new(input.compact_support_radius);
-            let mut levelset_grid = input.levelset_grid.clone();
+            input.reset(&mut levelset_grid);
             dense_subdomains::density_grid_loop_scalar(
                 &mut levelset_grid,
                 &input.subdomain_particles,
@@ -106,7 +110,8 @@ pub fn grid_loop_simd(c: &mut Criterion) {
     .unwrap();
     let kernel = CubicSplineKernel::new(input.compact_support_radius);
 
-    let mut reference = input.levelset_grid.clone();
+    let mut reference = dense_subdomains::LevelSetGrid::default();
+    input.reset(&mut reference);
     dense_subdomains::density_grid_loop_scalar(
         &mut reference,
         &input.subdomain_particles,
@@ -114,7 +119,8 @@ pub fn grid_loop_simd(c: &mut Criterion) {
         &input.parameters(),
         &kernel,
     );
-    let mut result = input.levelset_grid.clone();
+    let mut result = dense_subdomains::LevelSetGrid::default();
+    input.reset(&mut result);
     dense_subdomains::density_grid_loop_auto(
         &mut result,
         &input.subdomain_particles,
@@ -122,7 +128,7 @@ pub fn grid_loop_simd(c: &mut Criterion) {
         &input.parameters(),
         &kernel,
     );
-    for (i, (a, b)) in result.iter().zip(&reference).enumerate() {
+    for (i, (a, b)) in result.values().iter().zip(reference.values()).enumerate() {
         assert!(
             (a - b).abs() < f32::EPSILON * 100.0,
             "mismatch at grid point {i}: {a} (SIMD), {b} (scalar)"
@@ -135,9 +141,10 @@ pub fn grid_loop_simd(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(20));
 
     group.bench_function("grid_loop_simd", |b| {
+        let mut levelset_grid = dense_subdomains::LevelSetGrid::default();
         b.iter(|| {
             let kernel = CubicSplineKernel::new(input.compact_support_radius);
-            let mut levelset_grid = input.levelset_grid.clone();
+            input.reset(&mut levelset_grid);
             dense_subdomains::density_grid_loop_auto(
                 &mut levelset_grid,
                 &input.subdomain_particles,

@@ -472,6 +472,10 @@ impl SimdOperation for ComputeDensities<'_> {
 
         for i in 0..nx {
             for j in 0..ny {
+                // Most rows of cells are empty in domains with only a few particles
+                if self.cell_start[flat_cell(i, j, 0)] == self.cell_start[flat_cell(i, j, nz)] {
+                    continue;
+                }
                 for k in 0..nz {
                     let cell = flat_cell(i, j, k);
                     let particles = self.cell_start[cell]..self.cell_start[cell + 1];

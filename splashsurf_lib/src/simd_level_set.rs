@@ -1,4 +1,4 @@
-//! Vectorized evaluation of the level set of dense subdomains (`f32` with NEON or AVX2)
+//! Vectorized evaluation of the level set of a subdomain (`f32` with NEON or AVX2)
 //!
 //! The level-set function of a subdomain is the sum of the kernels of all particles, weighted with their volumes.
 //! For every particle, its contributions are added to all grid points inside of its support, plane by plane
@@ -12,8 +12,8 @@
 //! three axes have to be computed per particle.
 //!
 //! No lanes are masked, because the kernel gives exactly zero contributions for all grid points outside of the
-//! support (see [`CubicSplineKernelFusedF32`]). The visited ranges therefore do not affect the results. All other
-//! operations are identical to those of the sparse evaluation
+//! support (see [`CubicSplineKernelFusedF32`]). The visited ranges therefore do not affect the results, so that
+//! neighboring subdomains compute identical values on their common boundary
 //! (see [consistency at subdomain boundaries](crate::dense_subdomains#consistency-at-subdomain-boundaries)).
 //! This requires finite particle volumes, i.e. positive particle densities.
 //!
@@ -27,12 +27,14 @@
     allow(dead_code)
 )]
 
-use crate::dense_subdomains::{DensityGridLoopParameters, GlobalIndex, particle_influence_aabb};
+use crate::dense_subdomains::{
+    DensityGridLoopParameters, SubdomainGridPoints, particle_influence_aabb,
+};
 use crate::kernel::{CubicSplineKernel, CubicSplineKernelFusedF32, SymmetricKernel3d};
+use crate::level_set_grid::LevelSetGrid;
 use crate::profile;
 use crate::simd::{LANES, SimdF32, SimdF32x8, SimdOperation};
 use crate::simd_sums::{SUPPORT_SQ_ENLARGEMENT, SupportKernel};
-use crate::uniform_grid::UniformCartesianCubeGrid3d;
 use nalgebra::Vector3;
 use std::ops::Range;
 
@@ -48,9 +50,9 @@ const MAX_VECTORS_PER_PASS: usize = 4;
 /// Adds the contributions of all particles to the level-set values of a subdomain
 ///
 /// # Panics
-/// Panics if the level-set grid has fewer values than the subdomain marching cubes grid has points.
+/// Panics if the level-set grid and the subdomain marching cubes grid have different numbers of points.
 pub(crate) struct EvaluateLevelSet<'a> {
-    pub levelset_grid: &'a mut [f32],
+    pub levelset_grid: &'a mut LevelSetGrid<f32>,
     pub particles: &'a [Vector3<f32>],
     pub particle_densities: &'a [f32],
     pub params: &'a DensityGridLoopParameters<'a, i64, f32>,
@@ -74,29 +76,21 @@ impl EvaluateLevelSet<'_> {
         profile!("density grid loop (simd)");
 
         let DensityGridLoopParameters {
-            subdomain_mc_grid,
-            subdomain_ijk,
-            global_mc_grid,
             cube_radius,
-            squared_support_with_margin: _,
             particle_rest_mass,
+            ..
         } = *self.params;
         // Local copy of the grid (see `DensityGridLoopParameters`)
-        let mc_grid = &subdomain_mc_grid.clone();
-        let points = SubdomainGridPoints::new(
-            global_mc_grid,
-            subdomain_ijk,
-            *subdomain_mc_grid.cells_per_dim(),
-        );
+        let mc_grid = &self.params.subdomain_mc_grid.clone();
+        let points = SubdomainGridPoints::new(self.params);
 
-        let levelset_grid = self.levelset_grid;
         let points_per_dim = mc_grid.points_per_dim().map(|n| n as usize);
-        let [dim_x, dim_y, dim_z] = points_per_dim;
-        assert!(
-            levelset_grid.len() >= dim_x * dim_y * dim_z,
-            "level-set grid has {} values but the subdomain grid has {dim_x}x{dim_y}x{dim_z} points",
-            levelset_grid.len()
+        assert_eq!(
+            self.levelset_grid.points_per_dim(),
+            points_per_dim,
+            "the level-set grid has to be reset to the size of the subdomain grid"
         );
+        let [_, _, dim_z] = points_per_dim;
 
         let support_radius = self.kernel.compact_support_radius();
         let max_squared_distance = support_radius * support_radius * SUPPORT_SQ_ENLARGEMENT;
@@ -140,14 +134,14 @@ impl EvaluateLevelSet<'_> {
                 if dx_sq >= max_squared_distance {
                     continue;
                 }
-                let radius = (max_squared_distance - dx_sq).sqrt() * points.cube_size_inv;
+                let radius = (max_squared_distance - dx_sq).sqrt() * points.cube_size_inv();
                 let plane_js = points_in_range(particle_y, radius, js.clone());
                 let plane_ks = points_in_range(particle_z, radius, ks.clone());
                 if plane_js.is_empty() || plane_ks.is_empty() {
                     continue;
                 }
 
-                let values = &mut levelset_grid[(i * dim_y + plane_js.start) * dim_z..];
+                let values = self.levelset_grid.touch_rows(i, plane_js.clone());
                 let rows = PlaneRows {
                     values: &mut values[plane_ks.start..],
                     row_stride: dim_z,
@@ -365,53 +359,6 @@ unsafe fn add_contributions_to_row<V: SimdF32, const N: usize, const INNER: bool
                 .accumulate::<INNER>(V::load(values), dxy_sq.add(dz_sq))
                 .store(values);
         }
-    }
-}
-
-/// Position of the grid points of a subdomain on the global marching cubes grid
-#[derive(Copy, Clone, Debug)]
-struct SubdomainGridPoints {
-    /// Coordinates of the first point of the global grid
-    global_min: [f32; 3],
-    /// Global index of the first grid point of the subdomain per dimension
-    global_offset: [i64; 3],
-    /// Edge length of the cells
-    cube_size: f32,
-    /// Inverse of the edge length
-    cube_size_inv: f32,
-}
-
-impl SubdomainGridPoints {
-    fn new(
-        global_mc_grid: &UniformCartesianCubeGrid3d<GlobalIndex, f32>,
-        subdomain_ijk: [i64; 3],
-        cells_per_subdomain: [i64; 3],
-    ) -> Self {
-        let cube_size = global_mc_grid.cell_size();
-        Self {
-            global_min: (*global_mc_grid.aabb().min()).into(),
-            global_offset: [0, 1, 2].map(|d| subdomain_ijk[d] * cells_per_subdomain[d]),
-            cube_size,
-            cube_size_inv: 1.0 / cube_size,
-        }
-    }
-
-    /// Coordinate along the given axis of the grid point with the given local index
-    ///
-    /// It is computed with the same operations as in the other level-set evaluations (from the global index), so that
-    /// neighboring subdomains get identical values.
-    #[inline(always)]
-    fn coordinate(&self, axis: usize, index: usize) -> f32 {
-        let global_index = self.global_offset[axis] + index as i64;
-        global_index as f32 * self.cube_size + self.global_min[axis]
-    }
-
-    /// Position relative to the first grid point of the subdomain in units of cells
-    #[inline(always)]
-    fn position_in_cells(&self, position: &Vector3<f32>) -> [f32; 3] {
-        [0, 1, 2].map(|d| {
-            (position[d] - self.global_min[d]) * self.cube_size_inv - self.global_offset[d] as f32
-        })
     }
 }
 
