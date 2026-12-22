@@ -11,7 +11,8 @@ import numpy as np
 from PIL import Image
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
-ADDON_SRC = os.path.join(os.path.dirname(TESTS_DIR), "src")
+ADDON_DIR = os.path.dirname(TESTS_DIR)
+ADDON_SRC = os.path.join(ADDON_DIR, "src")
 OUT_DIR = os.path.join(TESTS_DIR, "out")
 USER_DIR = os.path.join(OUT_DIR, "blender_user")
 RESULTS_DIR = os.path.join(OUT_DIR, "results")
@@ -61,10 +62,20 @@ def find_sequence_loader():
     return os.path.dirname(candidates[-1])
 
 
+def download_missing_wheels():
+    """Downloads the wheels of the add-on if they are missing (existing ones are used as they are, e.g. local builds)"""
+    sys.path.insert(0, ADDON_DIR)
+    import download_wheels
+
+    if not all(os.path.exists(path) for path in download_wheels.manifest_wheels()):
+        download_wheels.download_wheels()
+
+
 def install_extensions(binary, reinstall):
     """Packages the add-on from ../src and the installed Sequence Loader and installs both into the isolated user dir"""
     if os.path.isdir(os.path.join(USER_DIR, "extensions", "user_default", "splashsurf_studio")) and not reinstall:
         return
+    download_missing_wheels()
     shutil.rmtree(USER_DIR, ignore_errors=True)
     packages = os.path.join(OUT_DIR, "packages")
     shutil.rmtree(packages, ignore_errors=True)

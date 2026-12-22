@@ -105,6 +105,11 @@ The motion of the surface object (e.g. keyframes of the input) is blurred like f
  - **Version 1.0.0**: Initial submission, based on `pySplashsurf 0.14.0.0`
 
 ## Preparing extension release
+The `pySplashsurf` wheels that are bundled with the add-on are not part of this repository.
+Download the wheels listed in `src/blender_manifest.toml` from PyPI (requires Python 3.11 or newer):
+```
+python download_wheels.py
+```
 To package the extension for the Blender extension repository use the `blender --command extension build` command.
 Use the `--split-platforms` flag to reduce size for individual platforms.
 On MacOS the full command to run in this folder is:
@@ -112,7 +117,6 @@ On MacOS the full command to run in this folder is:
 /Applications/Blender.app/Contents/MacOS/Blender --command extension build --source-dir src --split-platforms
 ```
 The description on the extension page is maintained in [EXTENSION_DESCRIPTION.md](EXTENSION_DESCRIPTION.md). All steps of a release are listed in the [release checklist](../RELEASE_CHECKLIST.md).
-Remember to update the packaged wheels and to update version numbers in the add-on.
 
 ## Acknowledgements
 
