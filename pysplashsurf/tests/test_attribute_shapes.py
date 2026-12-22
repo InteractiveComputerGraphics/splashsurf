@@ -43,6 +43,22 @@ def test_unsupported_width(dtype, width):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("attribute_dtype", [np.uint64, np.int64, np.int32, np.float32, np.float64])
+def test_unsupported_data_type(dtype, attribute_dtype):
+    if attribute_dtype == dtype:
+        pytest.skip("supported")
+    particles = particle_block(dtype)
+    with pytest.raises(TypeError, match=f"'attribute' cannot be interpolated.*{np.dtype(dtype).name}"):
+        reconstruct(particles, np.arange(len(particles), dtype=attribute_dtype))
+
+
+def test_no_array():
+    particles = particle_block(np.float32)
+    with pytest.raises(TypeError, match="'attribute' cannot be interpolated"):
+        reconstruct(particles, [1.0] * len(particles))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_wrong_length(dtype):
     particles = particle_block(dtype)
     n = len(particles)

@@ -195,7 +195,7 @@ pub(crate) struct ReconstructSubcommandArgs {
         require_equals = true
     )]
     pub output_raw_normals: Switch,
-    /// Interpolate a point attribute field with the given name from the input file to the reconstructed surface. Currently, this is only supported for BGEO, VTK and VTU input files. Specify the argument multiple times for each attribute that should be interpolated.
+    /// Interpolate a point attribute field with the given name from the input file to the reconstructed surface. Currently, this is only supported for BGEO, VTK and VTU input files and for floating point scalars and vectors with three components. Specify the argument multiple times for each attribute that should be interpolated.
     #[arg(help_heading = ARGS_INTERP, long = "interpolate_attribute", short = 'a', value_name = "ATTRIBUTE_NAME")]
     pub interpolate_attributes: Vec<String>,
 
@@ -1055,6 +1055,24 @@ fn check_postprocessing_limits(
     Ok(())
 }
 
+/// Returns an error if an attribute that should be interpolated has an unsupported type (before the expensive reconstruction)
+fn check_interpolated_attribute_types<R: Real>(
+    attributes: &[MeshAttribute<'_, R>],
+    postprocessing: &ReconstructionPostprocessingParameters,
+) -> Result<(), anyhow::Error> {
+    for name in postprocessing.interpolate_attributes.iter().flatten() {
+        if attributes
+            .iter()
+            .any(|a| &a.name == name && matches!(a.data, AttributeData::ScalarU64(_)))
+        {
+            return Err(anyhow!(
+                "The attribute \"{name}\" cannot be interpolated: integer attributes are not supported, only floating point scalars and vectors with 3 components"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Performs a surface reconstruction including optional post-processing steps
 ///
 /// This function implements the surface reconstruction pipeline used by the `reconstruct` subcommand
@@ -1074,6 +1092,8 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
     params: &splashsurf_lib::Parameters<R>,
     postprocessing: &ReconstructionPostprocessingParameters,
 ) -> Result<ReconstructionResult<I, R>, anyhow::Error> {
+    check_interpolated_attribute_types(attributes, postprocessing)?;
+
     // Ensure that we get the weighted neighbor counts if required for post-processing
     let mut params = params.clone();
     params.weighted_neighbor_counts =
@@ -1549,7 +1569,9 @@ fn interpolate_attributes<R: Real>(
                         .into(),
                 )
             }
-            _ => unimplemented!("Interpolation of this attribute type not implemented"),
+            AttributeData::ScalarU64(_) => {
+                unreachable!("rejected by `check_interpolated_attribute_types`")
+            }
         };
         mesh_with_data
             .point_attributes
@@ -1771,6 +1793,28 @@ pub(crate) fn reconstruction_pipeline_from_path<I: Index, R: Real>(
 mod tests {
     use super::*;
     use splashsurf_lib::limits::{MAX_CONNECTIVITY_VERTICES, MAX_HALF_EDGE_MESH_ELEMENTS};
+
+    #[test]
+    fn test_integer_attributes_are_not_interpolated() {
+        let particles = [Vector3::new(0.0f32, 0.0, 0.0), Vector3::new(0.05, 0.0, 0.0)];
+        let attributes = [MeshAttribute::new(
+            "id",
+            AttributeData::ScalarU64(vec![0, 1].into()),
+        )];
+        let params = splashsurf_lib::Parameters::new_relative(0.025, 2.0, 1.0);
+        let mut postprocessing = ReconstructionPostprocessingParameters::new();
+
+        // Integer attributes are only a problem if they should be interpolated
+        reconstruction_pipeline::<i64, f32>(&particles, &attributes, &params, &postprocessing)
+            .unwrap();
+
+        postprocessing.interpolate_attributes = Some(vec!["id".to_string()]);
+        let error =
+            reconstruction_pipeline::<i64, f32>(&particles, &attributes, &params, &postprocessing)
+                .err()
+                .expect("integer attributes cannot be interpolated");
+        assert!(error.to_string().contains("\"id\" cannot be interpolated"));
+    }
 
     #[test]
     fn test_check_postprocessing_limits() {
