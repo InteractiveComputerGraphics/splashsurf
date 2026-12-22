@@ -888,6 +888,55 @@ def run_colors(scene):
         linear = ((127.5 + 0.5) / 255 + 0.055) / 1.055
         REC.check(f"colors ({obj.name}): byte color converted to linear", np.allclose(b, [linear**2.4, 1.0, 0.0, 1.0], atol=2e-3), b[0].tolist())
 
+    render_colors(scene, mesh_object, cloud_object, points)
+
+
+def render_colors(scene, gradient_object, byte_object, points):
+    """Renders the "gradient" color of one surface and the "byte" color of the other one from above"""
+    surfaces = [common.entry_for(obj).surface_pointer for obj in (gradient_object, byte_object)]
+    if not REC.check("colors rendered: surfaces exist", all(s is not None for s in surfaces)):
+        return
+    for surf, attribute in zip(surfaces, ("gradient", "byte")):
+        surf.data.materials.clear()
+        surf.data.materials.append(common.color_attribute_material(f"Color_{attribute}", attribute))
+
+    # Camera above the two objects: 4 units wide, x to the right and y up; without tone mapping the pixels are the
+    # sRGB values of the emitted color
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    centers = [(lo + hi) / 2 + np.array(obj.location) for obj in (gradient_object, byte_object)]
+    middle, width = (centers[0] + centers[1]) / 2, 4.0
+    camera_data = bpy.data.cameras.new("ColorCamera")
+    camera_data.type, camera_data.ortho_scale = "ORTHO", width
+    camera = bpy.data.objects.new("ColorCamera", camera_data)
+    camera.location = (middle[0], middle[1], hi[2] + 5.0)
+    scene.collection.objects.link(camera)
+    old_camera, old_transform = scene.camera, scene.view_settings.view_transform
+    scene.camera, scene.view_settings.view_transform = camera, "Standard"
+    render("colors")
+    scene.camera, scene.view_settings.view_transform = old_camera, old_transform
+    bpy.data.objects.remove(camera)
+
+    image = bpy.data.images.load(os.path.join(REC.out_dir, "colors.png"), check_existing=False)
+    w, h = image.size
+    pixels = np.array(image.pixels[:]).reshape(h, w, 4)[:, :, :3]
+    bpy.data.images.remove(image)
+
+    def pixel(x, y):
+        """Color at a world position, the mean of 3 x 3 pixels"""
+        column = int(round((x - middle[0]) * w / width + w / 2))
+        row = int(round((y - middle[1]) * w / width + h / 2))
+        return pixels[row - 1 : row + 2, column - 1 : column + 2].mean(axis=(0, 1))
+
+    size = hi[0] - lo[0]
+    fractions = np.array([0.2, 0.35, 0.5, 0.65, 0.8])
+    srgb = np.array([pixel(centers[0][0] + (t - 0.5) * size, centers[0][1]) for t in fractions])
+    linear = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+    expected = np.stack([fractions, 1.0 - fractions, np.full(5, 0.25)], axis=1)
+    error = float(np.abs(linear - expected).max())
+    REC.check("colors rendered: gradient along x", error < 0.03, f"max deviation {error:.4f}")
+    srgb = pixel(centers[1][0], centers[1][1])
+    REC.check("colors rendered: byte color has its original sRGB value", np.allclose(srgb, [0.5, 1.0, 0.0], atol=0.01), srgb.tolist())
+
 
 def attribute_names(obj):
     return [a.name for a in obj.viewport_reconstruction_properties.attributes]
