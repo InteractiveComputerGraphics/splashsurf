@@ -771,6 +771,7 @@ def run_multi_object():
     bpy.data.objects.remove(plain)
 
     run_point_inputs(scene, utils)
+    run_colors(scene)
 
     # Saving and reopening the file keeps the setup working
     # Next to the scene (not in the results, which become the references)
@@ -826,6 +827,66 @@ def points_and_grid_tree(name):
     links.new(to_points.outputs[0], join.inputs[0])
     links.new(join.outputs[0], group_out.inputs[0])
     return tree
+
+
+def run_colors(scene):
+    """Interpolation of color attributes on the vertices of a mesh and on the points of a point cloud object"""
+    points, _ = common.read_particles("cube_2366_particles.vtk")
+    points = np.asarray(points, dtype=np.float32)
+    n = len(points)
+    lo, size = points[:, 0].min(), np.ptp(points[:, 0])
+    template = bpy.data.objects["CubeGenerateOff"].viewport_reconstruction_properties
+    settings = {k: getattr(template, k) for k in ("particle_radius", "smoothing_length", "iso_surface_threshold", "rest_density", "cube_size")}
+    # A gradient along x with constant alpha, a gradient with varying alpha and a constant sRGB byte color
+    x = (points[:, 0] - lo) / size
+    gradient = np.stack([x, 1.0 - x, np.full(n, 0.25), np.full(n, 0.5)], axis=1).astype(np.float32)
+    fading = np.stack([x, np.zeros(n), np.ones(n), x], axis=1).astype(np.float32)
+    srgb = np.tile(np.float32([0.5, 1.0, 0.0, 1.0]), (n, 1))
+    names = ("gradient", "fading", "byte")
+
+    mesh_object = common.particle_object(scene, "ColorMesh", points, {"height": x})
+    cloud_object = bpy.data.objects.new("ColorPoints", common.new_point_cloud("ColorPoints", points))
+    scene.collection.objects.link(cloud_object)
+
+    for i, obj in enumerate((mesh_object, cloud_object)):
+        obj.location = (5.0, 2.0 * i, 0.0)
+        for name, values in (("gradient", gradient), ("fading", fading)):
+            obj.data.attributes.new(name, "FLOAT_COLOR", "POINT").data.foreach_set("color", values.ravel())
+        obj.data.attributes.new("byte", "BYTE_COLOR", "POINT").data.foreach_set("color_srgb", srgb.ravel())
+        bpy.context.view_layer.update()
+        common.register_object(obj, viewport=settings, render=settings, interpolate=names)
+        offered = attribute_names(obj)
+        REC.check(f"colors ({obj.name}): offered for interpolation", set(names) <= set(offered), offered)
+        scene.frame_set(2)
+        scene.frame_set(1)
+        surf = common.entry_for(obj).surface_pointer
+        if not REC.check(f"colors ({obj.name}): surface exists", surf is not None and len(surf.data.vertices) > 0):
+            continue
+        attributes = surf.data.attributes
+        types = {name: (attributes[name].data_type, attributes[name].domain) if name in attributes else None for name in names}
+        if not REC.check(f"colors ({obj.name}): float colors on the points of the surface", all(t == ("FLOAT_COLOR", "POINT") for t in types.values()), types):
+            continue
+        REC.check(f"colors ({obj.name}): no separate alpha attribute left", not any("alpha" in name for name in attributes.keys()), attributes.keys())
+        REC.check(f"colors ({obj.name}): active color set", attributes.active_color_name in names, attributes.active_color_name)
+
+        count = len(surf.data.vertices)
+        colors = {name: np.empty(4 * count, np.float32) for name in names}
+        for name in names:
+            attributes[name].data.foreach_get("color", colors[name])
+            colors[name] = colors[name].reshape(-1, 4)
+        position = np.empty(3 * count, np.float32)
+        attributes["position"].data.foreach_get("vector", position)
+        vertex_x = np.clip((position.reshape(-1, 3)[:, 0] - lo) / size, 0.0, 1.0)
+
+        g, f, b = colors["gradient"], colors["fading"], colors["byte"]
+        error = float(np.abs(g[:, 0] - vertex_x).max())
+        # The kernel averages over its support (0.1), so the values deviate at the ends of the gradient
+        REC.check(f"colors ({obj.name}): red follows the gradient along x", error < 0.1, f"max deviation {error:.4f}")
+        REC.check(f"colors ({obj.name}): components not mixed up", np.allclose(g[:, 0] + g[:, 1], 1.0, atol=1e-4) and np.allclose(g[:, 2], 0.25, atol=1e-4))
+        REC.check(f"colors ({obj.name}): constant alpha kept", bool(np.all(g[:, 3] == 0.5)), (float(g[:, 3].min()), float(g[:, 3].max())))
+        REC.check(f"colors ({obj.name}): varying alpha interpolated like the other components", np.allclose(f[:, 3], f[:, 0], atol=1e-5) and np.ptp(f[:, 3]) > 0.8, float(np.abs(f[:, 3] - f[:, 0]).max()))
+        linear = ((127.5 + 0.5) / 255 + 0.055) / 1.055
+        REC.check(f"colors ({obj.name}): byte color converted to linear", np.allclose(b, [linear**2.4, 1.0, 0.0, 1.0], atol=2e-3), b[0].tolist())
 
 
 def attribute_names(obj):

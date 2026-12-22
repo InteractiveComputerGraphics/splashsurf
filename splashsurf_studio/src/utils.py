@@ -92,7 +92,9 @@ def copy_reconstruction_props(source_props, target_props):
 # Object types whose evaluated geometry provides particles (mesh vertices and/or points)
 INPUT_OBJECT_TYPES = {'MESH', 'POINTCLOUD'}
 # Attribute types that can be interpolated onto the surface
-SUPPORTED_ATTRIBUTE_TYPES = {'FLOAT': 1, 'FLOAT_VECTOR': 3}
+SUPPORTED_ATTRIBUTE_TYPES = {'FLOAT': 1, 'FLOAT_VECTOR': 3, 'FLOAT_COLOR': 4, 'BYTE_COLOR': 4}
+# Name of the value of an attribute element for each number of components ("color" is linear also for byte colors)
+ATTRIBUTE_VALUE_NAMES = {1: "value", 3: "vector", 4: "color"}
 
 def component_size(component):
     return len(component.vertices) if isinstance(component, bpy.types.Mesh) else len(component.points)
@@ -147,8 +149,8 @@ def refresh_attribute_lists(data_obj, names=None):
 def read_point_attribute(attribute, n):
     width = SUPPORTED_ATTRIBUTE_TYPES[attribute.data_type]
     data = np.empty(n * width, dtype=np.float32)
-    attribute.data.foreach_get("vector" if width == 3 else "value", data)
-    return data.reshape(n, 3) if width == 3 else data
+    attribute.data.foreach_get(ATTRIBUTE_VALUE_NAMES[width], data)
+    return data.reshape(n, width) if width > 1 else data
 
 def read_input(data_obj, props):
     """Particle positions and the selected attributes of the evaluated input (mesh vertices and/or points)"""
@@ -175,8 +177,8 @@ def read_input(data_obj, props):
         found = [c.attributes.get(name) for c in components]
         if any(a is None or a.domain != 'POINT' for a in found):
             print(f"Attribute '{name}' is not found on the points of all particle sources and is skipped.")
-        elif any(a.data_type not in SUPPORTED_ATTRIBUTE_TYPES or a.data_type != found[0].data_type for a in found):
-            print(f"Attribute '{name}' has an unsupported or mixed data type ({', '.join(a.data_type for a in found)}); only FLOAT and FLOAT_VECTOR are supported.")
+        elif any(a.data_type not in SUPPORTED_ATTRIBUTE_TYPES for a in found) or len({SUPPORTED_ATTRIBUTE_TYPES[a.data_type] for a in found}) > 1:
+            print(f"Attribute '{name}' has an unsupported or mixed data type ({', '.join(a.data_type for a in found)}); only {', '.join(SUPPORTED_ATTRIBUTE_TYPES)} are supported.")
         else:
             attributes[name] = np.concatenate([read_point_attribute(a, n) for a, n in zip(found, sizes)])
     return particles, attributes
@@ -233,8 +235,45 @@ def velocity_attribute_problem(context, obj):
         pass
     return None
 
+def split_colors(attributes):
+    """Splits colors (N x 4) into a vector (RGB) and a scalar (alpha), as pysplashsurf only interpolates those
+
+    Every component is interpolated separately, so the result is the same as for vectors with 4 components. A constant
+    alpha is not interpolated. Returns the attributes for pysplashsurf and, for every color, either the name of the
+    attribute with its alpha or the constant alpha.
+    """
+    split, alphas = {}, {}
+    for name, data in attributes.items():
+        if data.ndim != 2 or data.shape[1] != 4:
+            split[name] = data
+            continue
+        split[name] = np.ascontiguousarray(data[:, :3])
+        alpha = np.ascontiguousarray(data[:, 3])
+        if len(alpha) == 0 or np.all(alpha == alpha[0]):
+            alphas[name] = float(alpha[0]) if len(alpha) > 0 else 1.0
+        else:
+            alpha_name = f"{name}.alpha"
+            while alpha_name in attributes or alpha_name in split:
+                alpha_name += "_"
+            split[alpha_name] = alpha
+            alphas[name] = alpha_name
+    return split, alphas
+
+def join_colors(point_attributes, alphas):
+    """Joins the interpolated parts of colors again, see split_colors"""
+    point_attributes = dict(point_attributes)
+    for name, alpha in alphas.items():
+        rgb = point_attributes[name]
+        color = np.empty((len(rgb), 4), dtype=np.float32)
+        color[:, :3] = rgb
+        color[:, 3] = point_attributes.pop(alpha) if isinstance(alpha, str) else alpha
+        point_attributes[name] = color
+    return point_attributes
+
 def get_reconstructed_mesh_from_props(data_obj, props):
+    """Returns the reconstructed mesh, its point attributes (with joined colors) and an error message or None"""
     particles, attributes = read_input(data_obj, props)
+    attributes, alphas = split_colors(attributes)
     
     try:
         # Pysplashsurf reconstruction
@@ -265,11 +304,11 @@ def get_reconstructed_mesh_from_props(data_obj, props):
             mesh_aabb_clamp_vertices=props.mesh_aabb_clamp_vertices
         )
         
-        return mesh_with_data, None
+        return mesh_with_data, join_colors(mesh_with_data.point_attributes, alphas), None
     
     except BaseException as e:
         print(f"Error during reconstruction: {e}")
-        return None, str(e)
+        return None, None, str(e)
 
 def build_mesh_from_verts_tris(mesh, verts, tris):
     """Replaces the geometry of the mesh by flat shaded triangles
@@ -512,7 +551,7 @@ def clear_cache(cached_meshes):
 def draw_attribute_list(layout, props):
     layout.template_list("SPSF_UL_Attribute_List", "", props, "attributes", props, "selected_attribute_num", rows=4)
     if len(props.attributes) == 0:
-        layout.label(text="No float or vector point attributes", icon='INFO')
+        layout.label(text="No float, vector or color attributes", icon='INFO')
     layout.operator("splashsurf_studio.refresh_attributes", icon='FILE_REFRESH')
 
 def reconstruction_properties_panel(layout, props):
