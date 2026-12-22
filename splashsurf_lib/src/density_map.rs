@@ -414,7 +414,7 @@ pub(crate) fn compute_particle_densities_simd<I: Index, R: Real>(
     sorted_densities.resize(num_particles, 0.0);
     sorted_weighted_neighbor_counts.resize(num_particles, 0.0);
     for (particle_i, &slot) in grid_buffers.particle_slots.iter().enumerate() {
-        is_selected[slot] = filter(particle_i);
+        is_selected[slot as usize] = filter(particle_i);
     }
 
     let finished = run_simd(ComputeDensities {
@@ -437,7 +437,7 @@ pub(crate) fn compute_particle_densities_simd<I: Index, R: Real>(
         init_density_storage(values, num_particles);
         let values = try_cast_slice_mut::<R, f32>(values).expect("real type is f32");
         for (value, &slot) in values.iter_mut().zip(&grid_buffers.particle_slots) {
-            *value = sorted_values[slot];
+            *value = sorted_values[slot as usize];
         }
     };
     unsort_values(particle_densities, sorted_densities);
