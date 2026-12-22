@@ -13,6 +13,7 @@ use splashsurf_lib::mesh::{
     OwnedMeshAttribute, TriMesh3d, VertexVertexConnectivity,
 };
 use splashsurf_lib::nalgebra::{Unit, Vector3};
+use splashsurf_lib::postprocessing::LaplacianSmoother;
 use splashsurf_lib::sph_interpolation::SphInterpolator;
 use splashsurf_lib::uniform_grid::UniformCartesianCubeGrid3d;
 use splashsurf_lib::{Aabb3d, Index, Real, SurfaceReconstruction, limits, profile};
@@ -1145,6 +1146,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         if vertex_connectivity.is_none() && vertex_connectivity_required {
             vertex_connectivity = Some(mesh_with_data.mesh.vertex_vertex_connectivity());
         }
+        let smoother = vertex_connectivity.as_ref().map(LaplacianSmoother::new);
 
         // Compute smoothing weights if requested
         let smoothing_weights = smoothing_weights_required.then(|| {
@@ -1166,15 +1168,15 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             let smoothing_weights = smoothing_weights
                 .unwrap_or_else(|| vec![R::one(); mesh_with_data.vertices().len()]);
 
-            splashsurf_lib::postprocessing::par_laplacian_smoothing_inplace(
-                mesh_with_data.mesh.to_mut(),
-                vertex_connectivity
-                    .as_ref()
-                    .expect("vertex connectivity is required"),
-                mesh_smoothing_iters,
-                R::one(),
-                &smoothing_weights,
-            );
+            smoother
+                .as_ref()
+                .expect("vertex connectivity is required")
+                .smooth_vertices(
+                    &mut mesh_with_data.mesh.to_mut().vertices,
+                    mesh_smoothing_iters,
+                    R::one(),
+                    &smoothing_weights,
+                );
         }
 
         // Add normals to mesh if requested
@@ -1182,7 +1184,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             add_normals(
                 &mut mesh_with_data,
                 interpolator.as_ref(),
-                vertex_connectivity.as_ref(),
+                smoother.as_ref(),
                 postprocessing,
             );
         }
@@ -1447,7 +1449,7 @@ fn smoothing_weights<I: Index, R: Real>(
 fn add_normals<R: Real>(
     mesh_with_data: &mut PostprocessingMesh<'_, R>,
     interpolator: Option<&SphInterpolator<R>>,
-    vertex_connectivity: Option<&VertexVertexConnectivity>,
+    smoother: Option<&LaplacianSmoother<'_>>,
     postprocessing: &ReconstructionPostprocessingParameters,
 ) {
     profile!("compute normals");
@@ -1477,11 +1479,9 @@ fn add_normals<R: Real>(
         // Only keep a copy of the raw normals if they are written out
         let raw_normals = postprocessing.output_raw_normals.then(|| normals.clone());
         let mut smoothed_normals = normals;
-        splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
-            &mut smoothed_normals,
-            vertex_connectivity.expect("vertex connectivity is required"),
-            smoothing_iters,
-        );
+        smoother
+            .expect("vertex connectivity is required")
+            .smooth_normals(&mut smoothed_normals, smoothing_iters);
 
         mesh_with_data
             .point_attributes

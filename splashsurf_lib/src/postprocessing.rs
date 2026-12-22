@@ -12,6 +12,8 @@ use log::{info, warn};
 use nalgebra::Vector3;
 use rayon::prelude::*;
 
+pub use crate::laplacian_smoothing::LaplacianSmoother;
+
 /// Laplacian Smoothing with feature weights
 ///
 /// Move each vertex towards the mean position of its neighbors.
@@ -20,6 +22,8 @@ use rayon::prelude::*;
 ///
 /// The vertex connectivity (e.g. from [`Mesh3d::vertex_vertex_connectivity`] or returned by [`marching_cubes_cleanup`])
 /// and the weights need one entry per vertex of the mesh, panics otherwise.
+///
+/// Use a [`LaplacianSmoother`] to smooth several quantities of the same mesh.
 pub fn par_laplacian_smoothing_inplace<R: Real>(
     mesh: &mut TriMesh3d<R>,
     vertex_connectivity: &VertexVertexConnectivity,
@@ -27,58 +31,12 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
     beta: R,
     weights: &[R],
 ) {
-    profile!("laplacian_smoothing");
-    assert_eq!(
-        vertex_connectivity.len(),
-        mesh.vertices.len(),
-        "the vertex connectivity has to contain one entry per vertex of the mesh"
+    LaplacianSmoother::new(vertex_connectivity).smooth_vertices(
+        &mut mesh.vertices,
+        iterations,
+        beta,
+        weights,
     );
-    assert_eq!(
-        weights.len(),
-        mesh.vertices.len(),
-        "there has to be one smoothing weight per vertex of the mesh"
-    );
-
-    if iterations == 0 {
-        return;
-    }
-    // Every iteration reads the positions from one buffer and writes the new positions into the other
-    // one (both initially contain the input positions). The buffers alternate such that the last iteration
-    // writes into the vertices of the mesh, so that the mesh keeps its storage (e.g. for views of it in
-    // the Python bindings).
-    let mut buffer = mesh.vertices.clone();
-
-    for iteration in 0..iterations {
-        profile!("laplacian_smoothing iter");
-
-        let (output, vertex_buffer) = if (iterations - iteration) % 2 == 1 {
-            (mesh.vertices.as_mut_slice(), buffer.as_slice())
-        } else {
-            (buffer.as_mut_slice(), mesh.vertices.as_slice())
-        };
-
-        output.par_iter_mut().enumerate().for_each(|(i, vertex_i)| {
-            // Position of the vertex after the previous iteration
-            let vertex_old = vertex_buffer[i];
-
-            // Vertices without neighbors are not moved
-            let neighbors = vertex_connectivity.neighbors(i);
-            if neighbors.is_empty() {
-                *vertex_i = vertex_old;
-                return;
-            }
-
-            // Compute mean position of neighboring vertices
-            let mut vertex_sum = Vector3::zeros();
-            for &j in neighbors {
-                vertex_sum += vertex_buffer[j as usize];
-            }
-            vertex_sum /= R::from_usize(neighbors.len()).unwrap();
-
-            let beta_eff = beta * weights[i];
-            *vertex_i = vertex_old.scale(R::one() - beta_eff) + vertex_sum.scale(beta_eff);
-        });
-    }
 }
 
 /// Laplacian smoothing of a normal field
@@ -88,50 +46,14 @@ pub fn par_laplacian_smoothing_inplace<R: Real>(
 /// zero (e.g. for vertices without neighbors), the smoothed normal is the zero vector.
 ///
 /// The vertex connectivity needs one entry per normal (i.e. per vertex of the mesh), panics otherwise.
+///
+/// Use a [`LaplacianSmoother`] to smooth several quantities of the same mesh.
 pub fn par_laplacian_smoothing_normals_inplace<R: Real>(
     normals: &mut [Vector3<R>],
     vertex_connectivity: &VertexVertexConnectivity,
     iterations: usize,
 ) {
-    profile!("par_laplacian_smoothing_normals_inplace");
-    assert_eq!(
-        vertex_connectivity.len(),
-        normals.len(),
-        "the vertex connectivity has to contain one entry per normal"
-    );
-
-    let mut normals_buffer_vec = vec![Vector3::zeros(); normals.len()];
-    let mut normals_old = normals_buffer_vec.as_mut_slice();
-    let mut normals_smoothed = normals;
-
-    let mut buffer_contains_output = false;
-    for _ in 0..iterations {
-        profile!("smoothing iteration");
-
-        std::mem::swap(&mut normals_old, &mut normals_smoothed);
-        buffer_contains_output = !buffer_contains_output;
-
-        // After the first swap, normals_smoothed points to the temporary buffer which will be used
-        // to store the smoothed normals below. This alternates every iteration.
-
-        normals_smoothed
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(i, normal_i)| {
-                *normal_i = Vector3::zeros();
-                for &j in vertex_connectivity.neighbors(i) {
-                    let normal_j = normals_old[j as usize];
-                    *normal_i += normal_j;
-                }
-                // Sums of zero length stay zero instead of becoming NaN
-                normal_i.try_normalize_mut(R::zero());
-            });
-    }
-
-    if buffer_contains_output {
-        // normals_smoothed points to temporary buffer, copy back to original slice
-        normals_old.copy_from_slice(normals_smoothed);
-    }
+    LaplacianSmoother::new(vertex_connectivity).smooth_normals(normals, iterations);
 }
 
 /// Mesh simplification designed for marching cubes surfaces meshes inspired by the "Compact Contouring"/"Mesh displacement" approach by Doug Moore and Joe Warren

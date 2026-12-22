@@ -4,16 +4,18 @@ The following changes are present in the `main` branch of the repository and are
 
 ### New features
 
+ - Lib: Add `postprocessing::LaplacianSmoother` to smooth several quantities of the same mesh (e.g. vertex positions and normals) faster than with separate function calls
  - Lib: Add `SphInterpolator::with_simd` to disable the SIMD interpolation (enabled by default)
  - Lib: Add `SphInterpolator::new_for_points` for a fixed set of interpolation points, which skips particles that are not close to any of them
  - Lib: Add `UniformGrid::nearest_point` to get the grid point that is nearest to a position
 
 ### Performance
 
- - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 1.06 s instead of 1.65 s on an Apple M5 Pro (−36%) and 2.37 s instead of 3.92 s on an AMD Ryzen 9 5950X (−40%). The plain reconstruction takes 0.72 s instead of 1.25 s (−42%) and 1.15 s instead of 2.06 s (−44%)
+ - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 1.06 s instead of 1.65 s on an Apple M5 Pro (−36%) and 2.17 s instead of 3.94 s on an AMD Ryzen 9 5950X (−45%). The plain reconstruction takes 0.72 s instead of 1.25 s (−42%) and 1.15 s instead of 2.06 s (−44%)
  - Lib: Faster particle densities with SIMD, evaluated directly over the common neighbor candidates of all particles in a grid cell instead of building neighborhood lists (45% and 59% less time)
  - Lib: Faster interpolation of scalar quantities (e.g. smoothing weights) with SIMD in single precision (65% and 57% less time)
  - Lib: Faster `marching_cubes_cleanup` of large meshes, which are processed in spatial blocks that fit into the cache (29% less time on the M5 Pro, 54% less on the Ryzen)
+ - Lib: Faster Laplacian smoothing of large meshes in tiles that fit into the cache, on CPUs where it is limited by the memory bandwidth (52% less time on the Ryzen, not used on Apple Silicon)
  - Lib: Faster level-set evaluation of dense subdomains with NEON and AVX2: a branch-free form of the cubic spline kernel with fused multiply-adds makes per-row lane masks unnecessary (35% less time on aarch64, 33% less on x86)
  - Lib: Faster marching cubes triangulation of dense subdomains: the cells that cross the surface are found with bit masks of the inside flags of each row of grid points (about a third less time, unchanged output)
  - Lib: Faster writing of legacy VTK files with byte-identical output: `write_vtk` encodes blocks of the file in parallel while the previous block is written, and the new `write_mesh_vtk` (used by the CLI) encodes meshes directly instead of converting them to `vtkio` types first. The plain canyon mesh is written in 64 ms instead of 132 ms on an Apple M5 Pro (205 ms instead of 313 ms on an AMD Ryzen 9 5950X) with 1 GB less peak memory

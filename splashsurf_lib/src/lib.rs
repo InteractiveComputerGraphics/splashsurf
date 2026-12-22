@@ -69,6 +69,7 @@ pub mod halfedge_mesh;
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub mod io;
 pub mod kernel;
+pub(crate) mod laplacian_smoothing;
 pub mod limits;
 pub mod marching_cubes;
 pub mod mesh;
