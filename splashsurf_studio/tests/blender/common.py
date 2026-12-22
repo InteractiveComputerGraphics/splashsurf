@@ -15,6 +15,12 @@ ADDON = "bl_ext.user_default.splashsurf_studio"
 SEQUENCE_LOADER = "bl_ext.user_default.sequence_loader"
 
 
+PARTICLE_RADIUS = 0.025
+# Reconstruction settings of all scenes, and the settings for objects without special requirements
+BASE_SETTINGS = dict(particle_radius=PARTICLE_RADIUS, smoothing_length=2.0, iso_surface_threshold=0.6, rest_density=1000.0)
+CUBE_SETTINGS = dict(BASE_SETTINGS, cube_size=0.75)
+
+
 def args_after_dashes():
     import sys
 

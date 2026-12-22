@@ -621,7 +621,7 @@ def run_multi_object():
     empty = entries["CubeEmptyAabb"]["surface"]
     REC.check("CubeEmptyAabb: empty surface", empty is not None and empty["vertices"] == 0, empty and empty["vertices"])
     error_objects = [e[0] for e in stats["errors"]]
-    REC.check("errors: only expected objects", set(error_objects) <= {"CubeEmptyAabb", "BunnyArray"}, stats["errors"])
+    REC.check("errors: only expected objects", set(error_objects) <= {"CubeEmptyAabb"}, stats["errors"])
 
     # An exception for one object (injected for the first registered object) is logged and the others are updated
     updater = common.addon_module("updater")
@@ -772,6 +772,7 @@ def run_multi_object():
 
     run_point_inputs(scene, utils)
     run_colors(scene)
+    run_moving_input(scene, utils)
 
     # Saving and reopening the file keeps the setup working
     # Next to the scene (not in the results, which become the references)
@@ -829,14 +830,108 @@ def points_and_grid_tree(name):
     return tree
 
 
+def hide_other_objects(scene, visible):
+    """Hides all other objects in renders (e.g. the ground, as its shadows vary between runs), returns them"""
+    hidden = [o for o in scene.objects if o not in visible and o.type not in ("CAMERA", "LIGHT") and not o.hide_render]
+    for o in hidden:
+        o.hide_render = True
+    return hidden
+
+
+def run_moving_input(scene, utils):
+    """Renders of an input that is moved by Geometry Nodes, visible and hidden: the surface has to be the one of the frame
+
+    The particles are at x = frame. The position is measured in the renders, because the surface can be right after a
+    render although the rendered one was not. Every frame is rendered separately, i.e. it is the first one of a render.
+    """
+    points, _ = common.read_particles("cube_2366_particles.vtk")
+    points = np.asarray(points, dtype=np.float32)
+    points -= (points.min(axis=0) + points.max(axis=0)) / 2
+    obj = common.particle_object(scene, "MovingPoints", points)
+    obj.location = (0.0, -20.0, 0.0)  # away from the other objects
+
+    tree = bpy.data.node_groups.new("MoveWithFrame", "GeometryNodeTree")
+    tree.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    nodes, links = tree.nodes, tree.links
+    group_in, group_out = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput")
+    to_points, move = nodes.new("GeometryNodeMeshToPoints"), nodes.new("GeometryNodeSetPosition")
+    time, offset = nodes.new("GeometryNodeInputSceneTime"), nodes.new("ShaderNodeCombineXYZ")
+    links.new(time.outputs["Frame"], offset.inputs["X"])
+    links.new(group_in.outputs[0], to_points.inputs["Mesh"])
+    # Blender renders the points as spheres, which must not cover the surface
+    to_points.inputs["Radius"].default_value = 0.001
+    links.new(to_points.outputs[0], move.inputs["Geometry"])
+    links.new(offset.outputs[0], move.inputs["Offset"])
+    links.new(move.outputs[0], group_out.inputs[0])
+    obj.modifiers.new("MoveWithFrame", "NODES").node_group = tree
+    bpy.context.view_layer.update()
+    common.register_object(obj, viewport=common.CUBE_SETTINGS, render=common.CUBE_SETTINGS)
+    scene.frame_set(1)
+    surf = common.entry_for(obj).surface_pointer
+    if not REC.check("moving input: surface exists", surf is not None):
+        return
+    # A color that no other object has
+    material = common.color_attribute_material("Magenta", "")
+    emission = next(n for n in material.node_tree.nodes if n.type == "EMISSION")
+    material.node_tree.links.remove(emission.inputs["Color"].links[0])
+    emission.inputs["Color"].default_value = (1.0, 0.0, 1.0, 1.0)
+    surf.data.materials.append(material)
+
+    width = 12.0
+    camera_data = bpy.data.cameras.new("MovingCamera")
+    camera_data.type, camera_data.ortho_scale = "ORTHO", width
+    camera = bpy.data.objects.new("MovingCamera", camera_data)
+    camera.location = (5.0, -20.0, 10.0)
+    scene.collection.objects.link(camera)
+    old_camera, old_transform = scene.camera, scene.view_settings.view_transform
+    scene.camera, scene.view_settings.view_transform = camera, "Standard"
+    # Only this input: the update of a surface makes Blender evaluate the inputs of the following objects again
+    others = [e for e in scene.splashsurf_studio.data_objs if e.data_pointer != obj and e.generate]
+    for e in others:
+        e.generate = False
+    hidden = hide_other_objects(scene, (obj, surf))
+    for label, frame, hide_render, hide_eye in (("visible", 3, False, False), ("camera_icon", 5, True, False), ("eye_icon", 7, False, True), ("both_icons", 9, True, True)):
+        obj.hide_render = hide_render
+        obj.hide_set(hide_eye)
+        scene.frame_set(1)
+        render(f"moving_{label}", [frame])
+        image = bpy.data.images.load(os.path.join(REC.out_dir, f"moving_{label}_{frame:04d}.png"), check_existing=False)
+        w, h = image.size
+        pixels = np.array(image.pixels[:]).reshape(h, w, 4)
+        bpy.data.images.remove(image)
+        columns = np.nonzero((pixels[:, :, 0] > 0.9) & (pixels[:, :, 1] < 0.1) & (pixels[:, :, 2] > 0.9))[1]
+        if REC.check(f"moving input ({label}): surface visible", len(columns) > 500, f"{len(columns)} pixels"):
+            x = (columns.mean() + 0.5 - w / 2) * width / w + 5.0
+            REC.check(f"moving input ({label}): surface of the rendered frame", abs(x - frame) < 0.1, f"x = {x} in frame {frame}")
+    for e in others:
+        e.generate = True
+    for o in hidden:
+        o.hide_render = False
+    scene.camera, scene.view_settings.view_transform = old_camera, old_transform
+    bpy.data.objects.remove(camera)
+    obj.hide_render = False
+    obj.hide_set(False)
+
+    # Blender does not evaluate objects that are disabled in viewports: a clear error instead of an exception
+    errors = scene.splashsurf_studio.errors
+    before = len(errors)
+    obj.hide_viewport = True
+    scene.frame_set(2)
+    new = [(e.obj, e.error) for e in list(errors)[before:]]
+    REC.check("input disabled in viewports: clear error", len(new) == 1 and new[0][0] == obj.name and "disabled in viewports" in new[0][1], new)
+    obj.hide_viewport = False
+    bpy.ops.splashsurf_studio.clear_errors()
+    scene.frame_set(1)
+    REC.check("input enabled in viewports again: no error", len(errors) == 0, [e.error for e in errors])
+
+
 def run_colors(scene):
     """Interpolation of color attributes on the vertices of a mesh and on the points of a point cloud object"""
     points, _ = common.read_particles("cube_2366_particles.vtk")
     points = np.asarray(points, dtype=np.float32)
     n = len(points)
     lo, size = points[:, 0].min(), np.ptp(points[:, 0])
-    template = bpy.data.objects["CubeGenerateOff"].viewport_reconstruction_properties
-    settings = {k: getattr(template, k) for k in ("particle_radius", "smoothing_length", "iso_surface_threshold", "rest_density", "cube_size")}
     # A gradient along x with constant alpha, a gradient with varying alpha and a constant sRGB byte color
     x = (points[:, 0] - lo) / size
     gradient = np.stack([x, 1.0 - x, np.full(n, 0.25), np.full(n, 0.5)], axis=1).astype(np.float32)
@@ -854,7 +949,7 @@ def run_colors(scene):
             obj.data.attributes.new(name, "FLOAT_COLOR", "POINT").data.foreach_set("color", values.ravel())
         obj.data.attributes.new("byte", "BYTE_COLOR", "POINT").data.foreach_set("color_srgb", srgb.ravel())
         bpy.context.view_layer.update()
-        common.register_object(obj, viewport=settings, render=settings, interpolate=names)
+        common.register_object(obj, viewport=common.CUBE_SETTINGS, render=common.CUBE_SETTINGS, interpolate=names)
         offered = attribute_names(obj)
         REC.check(f"colors ({obj.name}): offered for interpolation", set(names) <= set(offered), offered)
         scene.frame_set(2)
@@ -912,7 +1007,10 @@ def render_colors(scene, gradient_object, byte_object, points):
     scene.collection.objects.link(camera)
     old_camera, old_transform = scene.camera, scene.view_settings.view_transform
     scene.camera, scene.view_settings.view_transform = camera, "Standard"
+    hidden = hide_other_objects(scene, surfaces)
     render("colors")
+    for o in hidden:
+        o.hide_render = False
     scene.camera, scene.view_settings.view_transform = old_camera, old_transform
     bpy.data.objects.remove(camera)
 
@@ -947,8 +1045,6 @@ def run_point_inputs(scene, utils):
     points, _ = common.read_particles("cube_2366_particles.vtk")
     points = np.asarray(points, dtype=np.float32)
     temperature = points[:, 0] - points[:, 0].min()
-    template = bpy.data.objects["CubeGenerateOff"].viewport_reconstruction_properties
-    settings = {k: getattr(template, k) for k in ("particle_radius", "smoothing_length", "iso_surface_threshold", "rest_density", "cube_size")}
     lo, hi = points.min(0), points.max(0)
 
     def surface_covers_points(label, s):
@@ -963,7 +1059,7 @@ def run_point_inputs(scene, utils):
     obj.location = (3.0, 0.0, 0.0)
     obj.modifiers.new("PointsAndGrid", "NODES").node_group = points_and_grid_tree("PointsAndGrid")
     bpy.context.view_layer.update()
-    common.register_object(obj, viewport=settings, render=settings)
+    common.register_object(obj, viewport=common.CUBE_SETTINGS, render=common.CUBE_SETTINGS)
     bpy.context.view_layer.update()
     counts = utils.evaluated_particle_count(bpy.context, obj)
     REC.check("Geometry Nodes points: counted next to the mesh vertices", counts == (9, len(points)), counts)
@@ -1010,7 +1106,7 @@ def run_point_inputs(scene, utils):
     cloud.location = (3.0, 2.0, 0.0)
     bpy.context.view_layer.objects.active = cloud
     REC.check("point cloud object can be added", utils.registration_problem(bpy.context) is None, utils.registration_problem(bpy.context))
-    common.register_object(cloud, viewport=settings, render=settings)
+    common.register_object(cloud, viewport=common.CUBE_SETTINGS, render=common.CUBE_SETTINGS)
     bpy.context.view_layer.update()
     counts = utils.evaluated_particle_count(bpy.context, cloud)
     REC.check("point cloud object: particle count", counts == (0, len(points)), counts)

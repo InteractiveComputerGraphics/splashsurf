@@ -1,7 +1,7 @@
 import bpy
 from bpy.app.handlers import persistent
 
-from .utils import get_selected_data_object, find_copy_transforms_constraint, set_match_transforms, refresh_attribute_lists, evaluated_input_geometry, particle_components, vector_attributes
+from .utils import get_selected_data_object, find_copy_transforms_constraint, set_match_transforms, refresh_attribute_lists, evaluated_input_geometry, particle_components, vector_attributes, InputNotAvailable
 from .updater import update_entries, update_reconstruction, cached_meshes
 
 def generate_mesh(scene):
@@ -146,10 +146,16 @@ def set_selected_data_obj_index(self, index):
 
 def search_velocity_attribute(self, context, edit_text):
     # Suggestions for the velocity attribute: the vector attributes of the particles
-    geometry = evaluated_input_geometry(self)
+    try:
+        geometry = evaluated_input_geometry(context.scene, self)
+    except InputNotAvailable:
+        return []
     return vector_attributes(particle_components(geometry, self.splashsurf_particle_source))
 
 def update_particle_source(self, context):
     # The attributes that can be interpolated depend on the particle source
     if self.viewport_reconstruction_properties is not None:
-        refresh_attribute_lists(self)
+        try:
+            refresh_attribute_lists(context.scene, self)
+        except InputNotAvailable:
+            pass # The lists are updated when the input can be read again

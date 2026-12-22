@@ -93,6 +93,8 @@ class SPSF_Selection_Panel(SPSF_Panel, bpy.types.Panel):
         if entry is not None:
             obj = entry.data_pointer
             draw_particle_count(layout, obj, evaluated_particle_count(context, obj))
+            if obj.hide_viewport:
+                layout.label(text="Disabled in viewports: not updated", icon='ERROR')
             layout.prop(obj, "splashsurf_particle_source", text="From")
             layout.prop(entry, "match_transforms", text=f"Match Transforms of '{obj.name}'")
         else:

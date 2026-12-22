@@ -41,7 +41,10 @@ class SPSF_OT_Register(bpy.types.Operator):
         obj.render_reconstruction_properties.type = 'RENDER'
 
         # The attributes of the evaluated input that can be interpolated (the lists follow the input later on)
-        refresh_attribute_lists(obj)
+        try:
+            refresh_attribute_lists(context.scene, obj)
+        except InputNotAvailable as e:
+            self.report({'WARNING'}, str(e))
         
         return {'FINISHED'}
     
@@ -56,7 +59,11 @@ class SPSF_OT_Refresh_Attributes(bpy.types.Operator):
         return get_selected_data_object(context) is not None
 
     def execute(self, context):
-        refresh_attribute_lists(get_selected_data_object(context))
+        try:
+            refresh_attribute_lists(context.scene, get_selected_data_object(context))
+        except InputNotAvailable as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 class SPSF_OT_Unregister(bpy.types.Operator):
@@ -160,7 +167,7 @@ class SPSF_OT_Test_Render_Params(bpy.types.Operator):
         
         start_time = time.time()
         
-        mesh_with_data, point_attributes, error = get_reconstructed_mesh_from_props(obj, props)
+        mesh_with_data, point_attributes, error = get_reconstructed_mesh_from_props(context.scene, obj, props)
         if error:
             self.report({'ERROR'}, error)
             return {'CANCELLED'}

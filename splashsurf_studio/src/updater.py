@@ -31,7 +31,7 @@ def update_reconstruction(scene, entry, use_render_props):
     
     props = cloud.render_reconstruction_properties if use_render_props else cloud.viewport_reconstruction_properties
     
-    mesh_with_data, point_attributes, error = get_reconstructed_mesh_from_props(cloud, props)
+    mesh_with_data, point_attributes, error = get_reconstructed_mesh_from_props(scene, cloud, props)
     
     if error:
         new_error = scene.splashsurf_studio.errors.add()
