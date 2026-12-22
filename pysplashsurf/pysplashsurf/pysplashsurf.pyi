@@ -654,7 +654,7 @@ def reconstruction_pipeline(particles: numpy.typing.NDArray[typing.Any], *, attr
     attributes_to_interpolate
         Dictionary containing all attributes to interpolate. The keys are the attribute names and the values are the corresponding 1D/2D arrays.
         The arrays must have the same length as the number of particles.
-        Supported array types are 2D float32/float64 arrays for vector attributes and 1D uint64/float32/float64 arrays for scalar attributes.
+        Supported array types are 2D float32/float64 arrays of shape (N, 3) for vector attributes and 1D uint64/float32/float64 arrays for scalar attributes.
     particle_radius
         Particle radius.
     rest_density
