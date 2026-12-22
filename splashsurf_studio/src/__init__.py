@@ -1,5 +1,5 @@
 import bpy
-from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms, update_particle_source
+from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms, update_particle_source, search_velocity_attribute
 from .properties import *
 from .operators import *
 from .panels import *
@@ -41,7 +41,8 @@ classes = [
     SPSF_Viewport_Params_Panel,
     SPSF_Render_Settings_Panel,
     SPSF_Render_Attributes_Panel,
-    SPSF_Render_Params_Panel
+    SPSF_Render_Params_Panel,
+    SPSF_Motion_Blur_Panel
 ]
 
 def register():
@@ -61,6 +62,25 @@ def register():
         ],
         default='ALL',
         update=update_particle_source,
+    )
+    bpy.types.Object.splashsurf_velocity_attribute = bpy.props.StringProperty(
+        name="Velocity",
+        description="Vector attribute with the particle velocities (in units per second) that is interpolated onto the surface for motion blur in Cycles. It is stored in the attribute 'velocity' of the surface. Leave empty to disable it",
+        default="",
+        search=search_velocity_attribute,
+    )
+    bpy.types.Object.splashsurf_use_simulation_fps = bpy.props.BoolProperty(
+        name="Simulation Frame Rate",
+        description="Enable if the frame rate of the simulation output differs from the frame rate of the scene, so that the length of the blur matches the motion that is visible between frames",
+        default=False,
+    )
+    bpy.types.Object.splashsurf_simulation_fps = bpy.props.FloatProperty(
+        name="Simulation Frame Rate",
+        description="Number of simulation frames per second of simulated time (the velocities are scaled by scene frame rate / simulation frame rate). Assumes that every frame of the scene shows the next simulation frame",
+        default=24.0,
+        min=0.001,
+        soft_min=1.0,
+        soft_max=1000.0,
     )
     bpy.types.Mesh.cached = bpy.props.BoolProperty(default=False)
     
@@ -90,6 +110,9 @@ def unregister():
     del bpy.types.Object.render_reconstruction_properties
     del bpy.types.Scene.splashsurf_studio
     del bpy.types.Object.splashsurf_particle_source
+    del bpy.types.Object.splashsurf_velocity_attribute
+    del bpy.types.Object.splashsurf_use_simulation_fps
+    del bpy.types.Object.splashsurf_simulation_fps
     del bpy.types.Mesh.cached
 
     # Unload cached meshes, only relevant if addon is reloaded

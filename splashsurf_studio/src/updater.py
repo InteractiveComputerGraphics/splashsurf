@@ -3,7 +3,7 @@ import traceback
 import bpy
 import numpy as np
 
-from .utils import get_reconstructed_mesh_from_props, build_mesh_from_verts_tris, set_custom_normals, copy_materials, get_valid_surface_object
+from .utils import get_reconstructed_mesh_from_props, add_motion_blur_velocity, build_mesh_from_verts_tris, set_custom_normals, copy_materials, get_valid_surface_object
 
 cached_meshes = {}
 uncached_mesh = None
@@ -42,7 +42,7 @@ def update_reconstruction(scene, entry, use_render_props):
     mesh = mesh_with_data.mesh
     verts = mesh.vertices
     tris = mesh.triangles
-    point_attributes = mesh_with_data.point_attributes
+    point_attributes = add_motion_blur_velocity(scene, cloud, props, mesh_with_data.point_attributes)
     
     # Update mesh
     mesh = surface.data

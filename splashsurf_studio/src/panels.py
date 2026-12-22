@@ -1,7 +1,7 @@
 import bpy
 import importlib
 
-from .utils import get_selected_data_object, get_selected_entry, registration_problem, evaluated_particle_count, reconstruction_properties_panel, draw_attribute_list, INPUT_OBJECT_TYPES
+from .utils import get_selected_data_object, get_selected_entry, registration_problem, evaluated_particle_count, reconstruction_properties_panel, draw_attribute_list, velocity_attribute_problem, INPUT_OBJECT_TYPES
 
 class SPSF_Panel:
     bl_space_type = 'VIEW_3D'
@@ -213,6 +213,40 @@ class SPSF_Render_Params_Panel(SPSF_Panel, bpy.types.Panel):
         obj = get_selected_data_object(context)
         
         reconstruction_properties_panel(layout, obj.render_reconstruction_properties)
+
+class SPSF_Motion_Blur_Panel(SPSF_Panel, bpy.types.Panel):
+    bl_label = "Motion Blur"
+    bl_idname = "SPSF_PT_motion_blur"
+    bl_options = {'DEFAULT_CLOSED'}
+    
+    @classmethod
+    def poll(cls, context):
+        obj = get_selected_data_object(context)
+        return obj is not None and obj.type in INPUT_OBJECT_TYPES
+    
+    def draw(self, context):
+        layout = self.layout
+        obj = get_selected_data_object(context)
+        
+        layout.label(text=f"Editing: {obj.name}")
+        layout.prop(obj, "splashsurf_velocity_attribute", placeholder="Off")
+        problem = velocity_attribute_problem(context, obj)
+        if problem is not None:
+            layout.label(text=problem, icon='ERROR')
+        
+        column = layout.column()
+        column.active = obj.splashsurf_velocity_attribute != ""
+        column.prop(obj, "splashsurf_use_simulation_fps")
+        row = column.row()
+        row.enabled = obj.splashsurf_use_simulation_fps
+        row.prop(obj, "splashsurf_simulation_fps", text="Frames per Second")
+        
+        if obj.splashsurf_velocity_attribute != "":
+            render = context.scene.render
+            if render.engine != 'CYCLES':
+                layout.label(text="Only supported by Cycles", icon='INFO')
+            elif not render.use_motion_blur:
+                layout.label(text="Off in the render settings", icon='INFO')
 
 class SPSF_Caching_Panel(SPSF_Panel, bpy.types.Panel):
     bl_label = "Cached Frames"
