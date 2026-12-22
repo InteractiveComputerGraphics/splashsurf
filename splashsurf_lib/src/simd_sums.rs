@@ -19,10 +19,18 @@
 )]
 
 use crate::kernel::CubicSplineKernelFusedF32;
-use crate::simd::{LANES, SimdF32x8};
+use crate::simd::{LANES, SimdF32, SimdF32x8};
 use nalgebra::Vector3;
 
+/// Factor for the squared support radius to find particles or grid points that may be inside of the support
+///
+/// The enlargement is orders of magnitude larger than the rounding errors of the squared distances, so nothing inside of
+/// the support is ever skipped. Everything outside gets a contribution of exactly zero.
+pub(crate) const SUPPORT_SQ_ENLARGEMENT: f32 = 1.0001;
+
 /// The neighbor candidates of a group of points, stored as separate arrays (reused for subsequent groups)
+///
+/// Invariant: `data` has `NUM_ARRAYS * stride` values and all `num_vectors` vectors fit into the `stride` values of an array.
 #[derive(Default)]
 pub(crate) struct CandidateBuffer {
     /// Storage of all arrays, array `c` starts at `c * stride`: x, y and z coordinates, volumes and weighted quantities
@@ -64,9 +72,15 @@ impl CandidateBuffer {
         }
         // Space for one additional vector, because full vectors are stored at the end of the arrays
         if self.stride < num_candidates + LANES {
-            self.stride = (num_candidates + LANES).max(2 * self.stride);
+            let stride = (num_candidates + LANES).max(2 * self.stride);
+            let num_values = stride
+                .checked_mul(NUM_ARRAYS)
+                .expect("too many neighbor candidates");
+            // The old vectors are invalid from here on
+            self.num_vectors = 0;
             self.data.clear();
-            self.data.resize(NUM_ARRAYS * self.stride, 0.0);
+            self.data.resize(num_values, 0.0);
+            self.stride = stride;
         }
         let data = self.data.as_mut_ptr();
         let stride = self.stride;
@@ -77,8 +91,8 @@ impl CandidateBuffer {
         unsafe {
             let min = [V::splat(min.x), V::splat(min.y), V::splat(min.z)];
             let max = [V::splat(max.x), V::splat(max.y), V::splat(max.z)];
-            // Slightly larger than the support, so that rounding never omits a contributing particle
-            let max_squared_distance = V::splat(support_radius * support_radius * 1.0001);
+            let max_squared_distance =
+                V::splat(support_radius * support_radius * SUPPORT_SQ_ENLARGEMENT);
 
             let mut n = 0;
             for &(start, end) in ranges {
@@ -149,7 +163,7 @@ impl CandidateBuffer {
     #[inline(always)]
     pub(crate) unsafe fn squared_distances<V: SimdF32x8>(&self, i: usize, point: [V; 3]) -> V {
         debug_assert!(i < self.num_vectors);
-        // SAFETY: Vector `i` is inside of all arrays (guaranteed by the caller)
+        // SAFETY: Vector `i` is one of the vectors (guaranteed by the caller), which are inside of all arrays (see `Self`)
         unsafe {
             let ptr = self.data.as_ptr().add(i * LANES);
             let dx = V::load(ptr).sub(point[0]);
@@ -166,7 +180,7 @@ impl CandidateBuffer {
     #[inline(always)]
     pub(crate) unsafe fn values<V: SimdF32x8>(&self, i: usize) -> [V; 2] {
         debug_assert!(i < self.num_vectors);
-        // SAFETY: Vector `i` is inside of all arrays (guaranteed by the caller)
+        // SAFETY: Vector `i` is one of the vectors (guaranteed by the caller), which are inside of all arrays (see `Self`)
         unsafe {
             let ptr = self.data.as_ptr().add(3 * self.stride + i * LANES);
             [V::load(ptr), V::load(ptr.add(self.stride))]
@@ -176,13 +190,13 @@ impl CandidateBuffer {
 
 /// Vectorized evaluation of the terms of [`CubicSplineKernelFusedF32`]
 #[derive(Copy, Clone)]
-pub(crate) struct SupportKernel<V: SimdF32x8> {
+pub(crate) struct SupportKernel<V: SimdF32> {
     inv_h: V,
     one: V,
     half: V,
 }
 
-impl<V: SimdF32x8> SupportKernel<V> {
+impl<V: SimdF32> SupportKernel<V> {
     /// Broadcasts the constants of the kernel
     ///
     /// # Safety
@@ -202,20 +216,14 @@ impl<V: SimdF32x8> SupportKernel<V> {
     /// Returns `v = max(1 - q, 0)` and `u = max(1/2 - q, 0)` for the given squared distances, the kernel is `2 sigma v^3 - 8 sigma u^3`
     ///
     /// Both are zero outside of the support, for infinite distances and for NaN.
-    ///
-    /// # Safety
-    /// The CPU has to support the instruction set extensions of the vector type.
     #[inline(always)]
-    pub(crate) unsafe fn terms(&self, squared_distances: V) -> (V, V) {
-        // SAFETY: Guaranteed by the caller
-        unsafe {
-            let v = squared_distances
-                .sqrt()
-                .neg_mul_add(self.inv_h, self.one)
-                .max_zero();
-            let u = v.sub(self.half).max_zero();
-            (v, u)
-        }
+    pub(crate) fn terms(&self, squared_distances: V) -> (V, V) {
+        let v = squared_distances
+            .sqrt()
+            .neg_mul_add(self.inv_h, self.one)
+            .max_zero();
+        let u = v.sub(self.half).max_zero();
+        (v, u)
     }
 }
 
@@ -247,7 +255,7 @@ mod tests {
                     .flat_map(|&(start, end)| start..end)
                     .filter(|&i| {
                         let closest = positions[i].sup(&bounds[0]).inf(&bounds[1]);
-                        (positions[i] - closest).norm_squared() < h * h * 1.0001
+                        (positions[i] - closest).norm_squared() < h * h * SUPPORT_SQ_ENLARGEMENT
                     })
                     .collect();
 
