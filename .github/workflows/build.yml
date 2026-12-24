@@ -182,10 +182,12 @@ jobs:
     needs: [check_format, build_workspace, check_msrv, build_lib_all_features, build_lib_no_default_features, build_release]
     steps:
       - name: Fail if any required job did not succeed
-        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        # Compare with `success` instead of looking for bad results: jobs that never got a runner have the undocumented result `abandoned`
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "Results of the required jobs: ${{ join(needs.*.result, ', ') }}"
-          exit 1
+          jq 'map_values(.result)' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
 
   publish:
     name: Publish to crates.io
