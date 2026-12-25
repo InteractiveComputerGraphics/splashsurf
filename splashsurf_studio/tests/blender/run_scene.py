@@ -630,10 +630,10 @@ def run_multi_object():
     updater = common.addon_module("updater")
     original = updater.update_reconstruction
 
-    def failing_update(scene, entry, use_render_props):
+    def failing_update(scene, entry):
         if entry.data_pointer.name == "Knot":
             raise RuntimeError("injected test failure")
-        return original(scene, entry, use_render_props)
+        return original(scene, entry)
 
     updater.update_reconstruction = failing_update
     try:

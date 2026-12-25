@@ -4,14 +4,11 @@ import bpy
 from bpy.app.handlers import persistent
 
 from . import cache
-from .utils import get_selected_data_object, find_copy_transforms_constraint, set_match_transforms, refresh_attribute_lists, evaluated_input_geometry, particle_components, vector_attributes, InputNotAvailable
-from .updater import update_entries, update_reconstruction
+from .utils import are_updates_suspended, suspend_updates, find_copy_transforms_constraint, set_match_transforms, refresh_attribute_lists, evaluated_input_geometry, particle_components, vector_attributes, InputNotAvailable
+from .updater import update_entries, update_shown_surface, used_settings
 
 # Scene and frame of the last reconstruction of the current render
 last_rendered = None
-
-# Set while several properties are changed at once, see `single_update`
-updates_suspended = False
 
 def generate_mesh(scene):
     if not scene.splashsurf_studio.active:
@@ -59,67 +56,45 @@ def release_cached_meshes(_):
 @contextmanager
 def single_update(props, context):
     """Updates the surface only once after several reconstruction properties were changed, instead of for each of them"""
-    global updates_suspended
-    updates_suspended = True
-    try:
+    with suspend_updates():
         yield
-    finally:
-        updates_suspended = False
     property_callback(props, context)
 
-def property_callback(self, context):
-    if updates_suspended:
-        return
-    if context.scene.splashsurf_studio.update_on_change and context.scene.splashsurf_studio.active:
-        obj = get_selected_data_object(context)
-        scene = context.scene
-        frame = scene.frame_current
-        
-        cache_frame = False
-        for part in scene.splashsurf_studio.cached_frames:
-            if frame == part.frame:
-                cache_frame = True
-                break
-        
-        # Only regenerate if edited property would get used for current reconstruction
-        if cache_frame:
-            if scene.splashsurf_studio.cache_settings != self.type:
-                return
-        elif (scene.splashsurf_studio.use_render_for_viewport and self.type == 'VIEWPORT') or (not scene.splashsurf_studio.use_render_for_viewport and self.type == 'RENDER'):
-            return
-        
-        # Find the corresponding data object entry
-        for entry in scene.splashsurf_studio.data_objs:
-            if entry.data_pointer == obj:
-                
-                # Use correct reconstruction properties
-                use_render_props = scene.splashsurf_studio.use_render_for_viewport or scene.splashsurf_studio.rendering
-                if cache_frame:
-                    match scene.splashsurf_studio.cache_settings:
-                        case 'VIEWPORT':
-                            use_render_props = False
-                        case 'RENDER':
-                            use_render_props = True
-                    
-                    # The shown mesh is not cached anymore, so it is updated in place. If the reconstruction fails, the
-                    # frame is reconstructed on the next visit
-                    cached_mesh = cache.find(frame, obj)
-                    if cached_mesh is not None:
-                        cache.release(cached_mesh)
-                
-                updated = update_reconstruction(scene, entry, use_render_props)
-                
-                if updated and cache_frame:
-                    cache.store(frame, obj, entry.surface_pointer.data)
-                
-                break
+def updates_on_change(scene):
+    props = scene.splashsurf_studio
+    return props.active and props.update_on_change and not are_updates_suspended()
 
-# Callback to update the reconstruction once when the "Update on Change" property is turned on
-def update_callback(_, context):
-    # Call property callback for both reconstruction properties, property_callback will abort for the not used type
-    property_callback(get_selected_data_object(context).viewport_reconstruction_properties, context)
-    property_callback(get_selected_data_object(context).render_reconstruction_properties, context)
-    
+def update_object(scene, data_obj):
+    """Updates the surface of an input object after one of its settings was changed"""
+    if updates_on_change(scene):
+        for entry in scene.splashsurf_studio.data_objs:
+            if entry.data_pointer == data_obj:
+                update_shown_surface(scene, entry)
+
+def property_callback(self, context):
+    # Only regenerate if edited property would get used for current reconstruction
+    if self.type == used_settings(context.scene):
+        update_object(context.scene, self.id_data)
+
+def attribute_callback(self, context):
+    # The path starts with the property that contains the list: "<viewport or render>_reconstruction_properties.attributes[i]"
+    settings = self.path_from_id().split(".")[0]
+    property_callback(getattr(self.id_data, settings), context)
+
+def velocity_callback(self, context):
+    update_object(context.scene, self)
+
+def simulation_fps_callback(self, context):
+    if self.splashsurf_velocity_attribute:
+        update_object(context.scene, self)
+
+# Settings of the scene: update all objects, also once when the "Update on Change" property is turned on
+def update_callback(self, context):
+    scene = self.id_data
+    if updates_on_change(scene):
+        for entry in self.data_objs:
+            update_shown_surface(scene, entry)
+
 def get_entry_match_transforms(self):
     # The constraint of an existing surface is the actual state (it can also be added or removed by hand)
     if self.surface_pointer is not None:
@@ -190,3 +165,4 @@ def update_particle_source(self, context):
             refresh_attribute_lists(context.scene, self)
         except InputNotAvailable:
             pass # The lists are updated when the input can be read again
+    update_object(context.scene, self)

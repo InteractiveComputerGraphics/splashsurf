@@ -1,5 +1,5 @@
 import bpy
-from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms, release_cached_meshes, update_particle_source, search_velocity_attribute
+from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms, release_cached_meshes, update_particle_source, search_velocity_attribute, velocity_callback, simulation_fps_callback
 from .properties import *
 from .operators import *
 from .panels import *
@@ -68,11 +68,13 @@ def register():
         description="Vector attribute with the particle velocities (in units per second) that is interpolated onto the surface for motion blur in Cycles. It is stored in the attribute 'velocity' of the surface. Leave empty to disable it",
         default="",
         search=search_velocity_attribute,
+        update=velocity_callback,
     )
     bpy.types.Object.splashsurf_use_simulation_fps = bpy.props.BoolProperty(
         name="Simulation Frame Rate",
         description="Enable if the frame rate of the simulation output differs from the frame rate of the scene, so that the length of the blur matches the motion that is visible between frames",
         default=False,
+        update=simulation_fps_callback,
     )
     bpy.types.Object.splashsurf_simulation_fps = bpy.props.FloatProperty(
         name="Simulation Frame Rate",
@@ -81,6 +83,7 @@ def register():
         min=0.001,
         soft_min=1.0,
         soft_max=1000.0,
+        update=simulation_fps_callback,
     )
     # State of the cached frames, see cache.py
     bpy.types.Mesh.cached = bpy.props.BoolProperty(default=False)

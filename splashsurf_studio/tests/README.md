@@ -56,11 +56,13 @@ Several objects with different settings: a knot (mesh AABB with clamping), a Hil
 
 Two small animated boxes of particles. Checks when and how often surfaces are updated:
 
+- every setting updates the surface of its object if it is used for the current frame
 - one reconstruction per frame in renders with motion blur, and one for operators that change many settings
 - no additional meshes when changing between cached and uncached frames or regenerating the cache
 - right surfaces after undo and after opening a file that was saved on a cached frame
 - rendering a scene that is not the one in the window
 - the entry of a deleted input can be removed
+- the list of frames to add to the cache, the attributes of CLI strings, and "Match Transforms" of files from version 1.1.0
 
 ## Tests
 

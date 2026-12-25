@@ -1,7 +1,7 @@
 """Scenario of the "updates" scene: when surfaces are updated, and what happens to their meshes
 
-Regression checks for deleted inputs, inputs in another scene, undo, reopened files, the meshes of cached frames and
-the number of reconstructions. The scene contains two small boxes of particles ("A" and "B") that are active.
+Checks for changed settings, text input, deleted inputs, inputs in another scene, undo, reopened files, the meshes of
+cached frames and the number of reconstructions. The scene contains two small boxes of particles ("A" and "B") that are active.
 """
 
 import os
@@ -53,7 +53,9 @@ def count_reconstructions(only_rendering=False):
 
 def run(rec, render):
     check_motion_blur_reconstructions(rec, render)
+    check_changed_settings(rec)
     check_bulk_changes(rec)
+    check_text_input(rec)
     check_cached_meshes(rec)
     check_undo(rec)
     check_other_scene(rec)
@@ -75,6 +77,115 @@ def check_motion_blur_reconstructions(rec, render):
         frames = [(e["frame"], e["subframe"]) for e in rec.events[first_event:] if e["event"] == "frame_change_post" and e["rendering"]]
         rec.check(f"motion blur ({engine}): subframes evaluated", any(subframe != 0.0 for _, subframe in frames), frames)
         rec.check(f"motion blur ({engine}): one reconstruction per object", sorted(calls) == list(OBJECTS), (calls, frames))
+
+
+def check_changed_settings(rec):
+    """Every setting updates the surface of its object (not of the active one) if it is used for the current frame"""
+    scene = bpy.context.scene
+    props = scene.splashsurf_studio
+    a, b = (bpy.data.objects[name] for name in OBJECTS)
+    for name, data_type in (("height", "FLOAT"), ("flow", "FLOAT_VECTOR")):
+        b.data.attributes.new(name, data_type, "POINT")
+    set_cached_frames([])
+    scene.frame_set(2)
+    scene.frame_set(1)
+    bpy.context.view_layer.objects.active = a
+    viewport, render = b.viewport_reconstruction_properties, b.render_reconstruction_properties
+    props.update_on_change = True
+
+    def check(label, change, expected):
+        with count_reconstructions() as calls:
+            change()
+        rec.check(f"changed settings: {label}", calls == expected, calls)
+
+    def interpolate(settings, name, value=True):
+        next(attr for attr in settings.attributes if attr.name == name).interpolate = value
+
+    def surface_attributes():
+        return entry("B").surface_pointer.data.attributes.keys()
+
+    check("the object with the setting is updated", lambda: setattr(viewport, "cube_size", 1.4), ["B"])
+    check("render settings are not used in the viewport", lambda: setattr(render, "cube_size", 0.8), [])
+    check("attribute selected", lambda: interpolate(viewport, "height"), ["B"])
+    rec.check("changed settings: selected attribute on the surface", "height" in surface_attributes(), surface_attributes())
+    check("attribute selected for renders", lambda: interpolate(render, "height"), [])
+    check("attribute deselected", lambda: interpolate(viewport, "height", False), ["B"])
+    check("simulation frame rate without velocity", lambda: setattr(b, "splashsurf_use_simulation_fps", True), [])
+    check("velocity", lambda: setattr(b, "splashsurf_velocity_attribute", "flow"), ["B"])
+    rec.check("changed settings: velocity on the surface", "velocity" in surface_attributes(), surface_attributes())
+    check("simulation frame rate", lambda: setattr(b, "splashsurf_simulation_fps", 10.0), ["B"])
+    check("particle source", lambda: setattr(b, "splashsurf_particle_source", "MESH"), ["B"])
+    check("frame change that keeps the attribute lists", lambda: scene.frame_set(2), ["A", "B"])
+    b.data.attributes.new("late", "FLOAT", "POINT")
+    interpolate(viewport, "height")
+    check("frame change that changes the attribute lists", lambda: scene.frame_set(1), ["A", "B"])
+    rec.check("changed settings: new attribute in the list", "late" in [attr.name for attr in viewport.attributes])
+
+    entry("B").generate = False
+    check("no update without \"Generate Surface\"", lambda: setattr(viewport, "cube_size", 1.5), [])
+    entry("B").generate = True
+    bpy.context.view_layer.objects.active = None
+    check("render settings for the viewport: all objects", lambda: setattr(props, "use_render_for_viewport", True), ["A", "B"])
+    check("render settings are used in the viewport", lambda: setattr(render, "cube_size", 0.75), ["B"])
+    props.use_render_for_viewport = False
+    props.update_on_change = False
+    check("\"Update Mesh on Change\" off", lambda: setattr(viewport, "cube_size", 1.4), [])
+    viewport.cube_size = 1.5
+    check("\"Update Mesh on Change\" switched on: all objects", lambda: setattr(props, "update_on_change", True), ["A", "B"])
+
+    # A cached frame uses the settings of the cache and stays cached
+    set_cached_frames([1])
+    scene.frame_set(1)
+    props.cache_settings = "RENDER"
+    check("cached frame: other settings", lambda: setattr(viewport, "cube_size", 1.5), [])
+    check("cached frame: settings of the cache", lambda: setattr(render, "cube_size", 0.75), ["B"])
+    rec.check("changed settings: frame still cached", entry("B").surface_pointer.data.cached)
+    props.cache_settings = "VIEWPORT"
+    bpy.ops.splashsurf_studio.clear_cache()
+
+    props.update_on_change = False
+    for settings in (viewport, render):
+        interpolate(settings, "height", False)
+    b.splashsurf_velocity_attribute = ""
+
+
+def check_text_input(rec):
+    """The list of frames and the attributes of a CLI string"""
+    props = bpy.context.scene.splashsurf_studio
+
+    def add_frames(text):
+        result = bpy.ops.splashsurf_studio.add_frames(frame_string=text)
+        return result, [f.frame for f in props.cached_frames]
+
+    set_cached_frames([])
+    rec.check("add frames: list with a range", add_frames(" 4, 10-12,23,") == ({"FINISHED"}, [4, 10, 11, 12, 23]), [f.frame for f in props.cached_frames])
+    rec.check("add frames: no duplicates", add_frames("11-13") == ({"FINISHED"}, [4, 10, 11, 12, 13, 23]), [f.frame for f in props.cached_frames])
+    rec.check("add frames: negative frames", add_frames("-5, -3--2") == ({"FINISHED"}, [-5, -3, -2, 4, 10, 11, 12, 13, 23]), [f.frame for f in props.cached_frames])
+    for text in ("a", "5-3", "1-2-3", "1.5"):
+        rec.check(f"add frames: '{text}' rejected", add_frames(text) == ({"CANCELLED"}, [-5, -3, -2, 4, 10, 11, 12, 13, 23]), [f.frame for f in props.cached_frames])
+
+    set_cached_frames([1, 2])
+    props.selected_cached_frame_index = 1
+    for expected in ([1], []):
+        bpy.ops.splashsurf_studio.remove_frame()
+        frames = [f.frame for f in props.cached_frames]
+        rec.check(f"remove the last frame of the list: {len(expected)} left", frames == expected and props.selected_cached_frame_index == 0, (frames, props.selected_cached_frame_index))
+
+    utils = common.addon_module("utils")
+    for text in ("-a x -a bseq_y", "-a=x -a=bseq_y", "--interpolate_attribute=x --interpolate_attribute bseq_y"):
+        args = utils.get_args_from_cli_string(f"-r=0.03 {text} -c 0.7")
+        rec.check(f"CLI string: attributes of '{text}'", args == {"r": "0.03", "a": ["x", "bseq_y"], "c": "0.7"}, args)
+    obj = bpy.data.objects["A"]
+    for name in ("speed", "bseq_speed"):
+        obj.data.attributes.new(name, "FLOAT", "POINT")
+    bpy.context.view_layer.objects.active = obj
+    bpy.context.view_layer.update()
+    bpy.ops.splashsurf_studio.refresh_attributes()
+    bpy.ops.splashsurf_studio.parse_cli_string(cli_string="-r 0.025 -c 1.5 -l 2.0 -t 0.6 --mesh-smoothing-iters=10 -a=bseq_speed")
+    selected = [attr.name for attr in obj.viewport_reconstruction_properties.attributes if attr.interpolate]
+    rec.check("CLI string: only the attribute with exactly this name is selected", selected == ["bseq_speed"], selected)
+    selected_again = utils.get_args_from_cli_string(utils.props_to_cli_string(obj.viewport_reconstruction_properties)).get("a")
+    rec.check("CLI string: selected attributes kept in a round trip", selected_again == selected, selected_again)
 
 
 def check_bulk_changes(rec):
@@ -201,10 +312,16 @@ def check_reopened_on_cached_frame(rec):
     scene.frame_set(4)
     vertices = surface_vertices("A")
     scene.frame_set(3)
+    # The setting of version 1.1.0 for the transforms of all objects
+    scene.splashsurf_studio.match_transforms = False
     path = os.path.join(os.path.dirname(bpy.data.filepath), "updates_saved.blend")
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
     bpy.ops.wm.open_mainfile(filepath=path)
     scene = bpy.context.scene
+    props = scene.splashsurf_studio
+    stored = [e.match_transforms_value for e in props.data_objs]
+    rec.check("old file: \"Match Transforms\" stored for the objects", stored == [False, False] and props.match_transforms, stored)
+    rec.check("old file: constraints of existing surfaces kept", props.match_all_transforms)
     rec.check("reopened on a cached frame: no cached meshes", not any(m.cached for m in bpy.data.meshes))
     scene.frame_set(4)
     scene.frame_set(3)

@@ -12,7 +12,7 @@ As the Sequence Loader updates the input file on each frame change, Splashsurf S
 - **Mesh and point cloud objects:** every vertex of the mesh and every point is one particle; edges and faces are ignored. The number of particles of the selected object is shown below the list in the "Select Input" panel. If the object has both mesh vertices and points (e.g. from Geometry Nodes), "From" selects whether both, only the mesh vertices or only the points are used.
 - **After modifiers:** the particles are read from the evaluated geometry, i.e. after all modifiers of the object (e.g. an Array modifier or Geometry Nodes).
 - **Local coordinates:** the positions are used in the local coordinates of the object, so the particle radius and the bounding boxes are in the units of the object (not scaled by the object's transform). Set the "Particle Radius" to the radius that was used in the simulation; the smoothing length and the cube size are multiples of it. With "Match Transforms" (default) the surface gets the transform of the input object, see [Notes](#notes).
-- **Attributes:** point attributes of type float, vector or color can be interpolated onto the surface ("Attributes to Interpolate" in the viewport and render settings), e.g. velocities loaded by the Sequence Loader (which prefixes them with `bseq_`). With both mesh vertices and points, an attribute has to exist on both. The list follows the input: it is updated with every reconstruction in the viewport (or with "Refresh Attributes"). Selecting an attribute takes effect with the next reconstruction, e.g. after a frame change; a selected attribute stays in the list while it is missing, e.g. in some frames of a sequence. Colors (also byte colors) are interpolated in linear color space and written as float colors with the same name, which materials can read with a "Color Attribute" node.
+- **Attributes:** point attributes of type float, vector or color can be interpolated onto the surface ("Attributes to Interpolate" in the viewport and render settings), e.g. velocities loaded by the Sequence Loader (which prefixes them with `bseq_`). With both mesh vertices and points, an attribute has to exist on both. The list follows the input: it is updated on frame changes while the reconstruction is active (or with "Refresh Attributes"). A selected attribute stays in the list while it is missing, e.g. in some frames of a sequence. Colors (also byte colors) are interpolated in linear color space and written as float colors with the same name, which materials can read with a "Color Attribute" node.
 
 ### Note on Geometry Nodes and particle systems
 
@@ -42,7 +42,7 @@ The add-on will now reconstruct a surface from the input vertices and automatica
 You can cache reconstructions for specific frames using the 'Cached Frames' panel.
 For frames added to the cache list, the surface reconstruction is performed once and then loaded from the cache when you switch to that frame.
 This allows you to quickly switch between specific frames to check camera and light settings, for example, without waiting for a new reconstruction.
-Changing reconstruction settings only updates the current frame (if "Update Mesh on Change" is on), the other cached frames keep their surfaces until you regenerate them.
+Changing the settings of an object only updates the current frame (if "Update Mesh on Change" is on), the other cached frames keep their surfaces until you regenerate them.
 
 ![Cached Frames Panel](img/cached_frames.png)
 
@@ -96,6 +96,8 @@ The motion of the surface object (e.g. keyframes of the input) is blurred like f
    - Faster transfer of the surface into Blender (up to about 19x for large meshes with "Set Split Normals", e.g. 10.9 s → 0.6 s for 7.7M vertices)
    - Faster rendering with motion blur: every frame is reconstructed only once
    - "Copy to Render/Viewport" and "Parse CLI String" update the surface once instead of for every changed setting
+   - "Use Render Settings for Viewport" updates all objects instead of only the selected one, and the settings of an object always update this object
+   - Add frames to the cache: negative frames, no duplicates and a message for invalid input
    - Fixed: attribute interpolation for objects with modifiers that change the number of points (e.g. Array)
    - Fixed: an error during the update of one object stopped the update of the other objects (it is now shown in the error panel)
    - Fixed: the first frame of a render showed the surface of the previously shown frame for inputs that are animated by modifiers (e.g. Geometry Nodes)
@@ -103,6 +105,7 @@ The motion of the surface object (e.g. keyframes of the input) is blurred like f
    - Fixed: frames whose reconstruction failed were cached with the surface of another frame
    - Fixed: unused meshes accumulated when switching between cached and uncached frames
    - Fixed: "Copy to Render/Viewport" did not copy "Clamp Mesh Vertices"
+   - Fixed: "Parse CLI String" selected attributes whose name is a part of the given name, and ignored `--interpolate_attribute=NAME`
    - Fixed: a clear error for inputs that are disabled in viewports
  - **Version 1.1.0**: Update to `pySplashsurf 0.15.0.0` (much faster reconstruction, fixed weighted Laplacian smoothing, default smoothing weights normalization changed from 13 to 15), drop macOS on Intel (no `pySplashsurf` wheels anymore), macOS on Apple silicon requires macOS 15 or newer
  - **Version 1.0.1**: Split extension into packages per platform, remove image files from package
