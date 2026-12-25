@@ -44,6 +44,12 @@ Output:
  - Lib: `marching_cubes_cleanup` with `keep_vertices`: the positions of the removed vertices (not used by any triangle) are now unspecified for large meshes
  - Lib: The rounding of scalar quantities interpolated with SIMD can depend on the other interpolation points of the same call
 
+### Bug fixes
+
+ - CLI: Interpolating an integer attribute (e.g. particle IDs of a BGEO file) results in an error message before the reconstruction instead of a panic
+ - Py: `reconstruction_pipeline` raises a `TypeError` for attributes to interpolate that are not arrays with the data type of the particles, e.g. integers. Previously, `uint64` attributes (which were documented as supported) caused a panic and all others were ignored
+ - Py: `reconstruction_pipeline` raises a `ValueError` if an attribute to interpolate does not have one value per particle or is a 2D array that is neither N×3 nor N×1 (previously a panic). N×1 arrays are interpolated as scalars
+
 ## Version 0.15.0
 
 ### Headliners

@@ -2,11 +2,8 @@ use numpy::prelude::*;
 use numpy::{
     Element, PyArray1, PyArray2, PyArrayDescr, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
 };
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::{
-    prelude::*,
-    types::{PyDict, PyString},
-};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::{prelude::*, types::PyDict};
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 use splashsurf_lib::{
     Aabb3d, GridDecompositionParameters, Index, Real, SpatialDecomposition,
@@ -30,7 +27,7 @@ use crate::utils::{IndexT, with_dtype};
 /// attributes_to_interpolate
 ///     Dictionary containing all attributes to interpolate. The keys are the attribute names and the values are the corresponding 1D/2D arrays.
 ///     The arrays must have the same length as the number of particles.
-///     Supported array types are 2D float32/float64 arrays for vector attributes and 1D uint64/float32/float64 arrays for scalar attributes.
+///     Supported are arrays of shape (N, 3) for vector attributes and (N,) or (N, 1) for scalar attributes with the same data type (float32 or float64) as the particles. Integer attributes have to be converted.
 /// particle_radius
 ///     Particle radius.
 /// rest_density
@@ -276,33 +273,28 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
     let particle_positions: &[Vector3<R>] = bytemuck::cast_slice(particles.as_slice()?);
 
     enum AttributePyView<'a, R: Real + Element> {
-        U64(PyReadonlyArray1<'a, u64>),
-        Float(PyReadonlyArray1<'a, R>),
-        FloatVec3(PyReadonlyArray2<'a, R>),
+        Array1(PyReadonlyArray1<'a, R>),
+        Array2(PyReadonlyArray2<'a, R>),
     }
 
-    let mut attr_names = Vec::new();
+    let mut attr_names = Vec::<String>::new();
     let mut attr_views = Vec::new();
 
     // Collect readonly views of all attribute arrays
     for (key, value) in attributes_to_interpolate.iter().flatten() {
-        let key_str: String = key
-            .cast::<PyString>()
-            .expect("attribute key has to be a string")
-            .extract()?;
-
-        if let Ok(value) = value.cast::<PyArray1<u64>>() {
-            attr_views.push(AttributePyView::U64(value.readonly()));
-            attr_names.push(key_str);
-        } else if let Ok(value) = value.cast::<PyArray1<R>>() {
-            attr_views.push(AttributePyView::Float(value.readonly()));
-            attr_names.push(key_str);
+        let name = key.extract()?;
+        if let Ok(value) = value.cast::<PyArray1<R>>() {
+            attr_views.push(AttributePyView::Array1(value.readonly()));
         } else if let Ok(value) = value.cast::<PyArray2<R>>() {
-            attr_views.push(AttributePyView::FloatVec3(value.readonly()));
-            attr_names.push(key_str);
+            attr_views.push(AttributePyView::Array2(value.readonly()));
         } else {
-            println!("Failed to cast attribute {} to valid type", key_str);
+            return Err(PyTypeError::new_err(format!(
+                "attribute '{name}' cannot be interpolated: expected a 1D or 2D numpy array with the data type of the particles ({}), other types (e.g. integers) have to be converted",
+                particles.dtype()
+            ))
+            .into());
         }
+        attr_names.push(name);
     }
 
     // Get slices from attribute views and construct borrowed MeshAttributes
@@ -310,17 +302,37 @@ fn reconstruction_pipeline_generic_impl<'py, I: Index, R: Real + Element>(
         .into_iter()
         .zip(attr_views.iter())
         .map(|(name, view)| -> Result<MeshAttribute<R>, anyhow::Error> {
+            let shape = match view {
+                AttributePyView::Array1(view) => view.shape(),
+                AttributePyView::Array2(view) => view.shape(),
+            };
+            if shape[0] != particle_positions.len() {
+                return Err(PyValueError::new_err(format!(
+                    "attribute '{name}' has {} values but there are {} particles",
+                    shape[0],
+                    particle_positions.len()
+                ))
+                .into());
+            }
+
             let data = match view {
-                AttributePyView::U64(view) => {
-                    AttributeData::ScalarU64(Cow::Borrowed(view.as_slice()?))
-                }
-                AttributePyView::Float(view) => {
+                AttributePyView::Array1(view) => {
                     AttributeData::ScalarReal(Cow::Borrowed(view.as_slice()?))
                 }
-                AttributePyView::FloatVec3(view) => {
-                    let vec3_slice: &[Vector3<R>] = bytemuck::cast_slice(view.as_slice()?);
-                    AttributeData::Vector3Real(Cow::Borrowed(vec3_slice))
-                }
+                AttributePyView::Array2(view) => match shape[1] {
+                    // Nx1 arrays are scalars like for `MeshAttribute`
+                    1 => AttributeData::ScalarReal(Cow::Borrowed(view.as_slice()?)),
+                    3 => AttributeData::Vector3Real(Cow::Borrowed(bytemuck::cast_slice(
+                        view.as_slice()?,
+                    ))),
+                    width => {
+                        return Err(PyValueError::new_err(format!(
+                            "attribute '{name}' has the shape ({}, {width}), expected (N, 3) for vector attributes or (N,) or (N, 1) for scalar attributes",
+                            shape[0]
+                        ))
+                        .into());
+                    }
+                },
             };
             Ok(MeshAttribute::new(name, data))
         })

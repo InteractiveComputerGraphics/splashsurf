@@ -11,3 +11,14 @@
    - [ ] Update version number of crate `pysplashsurf` in `pysplashsurf/Cargo.toml`
    - [ ] Update version number of Python package `pysplashsurf` in `pysplashsurf/pyproject.toml`
    - [ ] Update version number and release date in `CITATION.cff`
+ - [ ] Release the Blender add-on in `splashsurf_studio` if it changed or should use the new version of `pysplashsurf` (after the wheels were published):
+   - [ ] If `pysplashsurf` is updated, update the `wheels` list in `splashsurf_studio/src/blender_manifest.toml` and delete the old files in `splashsurf_studio/src/wheels`
+   - [ ] Run `python splashsurf_studio/download_wheels.py` to download the wheels from PyPI and to check existing ones
+   - [ ] Update `version` (and `blender_version_min` if required) in `splashsurf_studio/src/blender_manifest.toml`
+   - [ ] Replace "Unreleased" in the version history of `splashsurf_studio/README.md` with the new version
+   - [ ] Update `splashsurf_studio/EXTENSION_DESCRIPTION.md` with any relevant changes
+   - [ ] Update the Blender versions of the CI if there are new releases (in `.github/workflows/blender_addon.yml` and `pysplashsurf_CI.yml`, with their checksums in `.github/actions/setup-blender-tests/action.yml`)
+   - [ ] Run the test scenes with `pytest` in `splashsurf_studio/tests`
+   - [ ] Get the packages (one per platform): download the artifact `splashsurf-studio-packages` of the "Blender add-on" workflow for the release commit, or build them with `--split-platforms` (see `splashsurf_studio/README.md`). `pytest` checks that they contain no unused files
+   - [ ] Upload all packages to the [extension page](https://extensions.blender.org/add-ons/splashsurf-studio/) with the entry of the version history as release notes
+   - [ ] Update the description on the extension page with the content of `splashsurf_studio/EXTENSION_DESCRIPTION.md`

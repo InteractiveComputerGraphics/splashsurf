@@ -14,3 +14,6 @@
 perf.data
 
 **/.DS_Store
+
+# Wheels bundled with the Blender add-on (see splashsurf_studio/download_wheels.py)
+/splashsurf_studio/src/wheels/

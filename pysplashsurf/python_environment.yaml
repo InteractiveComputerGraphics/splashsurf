@@ -18,6 +18,7 @@ dependencies:
   - scipy=1.17.1
   - pytest=9.0.3
   - pytest-md=0.2.0
+  - pillow=12.3.0  # image comparison of the splashsurf_studio test scenes
 
   - sphinx=9.1.0
 #  - sphinx_rtd_theme=3.1.0
