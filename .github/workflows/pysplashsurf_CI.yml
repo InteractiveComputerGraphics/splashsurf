@@ -448,7 +448,37 @@ jobs:
         click-to-expand: true
         report-title: 'Pytest Report'
 
-  # Single job to require in the branch rules of main: succeeds only if all other CI jobs (except publishing) succeeded
+  # Not part of `ci_passed`: after a breaking change of the bindings, the add-on cannot always support this wheel and the
+  # released one that it is bundled with (which is tested in blender_addon.yml)
+  blender_addon:
+    name: Test scenes of the Blender add-on
+    needs: build_wheel_dev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: doc_tests_wheel
+          path: dist/
+      - name: Set up Blender and the test environment
+        uses: ./.github/actions/setup-blender-tests
+        with:
+          blender-version: '5.3.1'
+      - name: Run test scenes
+        run: python -m pytest -ra test_scenes.py --wheel="$GITHUB_WORKSPACE/dist/$WHEEL"
+        working-directory: splashsurf_studio/tests
+        env:
+          WHEEL: ${{ needs.build_wheel_dev.outputs.filename }}
+      - name: Upload renders and logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-blender-addon
+          path: splashsurf_studio/tests/out/results
+
+  # Single job to require in the branch rules of main: succeeds only if all other CI jobs (except publishing and `blender_addon`, see there) succeeded
   ci_passed:
     name: Python CI passed
     runs-on: ubuntu-latest
