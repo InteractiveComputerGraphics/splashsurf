@@ -449,6 +449,22 @@ impl<I: Index, R: Real> UniformCartesianCubeGrid3d<I, R> {
         ]
     }
 
+    /// Returns the grid point that is nearest to the given coordinates in space, `None` if this point is not part of the grid
+    ///
+    /// Coordinates exactly in the middle between two grid points are assigned to the lower one.
+    #[inline(always)]
+    pub fn nearest_point(&self, coord: &Vector3<R>) -> Option<PointIndex<I>> {
+        let half_cell = self.cell_size / (R::one() + R::one());
+        let mut point_ijk = self.enclosing_cell(coord);
+        let offset = coord - self.point_coordinates_array(&point_ijk);
+        for (i, offset) in point_ijk.iter_mut().zip(offset.iter()) {
+            if *offset > half_cell {
+                *i += I::one();
+            }
+        }
+        self.get_point(point_ijk)
+    }
+
     /// Returns an AABB of the given cell
     #[inline(always)]
     pub fn cell_aabb(&self, cell: &CellIndex<I>) -> Aabb3d<R> {
@@ -1160,5 +1176,27 @@ mod tests {
             grid.get_point_neighbor(&origin, Axis::Z.with_direction(Direction::Negative))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_nearest_point() {
+        let origin = Vector3::new(-1.0, 0.0, 2.0);
+        let grid = UniformGrid::<i32, f64>::new(&origin, &[2, 3, 4], 0.5).unwrap();
+        let nearest = |x: f64, y: f64, z: f64| {
+            // Coordinates relative to the origin in multiples of the cell size
+            grid.nearest_point(&(origin + Vector3::new(x, y, z) * 0.5))
+                .map(|p| *p.index())
+        };
+
+        assert_eq!(nearest(0.0, 0.0, 0.0), Some([0, 0, 0]));
+        assert_eq!(nearest(0.25, 1.75, 2.25), Some([0, 2, 2]));
+        // The middle between two points belongs to the lower point
+        assert_eq!(nearest(0.5, 1.5, 2.5), Some([0, 1, 2]));
+        // Last point of the grid, also from slightly outside of the grid
+        assert_eq!(nearest(2.0, 3.0, 4.0), Some([2, 3, 4]));
+        assert_eq!(nearest(2.25, -0.25, 4.25), Some([2, 0, 4]));
+        // The nearest point would be outside of the grid
+        assert_eq!(nearest(2.75, 0.0, 0.0), None);
+        assert_eq!(nearest(0.0, -0.75, 0.0), None);
     }
 }

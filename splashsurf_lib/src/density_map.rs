@@ -3,6 +3,12 @@
 //! This module provides functions for the computation of per-particle densities and the discretization
 //! of the resulting fluid density field by mapping onto a discrete background grid.
 //!
+//! ## Particle densities
+//! The densities are SPH sums over the neighbors of each particle. They are computed either from existing
+//! neighborhood lists (e.g. [`compute_particle_densities`]) or, for the subdomain-based reconstruction in single
+//! precision, directly from the particle positions with SIMD instructions (`compute_particle_densities_simd`). The
+//! weighted neighbor counts ([`compute_weighted_neighbor_counts`]) are similar sums, which the reconstruction can
+//! evaluate together with the densities.
 //!
 //! ## Sparse density maps
 //! The [`DensityMap`] stores fluid density values for each point of an implicit background grid
@@ -24,11 +30,16 @@
 //! indices, even if the density map is only generated for a smaller subdomain.
 
 use crate::aabb::Aabb3d;
-use crate::kernel::{CubicSplineKernel, SymmetricKernel3d};
+use crate::kernel::{CubicSplineKernel, CubicSplineKernelFusedF32, SymmetricKernel3d};
 use crate::mesh::{HexMesh3d, MeshWithData, OwnedMeshAttribute};
-use crate::neighborhood_search::NeighborhoodList;
+use crate::neighborhood_search::{DenseGridBuffers, NeighborhoodList, neighborhood_search_grid};
+use crate::simd::{SimdF32x8, SimdOperation, run_simd};
+use crate::simd_sums::{CandidateBuffer, SupportKernel};
 use crate::uniform_grid::UniformGrid;
-use crate::utils::{ChunkSize, ParallelPolicy};
+use crate::utils::{
+    ChunkSize, ParallelPolicy, detect_simd_support, try_cast_ref, try_cast_slice,
+    try_cast_slice_mut,
+};
 use crate::{HashState, Index, MapType, ParallelMapType, Real, new_map, profile};
 use dashmap::ReadOnlyView as ReadDashMap;
 use log::{info, trace, warn};
@@ -37,6 +48,7 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::hash::Hash;
+use std::ops::Range;
 use thiserror::Error as ThisError;
 use thread_local::ThreadLocal;
 
@@ -59,6 +71,8 @@ pub enum DensityMapError<R: Scalar> {
         domain: Aabb3d<R>,
     },
 }
+
+// --- Particle densities ---
 
 /// Computes the individual densities of particles using a standard SPH sum
 #[inline(never)]
@@ -185,6 +199,42 @@ pub fn sequential_compute_particle_densities_filtered<
     }
 }
 
+/// Computes the individual densities of particles using a standard SPH sum, multi-threaded implementation
+#[inline(never)]
+pub fn parallel_compute_particle_densities<I: Index, R: Real>(
+    particle_positions: &[Vector3<R>],
+    particle_neighbor_lists: &[Vec<usize>],
+    compact_support_radius: R,
+    particle_rest_mass: R,
+    particle_densities: &mut Vec<R>,
+) {
+    profile!("parallel_compute_particle_densities");
+
+    init_density_storage(particle_densities, particle_positions.len());
+
+    // Pre-compute the kernel which can be queried using squared distances
+    let kernel = CubicSplineKernel::new(compact_support_radius);
+
+    particle_positions
+        .par_iter()
+        .with_min_len(8)
+        .zip_eq(particle_neighbor_lists.par_iter())
+        .zip_eq(particle_densities.par_iter_mut())
+        .for_each(
+            |((particle_i_position, particle_i_neighbors), particle_i_density)| {
+                let mut density = kernel.evaluate(R::zero());
+                for particle_j_position in
+                    particle_i_neighbors.iter().map(|&j| &particle_positions[j])
+                {
+                    let r = (particle_j_position - particle_i_position).norm();
+                    density += kernel.evaluate(r);
+                }
+                density *= particle_rest_mass;
+                *particle_i_density = density;
+            },
+        );
+}
+
 /// Returns the contribution of a neighbor at the given squared distance to the weighted neighbor count of a particle
 ///
 /// The weighted neighbor count of a particle `i` is defined as `sum_j (1 - |x_i - x_j|^2 / h^2)` over all
@@ -297,41 +347,239 @@ pub(crate) fn sequential_compute_particle_densities_from_squared_distances_filte
     }
 }
 
-/// Computes the individual densities of particles using a standard SPH sum, multi-threaded implementation
-#[inline(never)]
-pub fn parallel_compute_particle_densities<I: Index, R: Real>(
+// --- Particle densities with SIMD instructions ---
+
+/// Buffers of [`compute_particle_densities_simd`], can be reused for repeated computations (e.g. of many subdomains)
+#[derive(Default)]
+pub(crate) struct SimdDensityBuffers {
+    /// Neighbor candidates of the particles in a cell
+    candidates: CandidateBuffer,
+    /// Per particle flag whether the values of the particle are computed (particles sorted by cell)
+    is_selected: Vec<bool>,
+    /// Densities of the particles sorted by cell
+    densities: Vec<f32>,
+    /// Weighted neighbor counts of the particles sorted by cell
+    weighted_neighbor_counts: Vec<f32>,
+}
+
+/// Computes the densities (and optionally the weighted neighbor counts) of all particles selected by the filter with SIMD instructions and without neighborhood lists
+///
+/// The particles are sorted into a dense cell grid and the SPH sums of the particles of each cell are evaluated
+/// over their common neighbor candidates (see [`simd_sums`](crate::simd_sums)). Except for rounding, the results
+/// are identical to the computation with neighborhood lists. They are bit-identical on all architectures.
+/// The values of particles that are not selected are unspecified.
+///
+/// Returns `false` without computing anything if there is no SIMD implementation for the CPU or for the real
+/// type or if the domain is too large for a dense cell grid compared to the number of particles.
+///
+/// # Panics
+/// Panics if a particle is outside of the domain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_particle_densities_simd<I: Index, R: Real>(
+    domain: &Aabb3d<R>,
     particle_positions: &[Vector3<R>],
-    particle_neighbor_lists: &[Vec<usize>],
     compact_support_radius: R,
     particle_rest_mass: R,
+    grid_buffers: &mut DenseGridBuffers<R>,
+    buffers: &mut SimdDensityBuffers,
     particle_densities: &mut Vec<R>,
-) {
-    profile!("parallel_compute_particle_densities");
+    weighted_neighbor_counts: Option<&mut Vec<R>>,
+    filter: impl Fn(usize) -> bool,
+) -> bool {
+    let (Some(&compact_support_radius_f32), Some(&particle_rest_mass)) = (
+        try_cast_ref::<R, f32>(&compact_support_radius),
+        try_cast_ref::<R, f32>(&particle_rest_mass),
+    ) else {
+        return false;
+    };
+    if detect_simd_support().is_none() {
+        return false;
+    }
 
-    init_density_storage(particle_densities, particle_positions.len());
+    let grid = neighborhood_search_grid::<I, R>(domain, compact_support_radius);
+    let Some(cells_per_dim) = grid_buffers.sort_particles(&grid, particle_positions) else {
+        return false;
+    };
 
-    // Pre-compute the kernel which can be queried using squared distances
-    let kernel = CubicSplineKernel::new(compact_support_radius);
+    profile!("compute_particle_densities_simd");
+    let num_particles = particle_positions.len();
+    let SimdDensityBuffers {
+        candidates,
+        is_selected,
+        densities: sorted_densities,
+        weighted_neighbor_counts: sorted_weighted_neighbor_counts,
+    } = buffers;
+    // Only the values of selected particles are written by the operation
+    is_selected.resize(num_particles, false);
+    sorted_densities.resize(num_particles, 0.0);
+    sorted_weighted_neighbor_counts.resize(num_particles, 0.0);
+    for (particle_i, &slot) in grid_buffers.particle_slots.iter().enumerate() {
+        is_selected[slot as usize] = filter(particle_i);
+    }
 
-    particle_positions
-        .par_iter()
-        .with_min_len(8)
-        .zip_eq(particle_neighbor_lists.par_iter())
-        .zip_eq(particle_densities.par_iter_mut())
-        .for_each(
-            |((particle_i_position, particle_i_neighbors), particle_i_density)| {
-                let mut density = kernel.evaluate(R::zero());
-                for particle_j_position in
-                    particle_i_neighbors.iter().map(|&j| &particle_positions[j])
-                {
-                    let r = (particle_j_position - particle_i_position).norm();
-                    density += kernel.evaluate(r);
-                }
-                density *= particle_rest_mass;
-                *particle_i_density = density;
-            },
-        );
+    let finished = run_simd(ComputeDensities {
+        cells_per_dim,
+        cell_start: &grid_buffers.cell_start,
+        positions: try_cast_slice(&grid_buffers.sorted_positions).expect("real type is f32"),
+        is_selected,
+        compact_support_radius: compact_support_radius_f32,
+        particle_rest_mass,
+        candidates,
+        densities: sorted_densities,
+        weighted_neighbor_counts: weighted_neighbor_counts
+            .is_some()
+            .then_some(sorted_weighted_neighbor_counts),
+    });
+    assert!(finished, "SIMD support was checked before");
+
+    // Writes the values back in the original order of the particles
+    let unsort_values = |values: &mut Vec<R>, sorted_values: &[f32]| {
+        init_density_storage(values, num_particles);
+        let values = try_cast_slice_mut::<R, f32>(values).expect("real type is f32");
+        for (value, &slot) in values.iter_mut().zip(&grid_buffers.particle_slots) {
+            *value = sorted_values[slot as usize];
+        }
+    };
+    unsort_values(particle_densities, sorted_densities);
+    if let Some(weighted_neighbor_counts) = weighted_neighbor_counts {
+        unsort_values(weighted_neighbor_counts, sorted_weighted_neighbor_counts);
+    }
+
+    true
 }
+
+/// The vectorized part of [`compute_particle_densities_simd`], all particle data is sorted by cell
+struct ComputeDensities<'a> {
+    cells_per_dim: [usize; 3],
+    /// Start of the particles of each cell (and the end of the last cell)
+    cell_start: &'a [usize],
+    positions: &'a [Vector3<f32>],
+    is_selected: &'a [bool],
+    compact_support_radius: f32,
+    particle_rest_mass: f32,
+    candidates: &'a mut CandidateBuffer,
+    densities: &'a mut [f32],
+    weighted_neighbor_counts: Option<&'a mut [f32]>,
+}
+
+impl SimdOperation for ComputeDensities<'_> {
+    #[inline(always)]
+    unsafe fn run<V: SimdF32x8>(mut self) {
+        let kernel = CubicSplineKernelFusedF32::new(self.compact_support_radius);
+        let [nx, ny, nz] = self.cells_per_dim;
+        let flat_cell = |i: usize, j: usize, k: usize| (i * ny + j) * nz + k;
+        let adjacent = |i: usize, n: usize| i.saturating_sub(1)..=(i + 1).min(n - 1);
+
+        for i in 0..nx {
+            for j in 0..ny {
+                // Most rows of cells are empty in domains with only a few particles
+                if self.cell_start[flat_cell(i, j, 0)] == self.cell_start[flat_cell(i, j, nz)] {
+                    continue;
+                }
+                for k in 0..nz {
+                    let cell = flat_cell(i, j, k);
+                    let particles = self.cell_start[cell]..self.cell_start[cell + 1];
+
+                    // Bounding box of the selected particles in this cell
+                    let mut bounds = None;
+                    for p in particles.clone().filter(|&p| self.is_selected[p]) {
+                        let x = &self.positions[p];
+                        let [min, max] = bounds.unwrap_or([*x; 2]);
+                        bounds = Some([min.inf(x), max.sup(x)]);
+                    }
+                    let Some(bounds) = bounds else {
+                        continue;
+                    };
+
+                    // Cells k-1, k, k+1 of a column are contiguous in the sorted storage
+                    let mut ranges = [(0, 0); 9];
+                    let mut num_ranges = 0;
+                    let k_range = adjacent(k, nz);
+                    for i in adjacent(i, nx) {
+                        for j in adjacent(j, ny) {
+                            ranges[num_ranges] = (
+                                self.cell_start[flat_cell(i, j, *k_range.start())],
+                                self.cell_start[flat_cell(i, j, *k_range.end()) + 1],
+                            );
+                            num_ranges += 1;
+                        }
+                    }
+
+                    // SAFETY: The instruction set extensions are supported (guaranteed by the caller)
+                    unsafe {
+                        self.candidates.gather::<V, false>(
+                            self.positions,
+                            &[],
+                            &ranges[..num_ranges],
+                            bounds,
+                            self.compact_support_radius,
+                        );
+                        if self.weighted_neighbor_counts.is_some() {
+                            self.evaluate_particles::<V, true>(particles, &kernel);
+                        } else {
+                            self.evaluate_particles::<V, false>(particles, &kernel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ComputeDensities<'_> {
+    /// Computes the values of the selected particles in the range from the collected candidates
+    ///
+    /// # Safety
+    /// The CPU has to support the instruction set extensions of the vector type.
+    #[inline(always)]
+    unsafe fn evaluate_particles<V: SimdF32x8, const NEIGHBOR_COUNTS: bool>(
+        &mut self,
+        particles: Range<usize>,
+        kernel: &CubicSplineKernelFusedF32,
+    ) {
+        let (c_outer, c_inner) = kernel.coefficients(self.particle_rest_mass);
+        let squared_support = self.compact_support_radius * self.compact_support_radius;
+
+        // SAFETY: The instruction set extensions are supported (guaranteed by the caller), the vectors of
+        // the candidate buffer are only accessed up to their number
+        unsafe {
+            let support_kernel = SupportKernel::<V>::new(kernel);
+            let squared_support_inv = V::splat(squared_support.recip());
+            let one = V::splat(1.0);
+            let zero = V::splat(0.0);
+
+            for p in particles {
+                if !self.is_selected[p] {
+                    continue;
+                }
+                let x = &self.positions[p];
+                let x = [V::splat(x.x), V::splat(x.y), V::splat(x.z)];
+
+                let mut sum_outer = zero;
+                let mut sum_inner = zero;
+                let mut neighbor_count = zero;
+                for i in 0..self.candidates.num_vectors() {
+                    let d = self.candidates.squared_distances(i, x);
+                    let (v, u) = support_kernel.terms(d);
+                    sum_outer = v.mul(v).mul_add(v, sum_outer);
+                    sum_inner = u.mul(u).mul_add(u, sum_inner);
+                    if NEIGHBOR_COUNTS {
+                        let weight = d.neg_mul_add(squared_support_inv, one).max_zero();
+                        neighbor_count = neighbor_count.add(weight);
+                    }
+                }
+
+                self.densities[p] = c_outer * sum_outer.sum() - c_inner * sum_inner.sum();
+                if NEIGHBOR_COUNTS && let Some(counts) = &mut self.weighted_neighbor_counts {
+                    // The particle itself is also a candidate (with a weight of exactly one)
+                    counts[p] = neighbor_count.sum() - 1.0;
+                }
+            }
+        }
+    }
+}
+
+// --- Density maps ---
 
 /// A sparse density map
 ///
@@ -936,4 +1184,164 @@ pub fn sparse_density_map_to_hex_mesh<I: Index, R: Real>(
         "density".to_string(),
         values,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neighborhood_search::neighborhood_search_naive;
+    use crate::utils::{TestRng, hash_f32_values, simd_support_for_tests};
+
+    const SUPPORT_RADIUS: f32 = 0.13;
+    const REST_MASS: f32 = 0.7;
+
+    /// Random particles in a unit cube with varying distance and some duplicates, shifted by the offset
+    fn test_particles(n: usize, offset: Vector3<f32>) -> Vec<Vector3<f32>> {
+        let mut rng = TestRng::new(4321);
+        let mut particles: Vec<_> = (0..n)
+            .map(|_| {
+                let x = rng.next_f32();
+                offset + Vector3::new(x * x, rng.next_f32(), rng.next_f32())
+            })
+            .collect();
+        for i in 0..n / 50 {
+            particles.push(particles[i * 7]);
+        }
+        particles
+    }
+
+    /// Computes the densities and weighted neighbor counts with SIMD
+    fn compute_with_simd(
+        particles: &[Vector3<f32>],
+        neighbor_counts: bool,
+        filter: impl Fn(usize) -> bool,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut domain = Aabb3d::par_from_points(particles);
+        domain.grow_uniformly(0.5 * SUPPORT_RADIUS);
+        let (mut densities, mut counts) = (Vec::new(), Vec::new());
+        let computed = compute_particle_densities_simd::<i64, f32>(
+            &domain,
+            particles,
+            SUPPORT_RADIUS,
+            REST_MASS,
+            &mut DenseGridBuffers::default(),
+            &mut SimdDensityBuffers::default(),
+            &mut densities,
+            neighbor_counts.then_some(&mut counts),
+            filter,
+        );
+        assert!(computed);
+        (densities, counts)
+    }
+
+    #[test]
+    fn test_simd_densities_match_neighborhood_lists() {
+        if simd_support_for_tests("test_simd_densities_match_neighborhood_lists").is_none() {
+            return;
+        }
+        for (n, offset) in [
+            (1, Vector3::zeros()),
+            (30, Vector3::zeros()),
+            (3000, Vector3::new(-0.5, -0.4, -0.3)),
+            (3000, Vector3::new(20.0, -10.0, 5.0)),
+        ] {
+            let particles = test_particles(n, offset);
+            let filter = |i: usize| i % 5 != 1;
+            let (densities, counts) = compute_with_simd(&particles, true, filter);
+            assert_eq!(densities.len(), particles.len());
+            assert_eq!(counts.len(), particles.len());
+
+            // Reference in double precision
+            let particles_f64: Vec<Vector3<f64>> = particles.iter().map(|p| p.cast()).collect();
+            let (h, mass) = (SUPPORT_RADIUS as f64, REST_MASS as f64);
+            let mut neighbors = Vec::new();
+            neighborhood_search_naive(&particles_f64, h, &mut neighbors);
+            let mut expected_densities = Vec::new();
+            sequential_compute_particle_densities_filtered::<i64, f64, _>(
+                &particles_f64,
+                neighbors.as_slice(),
+                h,
+                mass,
+                &mut expected_densities,
+                filter,
+            );
+            let mut expected_counts = Vec::new();
+            compute_weighted_neighbor_counts(
+                &particles_f64,
+                &neighbors,
+                h,
+                false,
+                &mut expected_counts,
+            );
+
+            for i in 0..particles.len() {
+                if !filter(i) {
+                    continue;
+                }
+                let (density, expected) = (densities[i] as f64, expected_densities[i]);
+                assert!(
+                    (density - expected).abs() <= 2e-6 * expected,
+                    "density {density} differs from {expected}"
+                );
+                let (count, expected) = (counts[i] as f64, expected_counts[i]);
+                assert!(
+                    (count - expected).abs() <= 2e-6 * (1.0 + expected),
+                    "weighted neighbor count {count} differs from {expected}"
+                );
+            }
+
+            // The densities do not depend on whether the weighted neighbor counts are computed
+            let (same_densities, no_counts) = compute_with_simd(&particles, false, filter);
+            assert_eq!(same_densities, densities);
+            assert!(no_counts.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_simd_densities_unsupported() {
+        let particles = vec![Vector3::zeros(); 10];
+        let compute = |half_extent: f64| {
+            compute_particle_densities_simd::<i64, f64>(
+                &Aabb3d::new(Vector3::repeat(-half_extent), Vector3::repeat(half_extent)),
+                &particles,
+                0.1,
+                1.0,
+                &mut DenseGridBuffers::default(),
+                &mut SimdDensityBuffers::default(),
+                &mut Vec::new(),
+                None,
+                |_| true,
+            )
+        };
+        assert!(!compute(1.0), "there is no implementation for f64");
+
+        // Too many cells for the dense cell grid
+        let particles = vec![Vector3::zeros(); 10];
+        assert!(!compute_particle_densities_simd::<i64, f32>(
+            &Aabb3d::new(Vector3::repeat(-100.0), Vector3::repeat(100.0)),
+            &particles,
+            0.1,
+            1.0,
+            &mut DenseGridBuffers::default(),
+            &mut SimdDensityBuffers::default(),
+            &mut Vec::new(),
+            None,
+            |_| true,
+        ));
+    }
+
+    #[test]
+    fn test_simd_densities_identical_across_architectures() {
+        if simd_support_for_tests("test_simd_densities_identical_across_architectures").is_none() {
+            return;
+        }
+        let particles = test_particles(3000, Vector3::new(-0.5, 3.0, 0.1));
+        let (densities, counts) = compute_with_simd(&particles, true, |i| i % 5 != 1);
+        // Computed with NEON on aarch64 (Apple M5 Pro) and checked with AVX2 on x86_64 (AMD Ryzen 9 5950X)
+        assert_eq!(
+            (hash_f32_values(&densities), hash_f32_values(&counts)),
+            (12020638885739208137, 3323739933663610238),
+            "the SIMD densities differ from the values computed on other architectures"
+        );
+    }
 }

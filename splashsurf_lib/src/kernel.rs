@@ -215,7 +215,7 @@ impl CubicSplineKernelSimdParams {
 #[cfg(test)]
 const SIMD_KERNEL_TEST_SUPPORT_RADII: [f32; 5] = [0.025, 0.044, 0.1, 1.0, 3.7];
 
-/// Branch-free form of the cubic spline kernel for `f32` with fused multiply-adds, used by the NEON and AVX2 level-set evaluations
+/// Branch-free form of the cubic spline kernel for `f32` with fused multiply-adds, used by the NEON and AVX2 evaluations of the level set and of other SPH sums (see [`simd_sums`](crate::simd_sums))
 ///
 /// The kernel is written as `W(r) = 2 sigma max(1 - q, 0)^3 - 8 sigma max(1/2 - q, 0)^3` with `q = r / h`,
 /// which is the cubic spline kernel of [`CubicSplineKernel`] (up to rounding). Its contribution to a sum
@@ -232,9 +232,12 @@ const SIMD_KERNEL_TEST_SUPPORT_RADII: [f32; 5] = [0.025, 0.044, 0.1, 1.0, 3.7];
 ///    be omitted for rows of grid points that are at least this far from a particle.
 ///
 /// [`Self::accumulate`] is the scalar version with exactly the same operations and rounding as the vectorized
-/// evaluation, so that sparse and dense subdomains compute bit-identical level-set values on their common
-/// boundary.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+/// level-set evaluation (see [`simd_level_set`](crate::simd_level_set)), for the grid points that do not fill a
+/// full vector at the end of the grid. The SPH sums combine the same terms in a different order.
+#[cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CubicSplineKernelFusedF32 {
     /// Inverse of the compact support radius `h`, rounded up such that `v` is zero beyond the support
@@ -245,7 +248,10 @@ pub(crate) struct CubicSplineKernelFusedF32 {
     outer_min_squared_distance: f32,
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+#[cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")),
+    allow(dead_code)
+)]
 impl CubicSplineKernelFusedF32 {
     /// Computes the constants of the kernel with the given compact support radius
     ///

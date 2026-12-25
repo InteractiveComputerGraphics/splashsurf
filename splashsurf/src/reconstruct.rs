@@ -13,6 +13,7 @@ use splashsurf_lib::mesh::{
     OwnedMeshAttribute, TriMesh3d, VertexVertexConnectivity,
 };
 use splashsurf_lib::nalgebra::{Unit, Vector3};
+use splashsurf_lib::postprocessing::LaplacianSmoother;
 use splashsurf_lib::sph_interpolation::SphInterpolator;
 use splashsurf_lib::uniform_grid::UniformCartesianCubeGrid3d;
 use splashsurf_lib::{Aabb3d, Index, Real, SurfaceReconstruction, limits, profile};
@@ -1119,12 +1120,20 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         let interpolator_required = smoothing_weights_required
             || (postprocessing.compute_normals && postprocessing.sph_normals)
             || attributes_to_interpolate.is_some();
+        // The smoothing weights are interpolated to the current vertices, everything else after the smoothing
+        let vertices_are_smoothed = postprocessing
+            .mesh_smoothing_iters
+            .is_some_and(|iters| iters > 0);
+        let only_smoothing_weights = !(postprocessing.compute_normals
+            && postprocessing.sph_normals)
+            && attributes_to_interpolate.is_none();
         let interpolator = if interpolator_required {
             Some(sph_interpolator(
                 particle_positions,
                 &reconstruction,
                 &params,
-                mesh_with_data.vertices().len(),
+                mesh_with_data.vertices(),
+                only_smoothing_weights || !vertices_are_smoothed,
             )?)
         } else {
             None
@@ -1137,6 +1146,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
         if vertex_connectivity.is_none() && vertex_connectivity_required {
             vertex_connectivity = Some(mesh_with_data.mesh.vertex_vertex_connectivity());
         }
+        let smoother = vertex_connectivity.as_ref().map(LaplacianSmoother::new);
 
         // Compute smoothing weights if requested
         let smoothing_weights = smoothing_weights_required.then(|| {
@@ -1158,15 +1168,15 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             let smoothing_weights = smoothing_weights
                 .unwrap_or_else(|| vec![R::one(); mesh_with_data.vertices().len()]);
 
-            splashsurf_lib::postprocessing::par_laplacian_smoothing_inplace(
-                mesh_with_data.mesh.to_mut(),
-                vertex_connectivity
-                    .as_ref()
-                    .expect("vertex connectivity is required"),
-                mesh_smoothing_iters,
-                R::one(),
-                &smoothing_weights,
-            );
+            smoother
+                .as_ref()
+                .expect("vertex connectivity is required")
+                .smooth_vertices(
+                    &mut mesh_with_data.mesh.to_mut().vertices,
+                    mesh_smoothing_iters,
+                    R::one(),
+                    &smoothing_weights,
+                );
         }
 
         // Add normals to mesh if requested
@@ -1174,7 +1184,7 @@ pub fn reconstruction_pipeline<'a, I: Index, R: Real>(
             add_normals(
                 &mut mesh_with_data,
                 interpolator.as_ref(),
-                vertex_connectivity.as_ref(),
+                smoother.as_ref(),
                 postprocessing,
             );
         }
@@ -1320,18 +1330,21 @@ fn cleanup_and_decimate_mesh<I: Index, R: Real>(
 }
 
 /// Builds the SPH interpolator from the particles inside the reconstruction domain
+///
+/// If `only_for_vertices` is set, it can only be used for the interpolation to exactly the given vertices.
 fn sph_interpolator<I: Index, R: Real>(
     particle_positions: &[Vector3<R>],
     reconstruction: &SurfaceReconstruction<I, R>,
     params: &splashsurf_lib::Parameters<R>,
-    num_vertices: usize,
+    vertices: &[Vector3<R>],
+    only_for_vertices: bool,
 ) -> Result<SphInterpolator<R>, anyhow::Error> {
     profile!("initialize interpolator");
     info!("Post-processing: Initializing interpolator...");
 
     info!(
         "Constructing global acceleration structure for SPH interpolation to {} vertices...",
-        num_vertices
+        vertices.len()
     );
 
     // TODO: Re-use filtered particles from reconstruction?
@@ -1354,12 +1367,23 @@ fn sph_interpolator<I: Index, R: Real>(
         "There has to be one density value per particle"
     );
 
-    Ok(SphInterpolator::new(
-        &filtered_particle_positions,
-        particle_densities,
-        particle_rest_mass,
-        params.compact_support_radius,
-    ))
+    let interpolator = if only_for_vertices {
+        SphInterpolator::new_for_points(
+            &filtered_particle_positions,
+            particle_densities,
+            particle_rest_mass,
+            params.compact_support_radius,
+            vertices,
+        )
+    } else {
+        SphInterpolator::new(
+            &filtered_particle_positions,
+            particle_densities,
+            particle_rest_mass,
+            params.compact_support_radius,
+        )
+    };
+    Ok(interpolator.with_simd(params.enable_simd))
 }
 
 /// Computes the smoothing weights of the mesh vertices from the weighted neighbor counts of the particles, adds them as attributes if requested
@@ -1425,7 +1449,7 @@ fn smoothing_weights<I: Index, R: Real>(
 fn add_normals<R: Real>(
     mesh_with_data: &mut PostprocessingMesh<'_, R>,
     interpolator: Option<&SphInterpolator<R>>,
-    vertex_connectivity: Option<&VertexVertexConnectivity>,
+    smoother: Option<&LaplacianSmoother<'_>>,
     postprocessing: &ReconstructionPostprocessingParameters,
 ) {
     profile!("compute normals");
@@ -1455,11 +1479,9 @@ fn add_normals<R: Real>(
         // Only keep a copy of the raw normals if they are written out
         let raw_normals = postprocessing.output_raw_normals.then(|| normals.clone());
         let mut smoothed_normals = normals;
-        splashsurf_lib::postprocessing::par_laplacian_smoothing_normals_inplace(
-            &mut smoothed_normals,
-            vertex_connectivity.expect("vertex connectivity is required"),
-            smoothing_iters,
-        );
+        smoother
+            .expect("vertex connectivity is required")
+            .smooth_normals(&mut smoothed_normals, smoothing_iters);
 
         mesh_with_data
             .point_attributes

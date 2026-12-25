@@ -10,7 +10,6 @@ use crate::utils::{
 use crate::{Real, profile};
 use nalgebra::{Scalar, Vector3};
 use rayon::prelude::*;
-use std::ops::{Index, IndexMut};
 use thiserror::Error as ThisError;
 
 impl<R: Real> TriMesh3dExt<R> for HalfEdgeTriMesh<R> {
@@ -246,6 +245,11 @@ impl VertexHalfEdgeMap {
         self.slots[v].len = 0;
     }
 
+    /// Returns the capacity of the slot of the given vertex
+    fn capacity(&self, v: usize) -> usize {
+        self.slots[v].cap as usize
+    }
+
     /// Exchanges the slots (and the lists) of two vertices
     fn swap_slots(&mut self, a: usize, b: usize) {
         self.slots.swap(a, b);
@@ -358,7 +362,11 @@ impl<R: Real> HalfEdgeTriMesh<R> {
             from < self.vertex_half_edge_map.len(),
             "vertex must be part of the mesh"
         );
-        self.find_half_edge(from, to)
+        self.vertex_half_edge_map
+            .get(from)
+            .iter()
+            .map(|&he_i| self.half_edge_at(he_i as usize))
+            .find(|he| he.to == to)
     }
 
     /// Returns whether the given half-edge or its opposite half-edge is a boundary edge
@@ -434,7 +442,60 @@ impl<R: Real> HalfEdgeTriMesh<R> {
 
     /// Checks if the collapse of the given half-edge is topologically legal
     pub fn is_collapse_ok(&self, half_edge: HalfEdge) -> Result<(), IllegalHalfEdgeCollapse> {
-        self.check_collapse(half_edge)
+        // Based on PMP library:
+        // https://github.com/pmp-library/pmp-library/blob/86099e4e274c310d23e8c46c4829f881242814d3/src/pmp/SurfaceMesh.cpp#L755
+
+        let v0v1 = half_edge;
+        let v1v0 = self.opposite(v0v1);
+
+        let v0 = v1v0.to; // From vertex
+        let v1 = v0v1.to; // To vertex
+
+        // Checks if edges to opposite vertex of half-edge are boundary edges and returns opposite vertex
+        let check_opposite_vertex =
+            |he: HalfEdge| -> Result<Option<usize>, IllegalHalfEdgeCollapse> {
+                if !he.is_boundary() {
+                    let h1 = self.next(he);
+                    let h2 = self.next(h1);
+
+                    if self.opposite(h1).is_boundary() && self.opposite(h2).is_boundary() {
+                        return Err(IllegalHalfEdgeCollapse::BoundaryCollapse);
+                    }
+
+                    // Return the opposite vertex
+                    Ok(Some(h1.to))
+                } else {
+                    Ok(None)
+                }
+            };
+
+        // Notation:
+        //   v_pos -> vertex opposite to the half-edge to collapse (v0v1)
+        //   v_neg -> vertex opposite to the opposite half-edge to collapse (v1v0)
+        let v_pos = check_opposite_vertex(v0v1)?;
+        let v_neg = check_opposite_vertex(v1v0)?;
+
+        if v_pos.is_none() || v_neg.is_none() {
+            return Err(IllegalHalfEdgeCollapse::FacelessEdge);
+        }
+
+        // Test intersection of the one-rings of v0 and v1: a vertex `vv` of the one-ring of v0 is
+        // connected to v1 if it is part of the one-ring of v1 (each half-edge has an opposite half-edge)
+        let one_ring_v1 = self.vertex_half_edge_map.get(v1);
+        for &he in self.vertex_half_edge_map.get(v0) {
+            let vv = self.half_edges[he as usize].to as usize;
+            if vv != v1
+                && Some(vv) != v_pos
+                && Some(vv) != v_neg
+                && one_ring_v1
+                    .iter()
+                    .any(|&he_v1| self.half_edges[he_v1 as usize].to as usize == vv)
+            {
+                return Err(IllegalHalfEdgeCollapse::IntersectionOfOneRing);
+            }
+        }
+
+        Ok(())
     }
 
     /// Collapses the given half-edge if the collapse is topologically legal
@@ -442,14 +503,234 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         &mut self,
         half_edge: HalfEdge,
     ) -> Result<(), IllegalHalfEdgeCollapse> {
-        self.check_collapse(half_edge)?;
-        self.collapse(half_edge);
+        self.is_collapse_ok(half_edge)?;
+        self.half_edge_collapse(half_edge);
         Ok(())
     }
 
     /// Collapses the given half-edge (without checking if the collapse is legal): the start vertex of the half-edge is merged into its target vertex
     pub fn half_edge_collapse(&mut self, half_edge: HalfEdge) {
-        self.collapse(half_edge);
+        let he = half_edge;
+        let he_o = self.opposite(he);
+
+        let v_from = he_o.to;
+        let v_to = he.to;
+
+        // TODO: Support collapse of boundary edges
+
+        let he_n = self
+            .try_next(he)
+            .expect("encountered boundary (missing opposite vertex)");
+        let he_nn = self.next(he_n);
+
+        let he_on = self
+            .try_next(he_o)
+            .expect("encountered boundary (missing opposite vertex)");
+        let he_onn = self.next(he_on);
+
+        // Vertices opposite to the edge to collapse
+        let v_pos = he_n.to;
+        let v_neg = he_on.to;
+
+        // Mark faces and vertex for removal
+        {
+            if let Some(f) = he.face {
+                self.removed_triangles.insert(f);
+            }
+            if let Some(f) = he_o.face {
+                self.removed_triangles.insert(f);
+            }
+            self.removed_vertices.insert(v_from);
+        }
+
+        // Collect half-edges to delete (inside collapsed triangles)
+        self.removed_half_edges.insert(he.idx);
+        self.removed_half_edges.insert(he_n.idx);
+        self.removed_half_edges.insert(he_nn.idx);
+        self.removed_half_edges.insert(he_o.idx);
+        self.removed_half_edges.insert(he_on.idx);
+        self.removed_half_edges.insert(he_onn.idx);
+
+        // Handle case of two opposite but coincident faces
+        if v_pos == v_neg {
+            // Faces were already marked for removal above
+            // Half-edges were already marked for removal above
+
+            // Mark other vertices of triangles for removal
+            self.removed_vertices.insert(v_to);
+            self.removed_vertices.insert(v_pos);
+            // Clear all connectivity of removed vertices
+            self.vertex_half_edge_map.clear(v_from);
+            self.vertex_half_edge_map.clear(v_to);
+            self.vertex_half_edge_map.clear(v_pos);
+
+            return;
+        }
+
+        // Update the faces referencing the removed vertex
+        self.replace_vertex_in_incident_triangles(v_from, v_to);
+
+        // Update the half-edges around the collapsed triangles (they become opposites)
+        // Note: the casts below are lossless as all indices originate from the compact representation
+        {
+            let he_no = self.opposite(he_n);
+            let he_nno = self.opposite(he_nn);
+
+            self.half_edges[he_no.idx].opposite = he_nno.idx as u32;
+            self.half_edges[he_nno.idx].opposite = he_no.idx as u32;
+
+            let he_ono = self.opposite(he_on);
+            let he_onno = self.opposite(he_onn);
+
+            self.half_edges[he_ono.idx].opposite = he_onno.idx as u32;
+            self.half_edges[he_onno.idx].opposite = he_ono.idx as u32;
+        }
+
+        // New connectivity of the target vertex: its half-edges without the collapsed half-edges,
+        // followed by the half-edges of the collapsed vertex (without the collapsed half-edges)
+        let mut conn_to = std::mem::take(&mut self.collapse_buffer);
+        conn_to.clear();
+        let (he_idx, he_n_idx, he_o_idx, he_on_idx) = (
+            he.idx as u32,
+            he_n.idx as u32,
+            he_o.idx as u32,
+            he_on.idx as u32,
+        );
+        conn_to.extend(
+            self.vertex_half_edge_map
+                .get(v_to)
+                .iter()
+                .copied()
+                .filter(|&he_i| he_i != he_n_idx && he_i != he_o_idx),
+        );
+        conn_to.extend(
+            self.vertex_half_edge_map
+                .get(v_from)
+                .iter()
+                .copied()
+                .filter(|&he_i| he_i != he_idx && he_i != he_on_idx),
+        );
+        // Update the targets of half-edges pointing to collapsed vertex
+        for &he_i in &conn_to {
+            let opp_idx = self.half_edges[he_i as usize].opposite as usize;
+            if self.half_edges[opp_idx].to as usize == v_from {
+                self.half_edges[opp_idx].to = v_to as u32;
+            }
+        }
+        // Store the new connectivity of the target vertex, if it does not fit into its slot but into the
+        // slot of the collapsed vertex, the two vertices exchange their slots
+        if conn_to.len() > self.vertex_half_edge_map.capacity(v_to)
+            && conn_to.len() <= self.vertex_half_edge_map.capacity(v_from)
+        {
+            self.vertex_half_edge_map.swap_slots(v_to, v_from);
+        }
+        self.vertex_half_edge_map.set(v_to, &conn_to);
+        self.collapse_buffer = conn_to;
+        // Clear all connectivity of the collapsed vertex
+        self.vertex_half_edge_map.clear(v_from);
+
+        // Remove collapsed half-edges from connectivity of vertices opposite to collapsed edge
+        let (he_nn_idx, he_onn_idx) = (he_nn.idx as u32, he_onn.idx as u32);
+        self.vertex_half_edge_map
+            .retain(v_pos, |he_i| he_i != he_nn_idx);
+        self.vertex_half_edge_map
+            .retain(v_neg, |he_i| he_i != he_onn_idx);
+    }
+
+    /// Replaces a vertex in all triangles incident to it
+    fn replace_vertex_in_incident_triangles(&mut self, v_from: usize, v_to: usize) {
+        for &he_i in self.vertex_half_edge_map.get(v_from) {
+            let face = self.half_edges[he_i as usize].face;
+            if face != NO_INDEX {
+                for v in &mut self.triangles[face as usize] {
+                    if *v == v_from {
+                        *v = v_to;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rebuilds the half-edges from the current `vertices` and `triangles`, returns `false` if the mesh is not manifold
+    ///
+    /// Unlike the conversion from a [`TriMesh3d`], this reuses the memory of the mesh and also handles open meshes
+    /// without falling back to a slower construction. It is intended for many small meshes, e.g. the parts of a
+    /// larger mesh. Edges with only one triangle get a boundary half-edge. If two triangles share a directed
+    /// edge, the mesh is not manifold and its half-edges must not be used.
+    #[must_use]
+    pub(crate) fn rebuild_half_edges(&mut self) -> bool {
+        let num_vertices = self.vertices.len();
+        self.removed_vertices.clear();
+        self.removed_triangles.clear();
+        self.removed_half_edges.clear();
+        self.removed_vertices.ensure_len(num_vertices);
+        self.removed_triangles.ensure_len(self.triangles.len());
+
+        // Slots for one outgoing half-edge per incident triangle and an additional boundary half-edge
+        let map = &mut self.vertex_half_edge_map;
+        map.slots.clear();
+        map.slots.resize(num_vertices, Slot::default());
+        for &v in self.triangles.iter().flatten() {
+            map.slots[v].cap += 1;
+        }
+        let mut start = 0;
+        for slot in &mut map.slots {
+            slot.cap += 1;
+            slot.start = start;
+            start += slot.cap as usize;
+        }
+        map.data.clear();
+        map.data.resize(start, 0);
+
+        // The half-edges of triangle `t` are `3 * t..3 * t + 3`
+        self.half_edges.clear();
+        for (t, tri) in self.triangles.iter().enumerate() {
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                map.push(tri[i], packed_index(3 * t + i));
+                self.half_edges.push(PackedHalfEdge {
+                    to: packed_index(tri[j]),
+                    face: packed_index(t),
+                    next: packed_index(3 * t + j),
+                    opposite: NO_INDEX,
+                });
+            }
+        }
+
+        // Connect opposite half-edges
+        for he in 0..3 * self.triangles.len() {
+            if self.half_edges[he].opposite != NO_INDEX {
+                continue;
+            }
+            let from = packed_index(self.triangles[he / 3][he % 3]);
+            let to = self.half_edges[he].to as usize;
+            let opposite = map
+                .get(to)
+                .iter()
+                .copied()
+                .find(|&o| self.half_edges[o as usize].to == from);
+            let opposite = if let Some(opposite) = opposite {
+                if self.half_edges[opposite as usize].opposite != NO_INDEX {
+                    // Already connected to another half-edge between the same vertices
+                    return false;
+                }
+                opposite
+            } else {
+                let boundary = packed_index(self.half_edges.len());
+                self.half_edges.push(PackedHalfEdge {
+                    to: from,
+                    face: NO_INDEX,
+                    next: NO_INDEX,
+                    opposite: NO_INDEX,
+                });
+                map.push(to, boundary);
+                boundary
+            };
+            self.half_edges[he].opposite = opposite;
+            self.half_edges[opposite as usize].opposite = packed_index(he);
+        }
+        self.removed_half_edges.ensure_len(self.half_edges.len());
+        true
     }
 
     /// Computes the largest angle in radians by which a face normals rotates of triangles affect by the given half edge collapse, assumes that the given half edge is valid
@@ -572,704 +853,6 @@ impl<R: Real> HalfEdgeTriMesh<R> {
         });
 
         VertexVertexConnectivity::from_offsets_and_neighbors(offsets, neighbors)
-    }
-}
-
-/// Element access of a half-edge mesh required by half-edge collapses
-///
-/// The half-edge collapse is implemented once (as default methods of this trait) for the mesh itself
-/// ([`HalfEdgeTriMesh`]) and for views of a mesh that is modified concurrently in disjoint regions
-/// ([`BlockCollapseView`]). A collapse of a half-edge between the vertices `v0` and `v1` only accesses
-/// elements "owned" by the vertices of the closed one-rings of `v0` and `v1`: the vertices themselves,
-/// their lists of outgoing half-edges, the outgoing half-edges (owned by their start vertex) and the
-/// triangles incident to them.
-pub(crate) trait CollapseAccess<R: Real> {
-    /// Returns the half-edge with the given index in its compact representation
-    fn packed_half_edge(&self, idx: usize) -> PackedHalfEdge;
-    /// Sets the target vertex of a half-edge
-    fn set_half_edge_to(&mut self, idx: usize, to: u32);
-    /// Sets the opposite half-edge of a half-edge
-    fn set_half_edge_opposite(&mut self, idx: usize, opposite: u32);
-    /// Returns the outgoing half-edges of a vertex
-    fn outgoing(&self, v: usize) -> &[u32];
-    /// Returns the capacity of the slot of the outgoing half-edges of a vertex
-    fn outgoing_capacity(&self, v: usize) -> usize;
-    /// Exchanges the slots (and the lists) of the outgoing half-edges of two vertices
-    fn swap_outgoing_slots(&mut self, a: usize, b: usize);
-    /// Replaces the list of outgoing half-edges of a vertex (moves it to a new slot if necessary)
-    fn set_outgoing(&mut self, v: usize, list: &[u32]);
-    /// Removes all outgoing half-edges of a vertex that do not satisfy the predicate (keeps the order)
-    fn retain_outgoing(&mut self, v: usize, keep: impl FnMut(u32) -> bool);
-    /// Removes all outgoing half-edges of a vertex
-    fn clear_outgoing(&mut self, v: usize);
-    /// Returns a mutable reference to the vertex indices of a triangle
-    fn triangle_mut(&mut self, f: usize) -> &mut [usize; 3];
-    /// Returns whether a vertex was removed
-    fn is_removed_vertex(&self, v: usize) -> bool;
-    /// Marks a vertex as removed
-    fn remove_vertex(&mut self, v: usize);
-    /// Marks a triangle as removed
-    fn remove_triangle(&mut self, f: usize);
-    /// Marks a half-edge as removed
-    fn remove_half_edge(&mut self, idx: usize);
-    /// Takes the reusable buffer for the half-edge collapse
-    fn take_collapse_buffer(&mut self) -> Vec<u32>;
-    /// Returns the reusable buffer for the half-edge collapse
-    fn put_collapse_buffer(&mut self, buffer: Vec<u32>);
-    /// Returns the position of a vertex
-    fn vertex(&self, v: usize) -> Vector3<R>;
-    /// Sets the position of a vertex
-    fn set_vertex(&mut self, v: usize, position: Vector3<R>);
-
-    /// Replaces the vertex `v_from` by `v_to` in all triangles incident to `v_from`
-    fn replace_vertex_in_incident_triangles(&mut self, v_from: usize, v_to: usize);
-
-    /// Returns whether the given vertex is valid (i.e. not marked as removed)
-    #[inline(always)]
-    fn is_valid_vertex_(&self, v: usize) -> bool {
-        !self.is_removed_vertex(v)
-    }
-
-    /// Iterator over the one-ring vertex neighbors of the given vertex
-    #[inline(always)]
-    fn one_ring(&self, v: usize) -> impl Iterator<Item = usize> + '_ {
-        self.outgoing(v)
-            .iter()
-            .map(|&he| self.packed_half_edge(he as usize).to as usize)
-    }
-
-    /// Returns the half-edge with the given index
-    #[inline(always)]
-    fn half_edge_at_(&self, idx: usize) -> HalfEdge {
-        self.packed_half_edge(idx).unpack(idx)
-    }
-
-    /// Returns the opposite half-edge of the given half-edge
-    #[inline(always)]
-    fn opposite_(&self, half_edge: HalfEdge) -> HalfEdge {
-        self.half_edge_at_(half_edge.opposite)
-    }
-
-    /// Returns the next half-edge in the loop of the given half-edge, panics if there is none
-    #[inline(always)]
-    fn next_(&self, half_edge: HalfEdge) -> HalfEdge {
-        let next = half_edge
-            .next
-            .expect("half edge must have a next reference");
-        self.half_edge_at_(next)
-    }
-
-    /// Returns the next half-edge in the loop of the given half-edge if it exists
-    #[inline(always)]
-    fn try_next_(&self, half_edge: HalfEdge) -> Option<HalfEdge> {
-        half_edge.next.map(|n| self.half_edge_at_(n))
-    }
-
-    /// Returns the half-edge between the "from" and "to" vertex if it exists in the mesh
-    fn find_half_edge(&self, from: usize, to: usize) -> Option<HalfEdge> {
-        for &he_idx in self.outgoing(from) {
-            let he = self.packed_half_edge(he_idx as usize);
-            if he.to as usize == to {
-                return Some(he.unpack(he_idx as usize));
-            }
-        }
-        None
-    }
-
-    /// Checks if the collapse of the given half-edge is topologically legal
-    fn check_collapse(&self, half_edge: HalfEdge) -> Result<(), IllegalHalfEdgeCollapse> {
-        // Based on PMP library:
-        // https://github.com/pmp-library/pmp-library/blob/86099e4e274c310d23e8c46c4829f881242814d3/src/pmp/SurfaceMesh.cpp#L755
-
-        let v0v1 = half_edge;
-        let v1v0 = self.opposite_(v0v1);
-
-        let v0 = v1v0.to; // From vertex
-        let v1 = v0v1.to; // To vertex
-
-        // Checks if edges to opposite vertex of half-edge are boundary edges and returns opposite vertex
-        let check_opposite_vertex =
-            |he: HalfEdge| -> Result<Option<usize>, IllegalHalfEdgeCollapse> {
-                if !he.is_boundary() {
-                    let h1 = self.next_(he);
-                    let h2 = self.next_(h1);
-
-                    if self.opposite_(h1).is_boundary() && self.opposite_(h2).is_boundary() {
-                        return Err(IllegalHalfEdgeCollapse::BoundaryCollapse);
-                    }
-
-                    // Return the opposite vertex
-                    Ok(Some(h1.to))
-                } else {
-                    Ok(None)
-                }
-            };
-
-        // Notation:
-        //   v_pos -> vertex opposite to the half-edge to collapse (v0v1)
-        //   v_neg -> vertex opposite to the opposite half-edge to collapse (v1v0)
-        let v_pos = check_opposite_vertex(v0v1)?;
-        let v_neg = check_opposite_vertex(v1v0)?;
-
-        if v_pos.is_none() || v_neg.is_none() {
-            return Err(IllegalHalfEdgeCollapse::FacelessEdge);
-        }
-
-        // Test intersection of the one-rings of v0 and v1: a vertex `vv` of the one-ring of v0 is
-        // connected to v1 if it is part of the one-ring of v1 (each half-edge has an opposite half-edge)
-        let one_ring_v1 = self.outgoing(v1);
-        for &he in self.outgoing(v0) {
-            let vv = self.packed_half_edge(he as usize).to as usize;
-            if vv != v1
-                && Some(vv) != v_pos
-                && Some(vv) != v_neg
-                && one_ring_v1
-                    .iter()
-                    .any(|&he_v1| self.packed_half_edge(he_v1 as usize).to as usize == vv)
-            {
-                return Err(IllegalHalfEdgeCollapse::IntersectionOfOneRing);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Collapses the given half-edge (without checking if the collapse is legal)
-    fn collapse(&mut self, half_edge: HalfEdge) {
-        let he = half_edge;
-        let he_o = self.opposite_(he);
-
-        let v_from = he_o.to;
-        let v_to = he.to;
-
-        // TODO: Support collapse of boundary edges
-
-        let he_n = self
-            .try_next_(he)
-            .expect("encountered boundary (missing opposite vertex)");
-        let he_nn = self.next_(he_n);
-
-        let he_on = self
-            .try_next_(he_o)
-            .expect("encountered boundary (missing opposite vertex)");
-        let he_onn = self.next_(he_on);
-
-        // Vertices opposite to the edge to collapse
-        let v_pos = he_n.to;
-        let v_neg = he_on.to;
-
-        // Mark faces and vertex for removal
-        {
-            if let Some(f) = he.face {
-                self.remove_triangle(f);
-            }
-            if let Some(f) = he_o.face {
-                self.remove_triangle(f);
-            }
-            self.remove_vertex(v_from);
-        }
-
-        // Collect half-edges to delete (inside collapsed triangles)
-        self.remove_half_edge(he.idx);
-        self.remove_half_edge(he_n.idx);
-        self.remove_half_edge(he_nn.idx);
-        self.remove_half_edge(he_o.idx);
-        self.remove_half_edge(he_on.idx);
-        self.remove_half_edge(he_onn.idx);
-
-        // Handle case of two opposite but coincident faces
-        if v_pos == v_neg {
-            // Faces were already marked for removal above
-            // Half-edges were already marked for removal above
-
-            // Mark other vertices of triangles for removal
-            self.remove_vertex(v_to);
-            self.remove_vertex(v_pos);
-            // Clear all connectivity of removed vertices
-            self.clear_outgoing(v_from);
-            self.clear_outgoing(v_to);
-            self.clear_outgoing(v_pos);
-
-            return;
-        }
-
-        // Update the faces referencing the removed vertex
-        self.replace_vertex_in_incident_triangles(v_from, v_to);
-
-        // Update the half-edges around the collapsed triangles (they become opposites)
-        // Note: the casts below are lossless as all indices originate from the compact representation
-        {
-            let he_no = self.opposite_(he_n);
-            let he_nno = self.opposite_(he_nn);
-
-            self.set_half_edge_opposite(he_no.idx, he_nno.idx as u32);
-            self.set_half_edge_opposite(he_nno.idx, he_no.idx as u32);
-
-            let he_ono = self.opposite_(he_on);
-            let he_onno = self.opposite_(he_onn);
-
-            self.set_half_edge_opposite(he_ono.idx, he_onno.idx as u32);
-            self.set_half_edge_opposite(he_onno.idx, he_ono.idx as u32);
-        }
-
-        // New connectivity of the target vertex: its half-edges without the collapsed half-edges,
-        // followed by the half-edges of the collapsed vertex (without the collapsed half-edges)
-        let mut conn_to = self.take_collapse_buffer();
-        conn_to.clear();
-        let (he_idx, he_n_idx, he_o_idx, he_on_idx) = (
-            he.idx as u32,
-            he_n.idx as u32,
-            he_o.idx as u32,
-            he_on.idx as u32,
-        );
-        conn_to.extend(
-            self.outgoing(v_to)
-                .iter()
-                .copied()
-                .filter(|&he_i| he_i != he_n_idx && he_i != he_o_idx),
-        );
-        conn_to.extend(
-            self.outgoing(v_from)
-                .iter()
-                .copied()
-                .filter(|&he_i| he_i != he_idx && he_i != he_on_idx),
-        );
-        // Update the targets of half-edges pointing to collapsed vertex
-        for &he_i in &conn_to {
-            let opp_idx = self.packed_half_edge(he_i as usize).opposite as usize;
-            if self.packed_half_edge(opp_idx).to as usize == v_from {
-                self.set_half_edge_to(opp_idx, v_to as u32);
-            }
-        }
-        // Store the new connectivity of the target vertex, if it does not fit into its slot but into the
-        // slot of the collapsed vertex, the two vertices exchange their slots
-        if conn_to.len() > self.outgoing_capacity(v_to)
-            && conn_to.len() <= self.outgoing_capacity(v_from)
-        {
-            self.swap_outgoing_slots(v_to, v_from);
-        }
-        self.set_outgoing(v_to, &conn_to);
-        self.put_collapse_buffer(conn_to);
-        // Clear all connectivity of the collapsed vertex
-        self.clear_outgoing(v_from);
-
-        // Remove collapsed half-edges from connectivity of vertices opposite to collapsed edge
-        let (he_nn_idx, he_onn_idx) = (he_nn.idx as u32, he_onn.idx as u32);
-        self.retain_outgoing(v_pos, |he_i| he_i != he_nn_idx);
-        self.retain_outgoing(v_neg, |he_i| he_i != he_onn_idx);
-    }
-}
-
-impl<R: Real> CollapseAccess<R> for HalfEdgeTriMesh<R> {
-    #[inline(always)]
-    fn packed_half_edge(&self, idx: usize) -> PackedHalfEdge {
-        self.half_edges[idx]
-    }
-    #[inline(always)]
-    fn set_half_edge_to(&mut self, idx: usize, to: u32) {
-        self.half_edges[idx].to = to;
-    }
-    #[inline(always)]
-    fn set_half_edge_opposite(&mut self, idx: usize, opposite: u32) {
-        self.half_edges[idx].opposite = opposite;
-    }
-    #[inline(always)]
-    fn outgoing(&self, v: usize) -> &[u32] {
-        self.vertex_half_edge_map.get(v)
-    }
-    #[inline(always)]
-    fn outgoing_capacity(&self, v: usize) -> usize {
-        self.vertex_half_edge_map.slots[v].cap as usize
-    }
-    #[inline(always)]
-    fn swap_outgoing_slots(&mut self, a: usize, b: usize) {
-        self.vertex_half_edge_map.swap_slots(a, b);
-    }
-    #[inline(always)]
-    fn set_outgoing(&mut self, v: usize, list: &[u32]) {
-        self.vertex_half_edge_map.set(v, list);
-    }
-    #[inline(always)]
-    fn retain_outgoing(&mut self, v: usize, keep: impl FnMut(u32) -> bool) {
-        self.vertex_half_edge_map.retain(v, keep);
-    }
-    #[inline(always)]
-    fn clear_outgoing(&mut self, v: usize) {
-        self.vertex_half_edge_map.clear(v);
-    }
-    #[inline(always)]
-    fn triangle_mut(&mut self, f: usize) -> &mut [usize; 3] {
-        &mut self.triangles[f]
-    }
-    #[inline(always)]
-    fn is_removed_vertex(&self, v: usize) -> bool {
-        self.removed_vertices.contains(&v)
-    }
-    #[inline(always)]
-    fn remove_vertex(&mut self, v: usize) {
-        self.removed_vertices.insert(v);
-    }
-    #[inline(always)]
-    fn remove_triangle(&mut self, f: usize) {
-        self.removed_triangles.insert(f);
-    }
-    #[inline(always)]
-    fn remove_half_edge(&mut self, idx: usize) {
-        self.removed_half_edges.insert(idx);
-    }
-    #[inline(always)]
-    fn take_collapse_buffer(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.collapse_buffer)
-    }
-    #[inline(always)]
-    fn put_collapse_buffer(&mut self, buffer: Vec<u32>) {
-        self.collapse_buffer = buffer;
-    }
-    #[inline(always)]
-    fn vertex(&self, v: usize) -> Vector3<R> {
-        self.vertices[v]
-    }
-    #[inline(always)]
-    fn set_vertex(&mut self, v: usize, position: Vector3<R>) {
-        self.vertices[v] = position;
-    }
-    #[inline(always)]
-    fn replace_vertex_in_incident_triangles(&mut self, v_from: usize, v_to: usize) {
-        for &he_idx in self.vertex_half_edge_map.get(v_from) {
-            if let Some(f) = self.half_edges[he_idx as usize]
-                .unpack(he_idx as usize)
-                .face
-            {
-                self.triangles[f].iter_mut().for_each(|i| {
-                    if *i == v_from {
-                        *i = v_to;
-                    }
-                })
-            }
-        }
-    }
-}
-
-/// Flag of [`Slot::start`] marking slots in the local storage of a [`BlockCollapseView`]
-const LOCAL_SLOT_FLAG: usize = 1 << (usize::BITS - 1);
-
-/// Shared mutable access to all elements of a [`HalfEdgeTriMesh`] for concurrent collapses in disjoint regions
-struct SharedCollapseState<'a, R: Real> {
-    vertices: UnsafeSlice<'a, Vector3<R>>,
-    triangles: UnsafeSlice<'a, [usize; 3]>,
-    half_edges: UnsafeSlice<'a, PackedHalfEdge>,
-    slots: UnsafeSlice<'a, Slot>,
-    data: UnsafeSlice<'a, u32>,
-    removed_vertices: UnsafeSlice<'a, bool>,
-    removed_triangles: UnsafeSlice<'a, bool>,
-    removed_half_edges: UnsafeSlice<'a, bool>,
-}
-
-/// View of a [`HalfEdgeTriMesh`] for collapses in one region of the mesh, while other threads perform collapses in other regions
-///
-/// The view gives unsynchronized access to all elements of the mesh. Its user has to ensure that the
-/// collapses performed through different views running at the same time only access elements
-/// "owned" by disjoint sets of vertices (see [`CollapseAccess`]). Lists of outgoing half-edges that
-/// outgrow their slots are moved to a storage local to the view, which is appended to the flat
-/// storage of the mesh after all views are finished.
-pub(crate) struct BlockCollapseView<'s, 'a, R: Real> {
-    shared: &'s SharedCollapseState<'a, R>,
-    /// Storage of the slots that were created by this view
-    local: Vec<u32>,
-    /// Vertices whose slots may point to the local storage
-    local_slot_vertices: Vec<u32>,
-    collapse_buffer: Vec<u32>,
-}
-
-impl<R: Real> BlockCollapseView<'_, '_, R> {
-    #[inline(always)]
-    fn slot(&self, v: usize) -> Slot {
-        assert!(v < self.shared.slots.len());
-        // SAFETY: in bounds, the caller of `parallel_collapses` ensures that the vertex is only accessed by this view
-        unsafe { *self.shared.slots.get_unchecked(v) }
-    }
-
-    #[inline(always)]
-    fn slot_mut(&mut self, v: usize) -> &mut Slot {
-        assert!(v < self.shared.slots.len());
-        // SAFETY: as above, `&mut self` ensures that this view holds no other reference to the slot
-        unsafe { self.shared.slots.get_mut_unchecked(v) }
-    }
-
-    #[inline(always)]
-    fn list_mut(&mut self, slot: Slot) -> &mut [u32] {
-        if slot.start & LOCAL_SLOT_FLAG != 0 {
-            let start = slot.start & !LOCAL_SLOT_FLAG;
-            &mut self.local[start..start + slot.len as usize]
-        } else {
-            assert!(
-                slot.len <= slot.cap && slot.start + slot.cap as usize <= self.shared.data.len()
-            );
-            // SAFETY: in bounds, the slots of different vertices do not overlap and the vertex is only accessed by this view
-            unsafe {
-                self.shared
-                    .data
-                    .slice_mut_unchecked(slot.start, slot.len as usize)
-            }
-        }
-    }
-}
-
-impl<R: Real> CollapseAccess<R> for BlockCollapseView<'_, '_, R> {
-    // Note: all accesses are bounds checked, the safety argument for the shared access to the elements
-    // is the disjointness of the regions processed by concurrent views (see `parallel_collapses`)
-
-    #[inline(always)]
-    fn packed_half_edge(&self, idx: usize) -> PackedHalfEdge {
-        assert!(idx < self.shared.half_edges.len());
-        unsafe { *self.shared.half_edges.get_unchecked(idx) }
-    }
-    #[inline(always)]
-    fn set_half_edge_to(&mut self, idx: usize, to: u32) {
-        assert!(idx < self.shared.half_edges.len());
-        unsafe { self.shared.half_edges.get_mut_unchecked(idx).to = to }
-    }
-    #[inline(always)]
-    fn set_half_edge_opposite(&mut self, idx: usize, opposite: u32) {
-        assert!(idx < self.shared.half_edges.len());
-        unsafe { self.shared.half_edges.get_mut_unchecked(idx).opposite = opposite }
-    }
-    #[inline(always)]
-    fn outgoing(&self, v: usize) -> &[u32] {
-        let slot = self.slot(v);
-        if slot.start & LOCAL_SLOT_FLAG != 0 {
-            let start = slot.start & !LOCAL_SLOT_FLAG;
-            &self.local[start..start + slot.len as usize]
-        } else {
-            assert!(
-                slot.len <= slot.cap && slot.start + slot.cap as usize <= self.shared.data.len()
-            );
-            // SAFETY: as in `list_mut`
-            unsafe {
-                self.shared
-                    .data
-                    .slice_unchecked(slot.start, slot.len as usize)
-            }
-        }
-    }
-    #[inline(always)]
-    fn outgoing_capacity(&self, v: usize) -> usize {
-        self.slot(v).cap as usize
-    }
-    #[inline(always)]
-    fn swap_outgoing_slots(&mut self, a: usize, b: usize) {
-        let (slot_a, slot_b) = (self.slot(a), self.slot(b));
-        *self.slot_mut(a) = slot_b;
-        *self.slot_mut(b) = slot_a;
-        if (slot_a.start | slot_b.start) & LOCAL_SLOT_FLAG != 0 {
-            self.local_slot_vertices.push(a as u32);
-            self.local_slot_vertices.push(b as u32);
-        }
-    }
-    #[inline(always)]
-    fn set_outgoing(&mut self, v: usize, list: &[u32]) {
-        let slot = self.slot(v);
-        if list.len() > slot.cap as usize {
-            // Move the list to a new slot in the local storage
-            let start = self.local.len();
-            self.local.extend_from_slice(list);
-            *self.slot_mut(v) = Slot {
-                start: start | LOCAL_SLOT_FLAG,
-                len: list.len() as u32,
-                cap: packed_index(list.len()),
-            };
-            self.local_slot_vertices.push(v as u32);
-        } else {
-            let slot = Slot {
-                len: list.len() as u32,
-                ..slot
-            };
-            self.list_mut(slot).copy_from_slice(list);
-            self.slot_mut(v).len = slot.len;
-        }
-    }
-    #[inline(always)]
-    fn retain_outgoing(&mut self, v: usize, mut keep: impl FnMut(u32) -> bool) {
-        let slot = self.slot(v);
-        let list = self.list_mut(slot);
-        let mut n = 0;
-        for i in 0..list.len() {
-            if keep(list[i]) {
-                list[n] = list[i];
-                n += 1;
-            }
-        }
-        self.slot_mut(v).len = n as u32;
-    }
-    #[inline(always)]
-    fn clear_outgoing(&mut self, v: usize) {
-        self.slot_mut(v).len = 0;
-    }
-    #[inline(always)]
-    fn triangle_mut(&mut self, f: usize) -> &mut [usize; 3] {
-        assert!(f < self.shared.triangles.len());
-        unsafe { self.shared.triangles.get_mut_unchecked(f) }
-    }
-    #[inline(always)]
-    fn is_removed_vertex(&self, v: usize) -> bool {
-        assert!(v < self.shared.removed_vertices.len());
-        unsafe { *self.shared.removed_vertices.get_unchecked(v) }
-    }
-    #[inline(always)]
-    fn remove_vertex(&mut self, v: usize) {
-        assert!(v < self.shared.removed_vertices.len());
-        unsafe { *self.shared.removed_vertices.get_mut_unchecked(v) = true }
-    }
-    #[inline(always)]
-    fn remove_triangle(&mut self, f: usize) {
-        assert!(f < self.shared.removed_triangles.len());
-        unsafe { *self.shared.removed_triangles.get_mut_unchecked(f) = true }
-    }
-    #[inline(always)]
-    fn remove_half_edge(&mut self, idx: usize) {
-        assert!(idx < self.shared.removed_half_edges.len());
-        unsafe { *self.shared.removed_half_edges.get_mut_unchecked(idx) = true }
-    }
-    #[inline(always)]
-    fn take_collapse_buffer(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.collapse_buffer)
-    }
-    #[inline(always)]
-    fn put_collapse_buffer(&mut self, buffer: Vec<u32>) {
-        self.collapse_buffer = buffer;
-    }
-    #[inline(always)]
-    fn vertex(&self, v: usize) -> Vector3<R> {
-        assert!(v < self.shared.vertices.len());
-        unsafe { *self.shared.vertices.get_unchecked(v) }
-    }
-    #[inline(always)]
-    fn set_vertex(&mut self, v: usize, position: Vector3<R>) {
-        assert!(v < self.shared.vertices.len());
-        unsafe { *self.shared.vertices.get_mut_unchecked(v) = position }
-    }
-    #[inline(always)]
-    fn replace_vertex_in_incident_triangles(&mut self, v_from: usize, v_to: usize) {
-        for i in 0..self.outgoing(v_from).len() {
-            let he_idx = self.outgoing(v_from)[i];
-            if let Some(f) = self.half_edge_at_(he_idx as usize).face {
-                self.triangle_mut(f).iter_mut().for_each(|i| {
-                    if *i == v_from {
-                        *i = v_to;
-                    }
-                })
-            }
-        }
-    }
-}
-
-/// Additional per vertex data of a mesh for concurrent collapses in disjoint regions (see [`BlockCollapseView`])
-///
-/// The data of a vertex is owned by the vertex: it may only be accessed by the view of the region that
-/// owns the vertex. All accesses are bounds checked.
-pub(crate) struct BlockVertexData<'s, 'a, D> {
-    data: &'s UnsafeSlice<'a, D>,
-}
-
-impl<D> Index<usize> for BlockVertexData<'_, '_, D> {
-    type Output = D;
-    #[inline(always)]
-    fn index(&self, v: usize) -> &D {
-        assert!(v < self.data.len());
-        // SAFETY: in bounds, the caller of `parallel_collapses` ensures that the vertex is only accessed by this view
-        unsafe { self.data.get_unchecked(v) }
-    }
-}
-
-impl<D> IndexMut<usize> for BlockVertexData<'_, '_, D> {
-    #[inline(always)]
-    fn index_mut(&mut self, v: usize) -> &mut D {
-        assert!(v < self.data.len());
-        // SAFETY: as above, `&mut self` ensures that this view holds no other reference to the data
-        unsafe { self.data.get_mut_unchecked(v) }
-    }
-}
-
-impl<R: Real> HalfEdgeTriMesh<R> {
-    /// Performs collapses concurrently in disjoint regions of the mesh, returns the results of all regions (in the given order)
-    ///
-    /// For every region, `f` is called with a [`BlockCollapseView`] of the mesh and a view of the
-    /// additional per vertex data `vertex_data`, possibly at the same time as for other regions. The
-    /// function may read and modify the mesh and the per vertex data through the views. The result is
-    /// deterministic if `f` is deterministic and if each call only accesses elements of the mesh and per
-    /// vertex data that are owned by vertices of a vertex set that is disjoint to the vertex sets of all
-    /// other calls. A half-edge is owned by its start vertex and a triangle by its vertices.
-    ///
-    /// # Safety
-    /// Accessing elements of the mesh or per vertex data that are owned by vertices of another region is a
-    /// data race and therefore undefined behavior. The collapse methods of [`CollapseAccess`] access the
-    /// elements owned by the closed one-rings of the two vertices of the collapsed half-edge.
-    ///
-    /// # Panics
-    /// Panics if the length of `vertex_data` is not the number of vertices of the mesh.
-    pub(crate) unsafe fn parallel_collapses<T: Send, B: Sync, D: Send + Sync>(
-        &mut self,
-        vertex_data: &mut [D],
-        regions: &[B],
-        f: impl Fn(&B, &mut BlockCollapseView<R>, &mut BlockVertexData<D>) -> T + Sync,
-    ) -> Vec<T> {
-        assert_eq!(
-            vertex_data.len(),
-            self.vertices.len(),
-            "there has to be one per vertex data entry per vertex"
-        );
-        let vertex_data = UnsafeSlice::new(vertex_data);
-
-        self.removed_vertices.ensure_len(self.vertices.len());
-        self.removed_triangles.ensure_len(self.triangles.len());
-        self.removed_half_edges.ensure_len(self.half_edges.len());
-
-        let results: Vec<(T, Vec<u32>, Vec<u32>)> = {
-            let shared = SharedCollapseState {
-                vertices: UnsafeSlice::new(&mut self.vertices),
-                triangles: UnsafeSlice::new(&mut self.triangles),
-                half_edges: UnsafeSlice::new(&mut self.half_edges),
-                slots: UnsafeSlice::new(&mut self.vertex_half_edge_map.slots),
-                data: UnsafeSlice::new(&mut self.vertex_half_edge_map.data),
-                removed_vertices: UnsafeSlice::new(&mut self.removed_vertices.flags),
-                removed_triangles: UnsafeSlice::new(&mut self.removed_triangles.flags),
-                removed_half_edges: UnsafeSlice::new(&mut self.removed_half_edges.flags),
-            };
-
-            regions
-                .par_iter()
-                .map(|region| {
-                    let mut view = BlockCollapseView {
-                        shared: &shared,
-                        local: Vec::new(),
-                        local_slot_vertices: Vec::new(),
-                        collapse_buffer: Vec::new(),
-                    };
-                    let mut vertex_data = BlockVertexData { data: &vertex_data };
-                    let result = f(region, &mut view, &mut vertex_data);
-                    (result, view.local, view.local_slot_vertices)
-                })
-                .collect()
-        };
-
-        // Append the local storages of the views to the flat storage and update their slots
-        let map = &mut self.vertex_half_edge_map;
-        results
-            .into_iter()
-            .map(|(result, local, local_slot_vertices)| {
-                if !local.is_empty() {
-                    let offset = map.data.len();
-                    map.data.extend_from_slice(&local);
-                    for v in local_slot_vertices {
-                        let slot = &mut map.slots[v as usize];
-                        if slot.start & LOCAL_SLOT_FLAG != 0 {
-                            slot.start = offset + (slot.start & !LOCAL_SLOT_FLAG);
-                        }
-                    }
-                }
-                result
-            })
-            .collect()
     }
 }
 
@@ -1764,4 +1347,40 @@ fn test_half_edge_mesh() {
     b.par_iter_mut().for_each(|l| l.sort_unstable());
 
     assert_eq!(a, b);
+}
+
+/// The half-edges built in place have the same connectivity as those of the conversion, also for open meshes
+#[test]
+fn test_rebuild_half_edges() {
+    let closed = vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]];
+    let open = vec![[0, 1, 2], [0, 2, 3], [0, 3, 1]];
+    let mut rebuilt = HalfEdgeTriMesh::<f64>::default();
+    for triangles in [closed.clone(), open, closed] {
+        let mesh = TriMesh3d {
+            vertices: vec![Vector3::zeros(); 4],
+            triangles,
+        };
+        let expected = HalfEdgeTriMesh::from(mesh.clone());
+        rebuilt.vertices.clone_from(&mesh.vertices);
+        rebuilt.triangles.clone_from(&mesh.triangles);
+        assert!(rebuilt.rebuild_half_edges());
+        assert_eq!(rebuilt.num_half_edges(), expected.num_half_edges());
+        for he in rebuilt.half_edges() {
+            let from = rebuilt.opposite(he).to;
+            assert_eq!(rebuilt.opposite(rebuilt.opposite(he)), he);
+            assert_eq!(rebuilt.half_edge(from, he.to), Some(he));
+            let expected_he = expected.half_edge(from, he.to).unwrap();
+            assert_eq!(he.face, expected_he.face);
+            assert_eq!(
+                rebuilt.try_next(he).map(|next| next.to),
+                expected.try_next(expected_he).map(|next| next.to)
+            );
+        }
+    }
+
+    // Two triangles with the same directed edge
+    rebuilt.triangles = vec![[0, 1, 2], [0, 1, 3]];
+    assert!(!rebuilt.rebuild_half_edges());
+    rebuilt.triangles.push([1, 0, 2]);
+    assert!(!rebuilt.rebuild_half_edges());
 }

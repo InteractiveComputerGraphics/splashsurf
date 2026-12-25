@@ -11,7 +11,6 @@ use std::time::Duration;
 if subdomain_particles.len() > 6800 {
     println!("{}", subdomain_particles.len());
     let arguments = GridLoopInput {
-        levelset_grid: levelset_grid.clone(),
         subdomain_particles: subdomain_particles.clone(),
         subdomain_particle_densities: subdomain_particle_densities.clone(),
         subdomain_mc_grid: mc_grid.clone(),
@@ -37,7 +36,6 @@ if subdomain_particles.len() > 6800 {
 /// Input data of the level-set evaluation of a subdomain, serialized from a reconstruction (see above)
 #[derive(Clone, Serialize, Deserialize)]
 pub struct GridLoopInput<I: Scalar, R: Scalar> {
-    pub levelset_grid: Vec<R>,
     pub subdomain_particles: Vec<Vector3<R>>,
     pub subdomain_particle_densities: Vec<R>,
     pub subdomain_mc_grid: UniformCartesianCubeGrid3d<I, R>,
@@ -50,6 +48,11 @@ pub struct GridLoopInput<I: Scalar, R: Scalar> {
 }
 
 impl GridLoopInput<i64, f32> {
+    /// Sets all values of the level-set grid to zero
+    fn reset(&self, levelset_grid: &mut dense_subdomains::LevelSetGrid<f32>) {
+        levelset_grid.reset(self.subdomain_mc_grid.points_per_dim().map(|n| n as usize));
+    }
+
     /// Returns the parameters of the level-set evaluation referencing this input
     fn parameters(&self) -> dense_subdomains::DensityGridLoopParameters<'_, i64, f32> {
         dense_subdomains::DensityGridLoopParameters {
@@ -75,9 +78,10 @@ pub fn grid_loop_no_simd(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(20));
 
     group.bench_function("grid_loop_no_simd", |b| {
+        let mut levelset_grid = dense_subdomains::LevelSetGrid::default();
         b.iter(|| {
             let kernel = CubicSplineKernel::new(input.compact_support_radius);
-            let mut levelset_grid = input.levelset_grid.clone();
+            input.reset(&mut levelset_grid);
             dense_subdomains::density_grid_loop_scalar(
                 &mut levelset_grid,
                 &input.subdomain_particles,
@@ -91,121 +95,12 @@ pub fn grid_loop_no_simd(c: &mut Criterion) {
     group.finish();
 }
 
-#[allow(unreachable_code)]
-#[allow(unused_variables)]
-pub fn grid_loop_neon(c: &mut Criterion) {
-    #[cfg(not(target_feature = "neon"))]
-    {
-        println!("Skipping NEON benchmark because the target does not support NEON.");
-        return;
-    }
-
-    let input: GridLoopInput<i64, f32> = serde_json::from_reader(
-        std::fs::File::open("../data/density_grid_loop_subdomain_33.json").unwrap(),
-    )
-    .unwrap();
-
-    let reference = {
-        let kernel = CubicSplineKernel::new(input.compact_support_radius);
-        let mut levelset_grid = input.levelset_grid.clone();
-        dense_subdomains::density_grid_loop_scalar(
-            &mut levelset_grid,
-            &input.subdomain_particles,
-            &input.subdomain_particle_densities,
-            &input.parameters(),
-            &kernel,
-        );
-        levelset_grid
-    };
-
-    #[cfg(target_feature = "neon")]
-    {
-        // SAFETY: NEON is enabled at compile time
-        let neon_result = unsafe {
-            let kernel = CubicSplineKernel::new(input.compact_support_radius);
-            let mut levelset_grid = input.levelset_grid.clone();
-            dense_subdomains::density_grid_loop_neon(
-                &mut levelset_grid,
-                &input.subdomain_particles,
-                &input.subdomain_particle_densities,
-                &input.parameters(),
-                &kernel,
-            );
-            levelset_grid
-        };
-
-        let eps = f32::EPSILON * 10.0;
-        println!("{:?}", input.subdomain_mc_grid);
-        for (i, (a, b)) in neon_result.iter().zip(reference.iter()).enumerate() {
-            let diff = (a - b).abs();
-            if diff >= eps {
-                let ijk = input.subdomain_mc_grid.try_unflatten_point_index(i as i64);
-                println!(
-                    "Mismatch at index {}: neon = {}, reference = {}, diff = {}, ijk = {:?}",
-                    i, a, b, diff, ijk
-                );
-            }
-        }
-
-        println!("reference head: {:?}", &reference[0..10]);
-        println!("neon head     : {:?}", &reference[0..10]);
-
-        println!(
-            "reference tail: {:?}",
-            &neon_result[neon_result.len() - 10..]
-        );
-        println!(
-            "neon tail     : {:?}",
-            &neon_result[neon_result.len() - 10..]
-        );
-
-        assert!(
-            neon_result
-                .iter()
-                .zip(reference.iter())
-                .all(|(a, b)| (a - b).abs() < eps)
-        );
-    }
-
-    let mut group = c.benchmark_group("grid_loop");
-    group.sample_size(600);
-    group.warm_up_time(Duration::from_secs(3));
-    group.measurement_time(Duration::from_secs(20));
-
-    // SAFETY: NEON is enabled at compile time
-    #[cfg(target_feature = "neon")]
-    unsafe {
-        group.bench_function("grid_loop_neon", |b| {
-            b.iter(|| {
-                let kernel = CubicSplineKernel::new(input.compact_support_radius);
-                let mut levelset_grid = input.levelset_grid.clone();
-                dense_subdomains::density_grid_loop_neon(
-                    &mut levelset_grid,
-                    &input.subdomain_particles,
-                    &input.subdomain_particle_densities,
-                    &input.parameters(),
-                    &kernel,
-                );
-            })
-        });
-    }
-
-    group.finish();
-}
-
-#[allow(unreachable_code)]
-#[allow(unused_variables)]
-pub fn grid_loop_avx2(c: &mut Criterion) {
-    // Detect at runtime so that the benchmark also runs for builds without `-C target-cpu=native`
+pub fn grid_loop_simd(c: &mut Criterion) {
+    // The dispatch falls back to the scalar evaluation without support for one of the instruction sets
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
     {
-        println!("Skipping AVX2 benchmark because the CPU does not support AVX2 and FMA.");
-        return;
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        println!("Skipping AVX2 benchmark because the target is not x86.");
+        println!("Skipping SIMD benchmark because the CPU does not support AVX2 and FMA.");
         return;
     }
 
@@ -213,44 +108,30 @@ pub fn grid_loop_avx2(c: &mut Criterion) {
         std::fs::File::open("../data/density_grid_loop_subdomain_33.json").unwrap(),
     )
     .unwrap();
+    let kernel = CubicSplineKernel::new(input.compact_support_radius);
 
-    let reference = {
-        let kernel = CubicSplineKernel::new(input.compact_support_radius);
-        let mut levelset_grid = input.levelset_grid.clone();
-        dense_subdomains::density_grid_loop_scalar(
-            &mut levelset_grid,
-            &input.subdomain_particles,
-            &input.subdomain_particle_densities,
-            &input.parameters(),
-            &kernel,
-        );
-        levelset_grid
-    };
-
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        // SAFETY: AVX2 and FMA support was checked at the beginning of the function
-        let avx_result = unsafe {
-            let kernel = CubicSplineKernel::new(input.compact_support_radius);
-            let mut levelset_grid = input.levelset_grid.clone();
-            dense_subdomains::density_grid_loop_avx(
-                &mut levelset_grid,
-                &input.subdomain_particles,
-                &input.subdomain_particle_densities,
-                &input.parameters(),
-                &kernel,
-            );
-            levelset_grid
-        };
-
-        println!("{:?}", &reference[0..10]);
-        println!("{:?}", &avx_result[0..10]);
-
+    let mut reference = dense_subdomains::LevelSetGrid::default();
+    input.reset(&mut reference);
+    dense_subdomains::density_grid_loop_scalar(
+        &mut reference,
+        &input.subdomain_particles,
+        &input.subdomain_particle_densities,
+        &input.parameters(),
+        &kernel,
+    );
+    let mut result = dense_subdomains::LevelSetGrid::default();
+    input.reset(&mut result);
+    dense_subdomains::density_grid_loop_auto(
+        &mut result,
+        &input.subdomain_particles,
+        &input.subdomain_particle_densities,
+        &input.parameters(),
+        &kernel,
+    );
+    for (i, (a, b)) in result.values().iter().zip(reference.values()).enumerate() {
         assert!(
-            avx_result
-                .iter()
-                .zip(reference.iter())
-                .all(|(a, b)| (a - b).abs() < f32::EPSILON * 100.0)
+            (a - b).abs() < f32::EPSILON * 100.0,
+            "mismatch at grid point {i}: {a} (SIMD), {b} (scalar)"
         );
     }
 
@@ -259,30 +140,22 @@ pub fn grid_loop_avx2(c: &mut Criterion) {
     group.warm_up_time(Duration::from_secs(3));
     group.measurement_time(Duration::from_secs(20));
 
-    // SAFETY: AVX2 and FMA support was checked at the beginning of the function
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    unsafe {
-        group.bench_function("grid_loop_avx2", |b| {
-            b.iter(|| {
-                let kernel = CubicSplineKernel::new(input.compact_support_radius);
-                let mut levelset_grid = input.levelset_grid.clone();
-                dense_subdomains::density_grid_loop_avx(
-                    &mut levelset_grid,
-                    &input.subdomain_particles,
-                    &input.subdomain_particle_densities,
-                    &input.parameters(),
-                    &kernel,
-                );
-            })
-        });
-    }
+    group.bench_function("grid_loop_simd", |b| {
+        let mut levelset_grid = dense_subdomains::LevelSetGrid::default();
+        b.iter(|| {
+            let kernel = CubicSplineKernel::new(input.compact_support_radius);
+            input.reset(&mut levelset_grid);
+            dense_subdomains::density_grid_loop_auto(
+                &mut levelset_grid,
+                &input.subdomain_particles,
+                &input.subdomain_particle_densities,
+                &input.parameters(),
+                &kernel,
+            );
+        })
+    });
 
     group.finish();
 }
 
-criterion_group!(
-    bench_grid_loop,
-    grid_loop_no_simd,
-    grid_loop_neon,
-    grid_loop_avx2
-);
+criterion_group!(bench_grid_loop, grid_loop_no_simd, grid_loop_simd);

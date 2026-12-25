@@ -3,6 +3,7 @@
 use log::info;
 use rayon::prelude::*;
 use std::cell::UnsafeCell;
+use std::sync::atomic::AtomicU32;
 
 /// Macro version of Option::map that allows using e.g. using the ?-operator in the map expression
 ///
@@ -20,13 +21,17 @@ macro_rules! map_option {
 }
 
 /// Wrapper for unsafe shared mutable access to a slice, disjoint access has to be ensured separately
+///
 /// Implementation based on: <https://stackoverflow.com/a/65182786/929037>
 #[derive(Copy, Clone)]
 pub(crate) struct UnsafeSlice<'a, T> {
     slice: &'a [UnsafeCell<T>],
 }
 
+// SAFETY: The wrapper allows to obtain `&mut T` (requires `T: Send`) and `&T` (requires `T: Sync`) on other threads. The
+// callers of the unsafe functions have to ensure that there are no conflicting accesses.
 unsafe impl<T: Send + Sync> Send for UnsafeSlice<'_, T> {}
+// SAFETY: See `Send`
 unsafe impl<T: Send + Sync> Sync for UnsafeSlice<'_, T> {}
 
 impl<'a, T> UnsafeSlice<'a, T> {
@@ -48,48 +53,91 @@ impl<'a, T> UnsafeSlice<'a, T> {
     }
 
     /// Returns a mutable reference to an element of the wrapped slice without doing bounds checking, simultaneous access has to be disjoint!
-    /// SAFETY: It is unsound to obtain two mutable references to the same index.
-    /// SAFETY: Calling this method with an out-of-bounds index is undefined behavior.
+    ///
+    /// # Safety
+    /// The index has to be in bounds. While the reference is alive, there must not be any other reference (mutable or
+    /// shared) to the same element, and accesses by different threads have to be synchronized.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn get_mut_unchecked(&self, i: usize) -> &mut T {
         debug_assert!(i < self.len(), "index out of bounds");
+        // SAFETY: Guaranteed by the caller
         unsafe { &mut *self.slice.get_unchecked(i).get() }
     }
 
     /// Returns a shared reference to an element of the wrapped slice without doing bounds checking
-    /// SAFETY: The element must not be modified by other threads while the reference is alive.
-    /// SAFETY: Calling this method with an out-of-bounds index is undefined behavior.
+    ///
+    /// # Safety
+    /// The index has to be in bounds. While the reference is alive, there must not be a mutable reference to the same
+    /// element, and previous writes by other threads have to be synchronized.
     pub unsafe fn get_unchecked(&self, i: usize) -> &T {
         debug_assert!(i < self.len(), "index out of bounds");
+        // SAFETY: Guaranteed by the caller
         unsafe { &*self.slice.get_unchecked(i).get() }
     }
+}
 
-    /// Returns a shared reference to a range of the wrapped slice without doing bounds checking
-    /// SAFETY: The range must not be modified by other threads while the reference is alive.
-    /// SAFETY: Calling this method with an out-of-bounds range is undefined behavior.
-    pub unsafe fn slice_unchecked(&self, start: usize, len: usize) -> &[T] {
-        debug_assert!(start + len <= self.len(), "range out of bounds");
-        // SAFETY: `UnsafeCell<T>` has the same memory layout as `T`, the caller guarantees that the
-        // range is not modified concurrently
-        unsafe {
-            let cells = self.slice.get_unchecked(start..start + len);
-            &*(cells as *const [UnsafeCell<T>] as *const [T])
-        }
-    }
+/// Returns a view of the slice that allows shared mutable access with atomic operations
+pub(crate) fn as_atomic_u32(slice: &mut [u32]) -> &[AtomicU32] {
+    const _: () = assert!(align_of::<AtomicU32>() == align_of::<u32>());
+    // SAFETY: `AtomicU32` has the same size as `u32` (guaranteed) and the same alignment (checked above), `&mut` ensures that there
+    // are no non-atomic accesses during the lifetime of the returned slice
+    unsafe { &*(slice as *mut [u32] as *const [AtomicU32]) }
+}
 
-    /// Returns a mutable reference to a range of the wrapped slice without doing bounds checking
-    /// SAFETY: The range must not be accessed by other threads while the reference is alive.
-    /// SAFETY: Calling this method with an out-of-bounds range is undefined behavior.
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn slice_mut_unchecked(&self, start: usize, len: usize) -> &mut [T] {
-        debug_assert!(start + len <= self.len(), "range out of bounds");
-        // SAFETY: as above, the caller guarantees exclusive access to the range. The pointer is
-        // obtained through `UnsafeCell::raw_get`, which permits writes through a shared reference.
-        unsafe {
-            let cells = self.slice.get_unchecked(start..start + len);
-            std::slice::from_raw_parts_mut(UnsafeCell::raw_get(cells.as_ptr()), len)
-        }
+/// Appends the items of all parts to `out`, the items of the parts are written in parallel
+///
+/// Part `i` has `offsets[i + 1] - offsets[i]` items, given by the iterator `items(i)`, which are written to
+/// `out[len + offsets[i]..len + offsets[i + 1]]` (where `len` is the length of `out` before). Unlike `par_extend`
+/// with an unindexed iterator (which collects the items of each task into temporary vectors and copies them
+/// afterwards), this writes the items directly to their final position.
+///
+/// # Panics
+/// Panics if `offsets` does not start at zero or if an iterator does not yield exactly the number of items of
+/// its part (`out` is unchanged then).
+pub(crate) fn par_extend_by_offsets<T: Send, It: Iterator<Item = T>>(
+    out: &mut Vec<T>,
+    offsets: &[usize],
+    items: impl Fn(usize) -> It + Sync,
+) {
+    assert_eq!(
+        offsets.first().copied().unwrap_or(0),
+        0,
+        "offsets have to start at zero"
+    );
+    let total = offsets.last().copied().unwrap_or(0);
+    out.reserve(total);
+    let len = out.len();
+
+    let mut chunks = Vec::with_capacity(offsets.len().saturating_sub(1));
+    let mut remaining = &mut out.spare_capacity_mut()[..total];
+    for range in offsets.windows(2) {
+        let (chunk, rest) = std::mem::take(&mut remaining).split_at_mut(range[1] - range[0]);
+        chunks.push(chunk);
+        remaining = rest;
     }
+    chunks.into_par_iter().enumerate().for_each(|(i, chunk)| {
+        let mut items = items(i);
+        let mut written = 0;
+        for (slot, item) in chunk.iter_mut().zip(items.by_ref()) {
+            slot.write(item);
+            written += 1;
+        }
+        // Required for soundness of `set_len` below: every element has to be initialized
+        assert_eq!(
+            written,
+            chunk.len(),
+            "part {i} has fewer items than expected"
+        );
+        assert!(
+            items.next().is_none(),
+            "part {i} has more items than expected"
+        );
+    });
+
+    // SAFETY: The capacity was reserved above, the chunks cover `len..len + total` (the offsets start at zero
+    // and the chunks are consecutive) and all their elements were initialized (checked above, a panic in a
+    // task propagates before this point)
+    unsafe { out.set_len(len + total) };
 }
 
 /// Returns the exclusive prefix sum of the given values
@@ -165,8 +213,10 @@ pub(crate) fn par_for_each_range_mut<T: Send>(
     offsets: &[usize],
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    /// Number of consecutive ranges that are processed by one task
-    const RANGES_PER_CHUNK: usize = 1 << 12;
+    /// Maximum number of consecutive ranges that are processed by one task
+    const MAX_RANGES_PER_CHUNK: usize = 1 << 12;
+    /// A task gets no further ranges after its ranges contain this many items
+    const TARGET_ITEMS_PER_CHUNK: usize = 1 << 16;
     let n = offsets.len().saturating_sub(1);
     let range_len = |i: usize| {
         offsets[i + 1]
@@ -175,16 +225,20 @@ pub(crate) fn par_for_each_range_mut<T: Send>(
     };
 
     // Split the data into the parts of chunks of consecutive ranges
-    let mut chunks = Vec::with_capacity(n.div_ceil(RANGES_PER_CHUNK));
+    let mut chunks = Vec::with_capacity(n.div_ceil(MAX_RANGES_PER_CHUNK));
     let mut rest = &mut data[offsets.first().copied().unwrap_or(0)..];
-    for start in (0..n).step_by(RANGES_PER_CHUNK) {
-        let end = (start + RANGES_PER_CHUNK).min(n);
+    let mut start = 0;
+    while start < n {
+        let max_end = (start + MAX_RANGES_PER_CHUNK).min(n);
+        let target = offsets[start].saturating_add(TARGET_ITEMS_PER_CHUNK);
+        let end = (start + 1) + offsets[start + 1..max_end].partition_point(|&end| end < target);
         let chunk_len = offsets[end]
             .checked_sub(offsets[start])
             .expect("offsets have to be non-decreasing");
         let (chunk, remaining) = std::mem::take(&mut rest).split_at_mut(chunk_len);
         chunks.push((start..end, chunk));
         rest = remaining;
+        start = end;
     }
 
     chunks.into_par_iter().for_each(|(indices, mut chunk)| {
@@ -422,6 +476,7 @@ impl ChunkSize {
 #[allow(dead_code)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SimdFeatures {
+    /// AVX2, FMA and POPCNT (every CPU with AVX2 supports POPCNT, it is only checked for completeness)
     Avx2Fma,
     Neon,
 }
@@ -430,7 +485,10 @@ pub(crate) enum SimdFeatures {
 pub(crate) fn detect_simd_support() -> Option<SimdFeatures> {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("popcnt")
+        {
             return Some(SimdFeatures::Avx2Fma);
         }
     }
@@ -515,6 +573,17 @@ impl TestRng {
     }
 }
 
+/// FNV-1a hash of the bits of all values, for tests that compare the results of different architectures
+#[cfg(test)]
+pub(crate) fn hash_f32_values(values: &[f32]) -> u64 {
+    values
+        .iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+        })
+}
+
 /// Environment variable that turns tests skipping their SIMD code into failures (see [`simd_support_for_tests`])
 #[cfg(test)]
 const REQUIRE_SIMD_TESTS_ENV: &str = "SPLASHSURF_REQUIRE_SIMD_TESTS";
@@ -575,5 +644,61 @@ mod tests {
             assert!(data[offsets[i]..offsets[i + 1]].iter().all(|&v| v == i));
         }
         assert!(data[offsets[10_000]..].iter().all(|&v| v == usize::MAX));
+    }
+
+    /// Few large ranges are distributed to several tasks
+    #[test]
+    fn test_par_for_each_range_mut_large_ranges() {
+        let lens = [0, 70_000, 1, 0, 65_535, 1, 200_000, 3, 0];
+        let offsets = par_offsets_from_lengths(lens.len(), |i| lens[i]);
+        let mut data = vec![usize::MAX; offsets[lens.len()]];
+        par_for_each_range_mut(&mut data[..], &offsets, |i, range| {
+            assert_eq!(range.len(), lens[i]);
+            range.fill(i);
+        });
+        for i in 0..lens.len() {
+            assert!(data[offsets[i]..offsets[i + 1]].iter().all(|&v| v == i));
+        }
+    }
+
+    /// The parts are appended in order, also to a non-empty vector and with empty parts
+    #[test]
+    fn test_par_extend_by_offsets() {
+        let parts: Vec<Vec<usize>> = vec![
+            vec![],
+            vec![1, 2, 3],
+            vec![],
+            (4..10_000).collect(),
+            vec![10_000],
+        ];
+        let offsets = std::iter::once(0)
+            .chain(parts.iter().scan(0, |offset, part| {
+                *offset += part.len();
+                Some(*offset)
+            }))
+            .collect::<Vec<_>>();
+        let mut out = vec![0];
+        par_extend_by_offsets(&mut out, &offsets, |i| parts[i].iter().copied());
+        assert_eq!(out, (0..=10_000).collect::<Vec<_>>());
+
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[], |_| std::iter::empty());
+        par_extend_by_offsets(&mut out, &[0], |_| std::iter::empty());
+        assert!(out.is_empty());
+    }
+
+    /// A part with fewer or more items than given by the offsets panics (instead of exposing uninitialized memory)
+    #[test]
+    #[should_panic(expected = "fewer items")]
+    fn test_par_extend_by_offsets_too_few_items() {
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[0, 2, 4], |i| 0..(if i == 1 { 1 } else { 2 }));
+    }
+
+    #[test]
+    #[should_panic(expected = "more items")]
+    fn test_par_extend_by_offsets_too_many_items() {
+        let mut out = Vec::<usize>::new();
+        par_extend_by_offsets(&mut out, &[0, 2], |_| 0..3);
     }
 }
