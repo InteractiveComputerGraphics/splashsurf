@@ -90,22 +90,21 @@ impl SimdOperation for EvaluateLevelSet<'_> {
         let kernel = CubicSplineKernelFusedF32::new(support_radius);
         let simd_kernel = SupportKernel::new(simd, &kernel);
 
-        // Coordinates of the grid points per axis, followed by space for one vector
-        let coordinates = [0, 1, 2].map(|axis| {
-            let mut table = CachePaddedTable::new(points_per_dim[axis] + S::f32s::LEN);
-            for (index, x) in table.as_mut_slice().iter_mut().enumerate() {
+        // Along each axis, a particle can reach the two grid points of its cell and `cube_radius` more points on both
+        // sides (see `particle_influence_aabb`)
+        let max_influence_points = 2 * cube_radius as usize + 2;
+        // Tables of values per grid point along each axis, followed by space for one vector
+        let [len_x, len_y, len_z] = points_per_dim.map(|n| n + S::f32s::LEN);
+        let len_sq = max_influence_points + S::f32s::LEN;
+        let mut tables = CachePaddedTables::new([len_x, len_y, len_z, len_sq, len_sq, len_sq]);
+        // Coordinates of all grid points of the subdomain, and squared distances between the current particle and the
+        // grid points that it can reach
+        let [xs, ys, zs, dx_sq, dy_sq, dz_sq] = tables.as_mut_slices();
+        for (axis, table) in [&mut *xs, &mut *ys, &mut *zs].into_iter().enumerate() {
+            for (index, x) in table.iter_mut().enumerate() {
                 *x = points.coordinate(axis, index);
             }
-            table
-        });
-        let [xs, ys, zs] = coordinates.each_ref().map(|table| table.as_slice());
-        // Squared distances along the axes between the current particle and the grid points
-        // (along each axis, a particle can reach the two grid points of its cell and `cube_radius` more points on both
-        // sides, see `particle_influence_aabb`)
-        let max_influence_points = 2 * cube_radius as usize + 2;
-        let [mut dx_sq, mut dy_sq, mut dz_sq] =
-            [(); 3].map(|_| CachePaddedTable::new(max_influence_points + S::f32s::LEN));
-        let [dx_sq, dy_sq, dz_sq] = [&mut dx_sq, &mut dy_sq, &mut dz_sq].map(|t| t.as_mut_slice());
+        }
 
         for (particle, density) in self.particles.iter().zip(self.particle_densities) {
             let (lower, upper) = particle_influence_aabb(particle, mc_grid, cube_radius);
@@ -346,39 +345,48 @@ fn add_contributions_to_row<S: SimdLevel, const N: usize, const INNER: bool>(
     }
 }
 
-/// Table of `f32` values that occupies whole blocks of 128 bytes (two cache lines on x86, one on Apple Silicon)
+/// Several tables of `f32` values that occupy whole blocks of 128 bytes (two cache lines on x86, one on Apple Silicon)
 ///
 /// The level-set evaluation writes and reads small per-subdomain tables in its innermost loops. As ordinary
 /// heap allocations, these tables could share cache lines with data that other threads write (false sharing),
 /// which noticeably slows down the loops of all threads depending on the state of the heap. Tables that start at a
 /// 128-byte boundary and fill whole blocks of 128 bytes have their cache lines to themselves (128 bytes also
 /// covers the adjacent-line prefetching of x86).
-struct CachePaddedTable {
+///
+/// All tables share one allocation, because separate allocations take a considerable part of the time for subdomains
+/// with only a few particles.
+struct CachePaddedTables<const N: usize> {
     blocks: Vec<CacheBlock>,
-    len: usize,
+    /// Number of values per table
+    lens: [usize; N],
 }
+
+/// Number of `f32` values in a block of 128 bytes
+const CACHE_BLOCK_LEN: usize = 32;
 
 /// One block of 128 bytes of `f32` values
 #[derive(Clone, Copy, bytemuck_derive::Pod, bytemuck_derive::Zeroable)]
 #[repr(C, align(128))]
-struct CacheBlock([f32; 32]);
+struct CacheBlock([f32; CACHE_BLOCK_LEN]);
 
-impl CachePaddedTable {
-    /// Allocates a table of `len` zeros
-    fn new(len: usize) -> Self {
+impl<const N: usize> CachePaddedTables<N> {
+    /// Allocates tables of zeros with the given numbers of values
+    fn new(lens: [usize; N]) -> Self {
+        let num_blocks = lens.iter().map(|len| len.div_ceil(CACHE_BLOCK_LEN)).sum();
         Self {
-            blocks: vec![CacheBlock([0.0; 32]); len.div_ceil(32)],
-            len,
+            blocks: vec![CacheBlock([0.0; CACHE_BLOCK_LEN]); num_blocks],
+            lens,
         }
     }
 
-    /// Returns the values of the table
-    fn as_slice(&self) -> &[f32] {
-        &bytemuck::cast_slice(&self.blocks)[..self.len]
-    }
-
-    /// Returns the values of the table
-    fn as_mut_slice(&mut self) -> &mut [f32] {
-        &mut bytemuck::cast_slice_mut(&mut self.blocks)[..self.len]
+    /// Returns the values of all tables
+    fn as_mut_slices(&mut self) -> [&mut [f32]; N] {
+        let mut remaining = self.blocks.as_mut_slice();
+        self.lens.map(|len| {
+            let blocks = remaining
+                .split_off_mut(..len.div_ceil(CACHE_BLOCK_LEN))
+                .expect("the blocks of all tables were allocated");
+            &mut bytemuck::cast_slice_mut(blocks)[..len]
+        })
     }
 }
