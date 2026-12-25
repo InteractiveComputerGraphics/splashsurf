@@ -12,11 +12,12 @@
 
 use crate::kernel::{CubicSplineKernelFusedF32, SymmetricKernel3d};
 use crate::profile;
-use crate::simd::{SimdF32x8, SimdOperation, run_simd};
+use crate::simd::{SimdFeatures, SimdLevel, SimdOperation, run_simd};
 use crate::simd_sums::{CandidateBuffer, SupportKernel};
 use crate::utils::{self, UnsafeSlice, as_atomic_u32, par_filter_map_indices};
 use crate::{Aabb3d, Real};
 use crate::{ThreadSafe, kernel};
+use fearless_simd::{f32x8, prelude::*};
 use nalgebra::{SVector, Unit, Vector3};
 use rayon::prelude::*;
 use std::mem::MaybeUninit;
@@ -103,8 +104,8 @@ impl<R: Real> SphInterpolator<R> {
 
     /// Sets whether to use SIMD instructions if supported by the CPU (enabled by default)
     ///
-    /// Currently only used for the interpolation of scalar quantities in single precision (`f32`) with AVX2 + FMA
-    /// on x86/x86_64 and with NEON on aarch64. Results with and without SIMD differ at floating point rounding level.
+    /// Currently only used for the interpolation of scalar quantities in single precision (`f32`) with AVX2 and
+    /// FMA on x86/x86_64 (requires a CPU of the x86-64-v3 level) and with NEON on aarch64. Results with and without SIMD differ at floating point rounding level.
     pub fn with_simd(mut self, enable_simd: bool) -> Self {
         self.enable_simd = enable_simd;
         self
@@ -222,8 +223,7 @@ impl<R: Real> SphInterpolator<R> {
             return false;
         };
         // The cells of the points are also numbered outside of the grid (see `PointCells`)
-        let (Some(_), Some(point_cells)) = (utils::detect_simd_support(), PointCells::new(grid))
-        else {
+        let (Some(_), Some(point_cells)) = (SimdFeatures::detect(), PointCells::new(grid)) else {
             return false;
         };
 
@@ -428,7 +428,7 @@ struct InterpolateScalar<'a> {
 
 impl SimdOperation for InterpolateScalar<'_> {
     #[inline(always)]
-    unsafe fn run<V: SimdF32x8>(self) {
+    fn run<S: SimdLevel>(self, simd: S) {
         let SimdInterpolationBuffers {
             sorted_points,
             candidates,
@@ -457,44 +457,41 @@ impl SimdOperation for InterpolateScalar<'_> {
                 bounds = [bounds[0].inf(x), bounds[1].sup(x)];
             }
 
-            // SAFETY: The instruction set extensions are supported (guaranteed by the caller), the vectors
-            // of the candidate buffer are only accessed up to their number
-            unsafe {
-                candidates.gather::<V, true>(
-                    &self.grid.positions,
-                    self.weighted_quantity,
-                    &ranges.ranges[..ranges.num_ranges],
-                    bounds,
-                    self.compact_support_radius,
-                );
+            candidates.gather::<S, true>(
+                simd,
+                &self.grid.positions,
+                self.weighted_quantity,
+                &ranges.ranges[..ranges.num_ranges],
+                bounds,
+                self.compact_support_radius,
+            );
+            let [volumes, quantities] = candidates.values();
+            let candidates = candidates.coordinates();
 
-                let support_kernel = SupportKernel::<V>::new(self.kernel);
-                let four = V::splat(4.0);
-                for &(_, i) in cell_points {
-                    let x = &self.points[i as usize];
-                    let x = [V::splat(x.x), V::splat(x.y), V::splat(x.z)];
+            let support_kernel = SupportKernel::new(simd, self.kernel);
+            for &(_, i) in cell_points {
+                let x = simd.splat_vector(&self.points[i as usize]);
 
-                    // Sums of the kernel (without the constant factor) times the volume and the weighted quantity
-                    let mut volume_sum = V::splat(0.0);
-                    let mut quantity_sum = V::splat(0.0);
-                    for j in 0..candidates.num_vectors() {
-                        let (v, u) = support_kernel.terms(candidates.squared_distances(j, x));
-                        let u_cubed = u.mul(u).mul(u);
-                        let w = u_cubed.neg_mul_add(four, v.mul(v).mul(v));
-                        let [volume, quantity] = candidates.values(j);
-                        volume_sum = w.mul_add(volume, volume_sum);
-                        quantity_sum = w.mul_add(quantity, quantity_sum);
-                    }
-
-                    let value = c_outer * quantity_sum.sum();
-                    let correction = c_outer * volume_sum.sum();
-                    // Without any neighbors (`correction == 0`) the interpolated value stays zero
-                    self.values[i as usize] = if self.first_order_correction && correction > 0.0 {
-                        value / correction
-                    } else {
-                        value
-                    };
+                // Sums of the kernel (without the constant factor) times the volume and the weighted quantity
+                let mut volume_sum = f32x8::splat(simd, 0.0);
+                let mut quantity_sum = f32x8::splat(simd, 0.0);
+                for j in 0..candidates.num_vectors() {
+                    let (v, u) = support_kernel.terms(simd, candidates.squared_distances(j, x));
+                    let w = (u * u * u).mul_add_precise(-4.0, v * v * v);
+                    let volume = f32x8::load_array_ref(simd, &volumes[j]);
+                    let quantity = f32x8::load_array_ref(simd, &quantities[j]);
+                    volume_sum = w.mul_add_precise(volume, volume_sum);
+                    quantity_sum = w.mul_add_precise(quantity, quantity_sum);
                 }
+
+                let value = c_outer * quantity_sum.reduce_sum();
+                let correction = c_outer * volume_sum.reduce_sum();
+                // Without any neighbors (`correction == 0`) the interpolated value stays zero
+                self.values[i as usize] = if self.first_order_correction && correction > 0.0 {
+                    value / correction
+                } else {
+                    value
+                };
             }
         }
     }

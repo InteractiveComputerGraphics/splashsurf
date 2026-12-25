@@ -9,17 +9,18 @@
 //!     inside of the support of the individual point. The branch-free form of the kernel (see
 //!     [`CubicSplineKernelFusedF32`]) is exactly zero outside, so no neighbor lists are needed.
 //!
-//! The computations are written for the vector type [`SimdF32x8`] and executed as a [`SimdOperation`](crate::simd::SimdOperation),
-//! so the results are bit-identical on all architectures (see [`simd`](crate::simd)).
+//! The computations use vectors with eight lanes on all architectures, so the results are bit-identical
+//! (see [`simd`](crate::simd)).
 
-// There is no implementation of the vector type for other architectures
+// There are no SIMD implementations for other architectures
 #![cfg_attr(
     not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")),
     allow(dead_code)
 )]
 
 use crate::kernel::CubicSplineKernelFusedF32;
-use crate::simd::{LANES, SimdF32, SimdF32x8};
+use crate::simd::{LANES, SimdLevel};
+use fearless_simd::{f32x8, prelude::*};
 use nalgebra::Vector3;
 
 /// Factor for the squared support radius to find particles or grid points that may be inside of the support
@@ -29,35 +30,29 @@ use nalgebra::Vector3;
 pub(crate) const SUPPORT_SQ_ENLARGEMENT: f32 = 1.0001;
 
 /// The neighbor candidates of a group of points, stored as separate arrays (reused for subsequent groups)
-///
-/// Invariant: `data` has `NUM_ARRAYS * stride` values and all `num_vectors` vectors fit into the `stride` values of an array.
 #[derive(Default)]
 pub(crate) struct CandidateBuffer {
-    /// Storage of all arrays, array `c` starts at `c * stride`: x, y and z coordinates, volumes and weighted quantities
-    data: Vec<f32>,
-    /// Allocated length of each array
-    stride: usize,
-    /// Number of vectors per array
+    /// The x, y and z coordinates
+    coordinates: [Vec<[f32; LANES]>; 3],
+    /// The two values per particle (e.g. volumes and weighted quantities)
+    values: [Vec<[f32; LANES]>; 2],
+    /// Number of vectors per array that contain candidates
     num_vectors: usize,
 }
 
-/// Number of arrays in a [`CandidateBuffer`]
-const NUM_ARRAYS: usize = 5;
-
 impl CandidateBuffer {
-    /// Collects the particles in the given ranges that might be within the support radius of any point in the bounding box `[min, max]`
+    /// Collects the particles in the given ranges that might be within the support radius of any point in the bounding
+    /// box `[min, max]`
     ///
     /// The candidates keep the order of the particles. The last vector is padded with particles at infinity,
     /// which do not contribute to any sum. The values per particle in `values` are only collected if `VALUES` is set.
     ///
-    /// # Safety
-    /// The CPU has to support the instruction set extensions of the vector type.
-    ///
     /// # Panics
     /// Panics if a range is invalid for the positions (or the values).
     #[inline(always)]
-    pub(crate) unsafe fn gather<V: SimdF32x8, const VALUES: bool>(
+    pub(crate) fn gather<S: SimdLevel, const VALUES: bool>(
         &mut self,
+        simd: S,
         positions: &[Vector3<f32>],
         values: &[[f32; 2]],
         ranges: &[(usize, usize)],
@@ -66,163 +61,179 @@ impl CandidateBuffer {
     ) {
         let mut num_candidates = 0;
         for &(start, end) in ranges {
-            assert!(start <= end && end <= positions.len());
-            assert!(!VALUES || end <= values.len());
+            assert!(start <= end, "invalid range of particles");
             num_candidates += end - start;
         }
-        // Space for one additional vector, because full vectors are stored at the end of the arrays
-        if self.stride < num_candidates + LANES {
-            let stride = (num_candidates + LANES).max(2 * self.stride);
-            let num_values = stride
-                .checked_mul(NUM_ARRAYS)
-                .expect("too many neighbor candidates");
-            // The old vectors are invalid from here on
-            self.num_vectors = 0;
-            self.data.clear();
-            self.data.resize(num_values, 0.0);
-            self.stride = stride;
+        // One additional vector, because full vectors are stored at the end of the arrays
+        let len = num_candidates.div_ceil(LANES) + 1;
+        let grow = |array: &mut Vec<[f32; LANES]>| {
+            if array.len() < len {
+                array.resize(len.max(2 * array.len()), [0.0; LANES]);
+            }
+        };
+        self.coordinates.iter_mut().for_each(grow);
+        if VALUES {
+            self.values.iter_mut().for_each(grow);
         }
-        let data = self.data.as_mut_ptr();
-        let stride = self.stride;
+        // Slices of the same length, so that the compiler has to check the bounds only once for all arrays
+        let mut coordinates = self
+            .coordinates
+            .each_mut()
+            .map(|array| &mut array.as_flattened_mut()[..len * LANES]);
+        let mut collected_values = self.values.each_mut().map(|array| {
+            let len = if VALUES { len } else { 0 };
+            &mut array.as_flattened_mut()[..len * LANES]
+        });
 
-        // SAFETY: The instruction set extensions are supported (guaranteed by the caller). At most
-        // `num_candidates` values are stored per array, so every store of a full vector starts at most at this
-        // index and stays in the array. Vectors are only loaded if they are completely inside of the slices.
-        unsafe {
-            let min = [V::splat(min.x), V::splat(min.y), V::splat(min.z)];
-            let max = [V::splat(max.x), V::splat(max.y), V::splat(max.z)];
-            let max_squared_distance =
-                V::splat(support_radius * support_radius * SUPPORT_SQ_ENLARGEMENT);
+        let (min, max) = (simd.splat_vector(&min), simd.splat_vector(&max));
+        let max_squared_distance = support_radius * support_radius * SUPPORT_SQ_ENLARGEMENT;
 
-            let mut n = 0;
-            for &(start, end) in ranges {
-                let mut p = start;
-                while p < end {
-                    let len = (end - p).min(LANES);
-                    let position = if p + LANES <= positions.len() {
-                        V::load_vectors(positions.as_ptr().add(p))
-                    } else {
-                        let mut last = [Vector3::zeros(); LANES];
-                        last[..len].copy_from_slice(&positions[p..p + len]);
-                        V::load_vectors(last.as_ptr())
-                    };
+        let mut n = 0;
+        for &(start, end) in ranges {
+            let mut p = start;
+            while p < end {
+                let len = (end - p).min(LANES);
+                let mut padded = None;
+                let position = simd.load_vectors(first_values(&positions[p..], len, &mut padded));
 
-                    // Squared distance to the bounding box
-                    let mut squared_distance = V::splat(0.0);
-                    for d in 0..3 {
-                        let distance = min[d]
-                            .sub(position[d])
-                            .max(position[d].sub(max[d]))
-                            .max_zero();
-                        squared_distance = distance.mul_add(distance, squared_distance);
-                    }
-                    let in_range = ((1_u32 << len) - 1) as u8;
-                    let mask = squared_distance.less_than(max_squared_distance) & in_range;
-
-                    for (d, coordinate) in position.into_iter().enumerate() {
-                        coordinate.store_selected(mask, data.add(d * stride + n));
-                    }
-                    if VALUES {
-                        let value = if p + LANES <= values.len() {
-                            V::load_pairs(values.as_ptr().add(p))
-                        } else {
-                            let mut last = [[0.0; 2]; LANES];
-                            last[..len].copy_from_slice(&values[p..p + len]);
-                            V::load_pairs(last.as_ptr())
-                        };
-                        value[0].store_selected(mask, data.add(3 * stride + n));
-                        value[1].store_selected(mask, data.add(4 * stride + n));
-                    }
-                    n += mask.count_ones() as usize;
-                    p += LANES;
+                // Squared distance to the bounding box
+                let mut squared_distance = f32x8::splat(simd, 0.0);
+                for d in 0..3 {
+                    let distance = simd.max_zero((min[d] - position[d]).max(position[d] - max[d]));
+                    squared_distance = distance.mul_add_precise(distance, squared_distance);
                 }
-            }
+                let in_range = ((1_u32 << len) - 1) as u8;
+                let mask =
+                    squared_distance.simd_lt(max_squared_distance).to_bitmask() as u8 & in_range;
 
-            self.num_vectors = n.div_ceil(LANES);
-            let padding = n..self.num_vectors * LANES;
-            for d in 0..3 {
-                self.data[d * stride..][padding.clone()].fill(f32::INFINITY);
+                for d in 0..3 {
+                    simd.store_selected(position[d], mask, vector_at(coordinates[d], n));
+                }
+                if VALUES {
+                    let mut padded = None;
+                    let [lo, hi]: &[[f32; LANES]; 2] =
+                        bytemuck::cast_ref(first_values(&values[p..], len, &mut padded));
+                    let (first, second) = f32x8::load_array_ref(simd, lo)
+                        .deinterleave(f32x8::load_array_ref(simd, hi));
+                    simd.store_selected(first, mask, vector_at(collected_values[0], n));
+                    simd.store_selected(second, mask, vector_at(collected_values[1], n));
+                }
+                n += mask.count_ones() as usize;
+                p += LANES;
             }
-            if VALUES {
-                self.data[3 * stride..][padding.clone()].fill(0.0);
-                self.data[4 * stride..][padding].fill(0.0);
+        }
+
+        self.num_vectors = n.div_ceil(LANES);
+        let padding = n..self.num_vectors * LANES;
+        for array in &mut coordinates {
+            array[padding.clone()].fill(f32::INFINITY);
+        }
+        if VALUES {
+            for array in &mut collected_values {
+                array[padding.clone()].fill(0.0);
             }
         }
     }
 
-    /// Returns the number of vectors in the buffer
+    /// Returns the coordinates of the collected candidates
+    #[inline(always)]
+    pub(crate) fn coordinates(&self) -> CandidateCoordinates<'_> {
+        CandidateCoordinates {
+            coordinates: self.coordinates.each_ref().map(|c| &c[..self.num_vectors]),
+        }
+    }
+
+    /// Returns the values per particle of the candidates (only available if they were collected)
+    #[inline(always)]
+    pub(crate) fn values(&self) -> [&[[f32; LANES]]; 2] {
+        self.values.each_ref().map(|v| &v[..self.num_vectors])
+    }
+}
+
+/// Returns the first eight values of the slice, or its first `len` values followed by zeros if it has fewer than eight
+///
+/// The values are only copied (to `padded`) in the second case, i.e. at the end of the particles.
+#[inline(always)]
+fn first_values<'a, T: bytemuck::Zeroable + Copy>(
+    slice: &'a [T],
+    len: usize,
+    padded: &'a mut Option<[T; LANES]>,
+) -> &'a [T; LANES] {
+    match slice.first_chunk() {
+        Some(values) => values,
+        None => {
+            let padded = padded.insert([T::zeroed(); LANES]);
+            padded[..len].copy_from_slice(&slice[..len]);
+            padded
+        }
+    }
+}
+
+/// Returns the values of the vector starting at the given index
+#[inline(always)]
+fn vector_at(values: &mut [f32], start: usize) -> &mut [f32; LANES] {
+    values[start..]
+        .first_chunk_mut()
+        .expect("space for a full vector")
+}
+
+/// The coordinates of the candidates in a [`CandidateBuffer`]
+#[derive(Copy, Clone)]
+pub(crate) struct CandidateCoordinates<'a> {
+    /// The x, y and z coordinates, all slices have the same length
+    coordinates: [&'a [[f32; LANES]]; 3],
+}
+
+impl CandidateCoordinates<'_> {
+    /// Returns the number of vectors
     #[inline(always)]
     pub(crate) fn num_vectors(&self) -> usize {
-        self.num_vectors
+        self.coordinates[0].len()
     }
 
     /// Returns the squared distances between the point and the candidates of vector `i`
-    ///
-    /// # Safety
-    /// The CPU has to support the instruction set extensions of the vector type and `i` has to be less than [`Self::num_vectors`].
     #[inline(always)]
-    pub(crate) unsafe fn squared_distances<V: SimdF32x8>(&self, i: usize, point: [V; 3]) -> V {
-        debug_assert!(i < self.num_vectors);
-        // SAFETY: Vector `i` is one of the vectors (guaranteed by the caller), which are inside of all arrays (see `Self`)
-        unsafe {
-            let ptr = self.data.as_ptr().add(i * LANES);
-            let dx = V::load(ptr).sub(point[0]);
-            let dy = V::load(ptr.add(self.stride)).sub(point[1]);
-            let dz = V::load(ptr.add(2 * self.stride)).sub(point[2]);
-            dz.mul_add(dz, dy.mul_add(dy, dx.mul(dx)))
-        }
-    }
-
-    /// Returns the values per particle of the candidates of vector `i` (only available if they were collected)
-    ///
-    /// # Safety
-    /// The CPU has to support the instruction set extensions of the vector type and `i` has to be less than [`Self::num_vectors`].
-    #[inline(always)]
-    pub(crate) unsafe fn values<V: SimdF32x8>(&self, i: usize) -> [V; 2] {
-        debug_assert!(i < self.num_vectors);
-        // SAFETY: Vector `i` is one of the vectors (guaranteed by the caller), which are inside of all arrays (see `Self`)
-        unsafe {
-            let ptr = self.data.as_ptr().add(3 * self.stride + i * LANES);
-            [V::load(ptr), V::load(ptr.add(self.stride))]
-        }
+    pub(crate) fn squared_distances<S: Simd>(&self, i: usize, point: [f32x8<S>; 3]) -> f32x8<S> {
+        let simd = point[0].simd;
+        let dx = f32x8::load_array_ref(simd, &self.coordinates[0][i]) - point[0];
+        let dy = f32x8::load_array_ref(simd, &self.coordinates[1][i]) - point[1];
+        let dz = f32x8::load_array_ref(simd, &self.coordinates[2][i]) - point[2];
+        dz.mul_add_precise(dz, dy.mul_add_precise(dy, dx * dx))
     }
 }
 
-/// Vectorized evaluation of the terms of [`CubicSplineKernelFusedF32`]
+/// Vectorized evaluation of the terms of [`CubicSplineKernelFusedF32`] for vectors of type `V`
 #[derive(Copy, Clone)]
-pub(crate) struct SupportKernel<V: SimdF32> {
-    inv_h: V,
+pub(crate) struct SupportKernel<V> {
+    neg_inv_h: V,
     one: V,
-    half: V,
 }
 
-impl<V: SimdF32> SupportKernel<V> {
+impl<V> SupportKernel<V> {
     /// Broadcasts the constants of the kernel
-    ///
-    /// # Safety
-    /// The CPU has to support the instruction set extensions of the vector type.
     #[inline(always)]
-    pub(crate) unsafe fn new(kernel: &CubicSplineKernelFusedF32) -> Self {
-        // SAFETY: Guaranteed by the caller
-        unsafe {
-            Self {
-                inv_h: V::splat(kernel.inv_h()),
-                one: V::splat(1.0),
-                half: V::splat(0.5),
-            }
+    pub(crate) fn new<S: Simd>(simd: S, kernel: &CubicSplineKernelFusedF32) -> Self
+    where
+        V: SimdFloat<S, Element = f32>,
+    {
+        Self {
+            neg_inv_h: V::splat(simd, -kernel.inv_h()),
+            one: V::splat(simd, 1.0),
         }
     }
 
-    /// Returns `v = max(1 - q, 0)` and `u = max(1/2 - q, 0)` for the given squared distances, the kernel is `2 sigma v^3 - 8 sigma u^3`
+    /// Returns `v = max(1 - q, 0)` and `u = max(1/2 - q, 0)` for the given squared distances
     ///
+    /// The kernel is `2 sigma v^3 - 8 sigma u^3`.
     /// Both are zero outside of the support, for infinite distances and for NaN.
     #[inline(always)]
-    pub(crate) fn terms(&self, squared_distances: V) -> (V, V) {
-        let v = squared_distances
-            .sqrt()
-            .neg_mul_add(self.inv_h, self.one)
-            .max_zero();
-        let u = v.sub(self.half).max_zero();
+    pub(crate) fn terms<S: SimdLevel>(&self, simd: S, squared_distances: V) -> (V, V)
+    where
+        V: SimdFloat<S, Element = f32>,
+    {
+        let r = squared_distances.sqrt();
+        let v = simd.max_zero(r.mul_add_precise(self.neg_inv_h, self.one));
+        let u = simd.max_zero(v - 0.5);
         (v, u)
     }
 }
@@ -237,7 +248,7 @@ mod tests {
 
     impl SimdOperation for CheckGather {
         #[inline(always)]
-        unsafe fn run<V: SimdF32x8>(self) {
+        fn run<S: SimdLevel>(self, simd: S) {
             let mut rng = crate::utils::TestRng::new(7);
             let mut buffer = CandidateBuffer::default();
             let h = 0.3;
@@ -259,12 +270,12 @@ mod tests {
                     })
                     .collect();
 
-                // SAFETY: The instruction set extensions are supported (guaranteed by the caller)
-                unsafe { buffer.gather::<V, true>(&positions, &values, &ranges, bounds, h) };
-                assert_eq!(buffer.num_vectors(), selected.len().div_ceil(LANES));
-                for k in 0..buffer.num_vectors() * LANES {
-                    let actual: [f32; 5] =
-                        std::array::from_fn(|c| buffer.data[c * buffer.stride + k]);
+                buffer.gather::<S, true>(simd, &positions, &values, &ranges, bounds, h);
+                let [x, y, z] = buffer.coordinates().coordinates;
+                let [first, second] = buffer.values();
+                assert_eq!(x.len(), selected.len().div_ceil(LANES));
+                for k in 0..x.len() * LANES {
+                    let actual = [x, y, z, first, second].map(|array| array.as_flattened()[k]);
                     let expected = match selected.get(k) {
                         Some(&i) => {
                             let (p, v) = (positions[i], values[i]);
@@ -282,5 +293,34 @@ mod tests {
     fn test_gather_candidates() {
         let simd = crate::utils::simd_support_for_tests("test_gather_candidates");
         assert_eq!(run_simd(CheckGather), simd.is_some());
+    }
+
+    /// Without the check, the lengths of the ranges would add up to a valid number of particles in release builds
+    struct GatherInvertedRange;
+
+    impl SimdOperation for GatherInvertedRange {
+        #[inline(always)]
+        fn run<S: SimdLevel>(self, simd: S) {
+            let positions = [Vector3::zeros(); 30];
+            let bounds = [Vector3::zeros(); 2];
+            let ranges = [(10, 8), (20, 30)];
+            CandidateBuffer::default().gather::<S, false>(
+                simd,
+                &positions,
+                &[],
+                &ranges,
+                bounds,
+                1.0,
+            );
+        }
+    }
+
+    #[test]
+    fn test_gather_inverted_range() {
+        if crate::utils::simd_support_for_tests("test_gather_inverted_range").is_none() {
+            return;
+        }
+        let panic = std::panic::catch_unwind(|| run_simd(GatherInvertedRange)).unwrap_err();
+        assert_eq!(panic.downcast_ref(), Some(&"invalid range of particles"));
     }
 }

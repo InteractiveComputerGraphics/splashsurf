@@ -44,6 +44,10 @@ Output:
  - Lib: `marching_cubes_cleanup` with `keep_vertices`: the positions of the removed vertices (not used by any triangle) are now unspecified for large meshes
  - Lib: The rounding of scalar quantities interpolated with SIMD can depend on the other interpolation points of the same call
 
+### Other changes
+
+ - Lib: The SIMD code of the level-set evaluation, the densities and the interpolation uses the new dependency [`fearless_simd`](https://github.com/linebender/fearless_simd), which avoids most of the `unsafe` code. On x86 it requires all extensions of the x86-64-v3 level, which every CPU with AVX2 and FMA should support (virtual machines may hide some of them)
+
 ## Version 0.15.0
 
 ### Headliners

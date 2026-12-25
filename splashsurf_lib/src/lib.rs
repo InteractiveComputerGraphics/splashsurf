@@ -215,7 +215,8 @@ pub struct Parameters<R: Scalar> {
     pub enable_multi_threading: bool,
     /// Whether to enable SIMD vectorization for some computations if supported by the target architecture
     ///
-    /// Currently only supported on x86/x86_64 (AVX2 + FMA) and aarch64 (NEON) for single precision (f32) reconstructions.
+    /// Currently only supported on x86/x86_64 (AVX2 and FMA, requires a CPU of the x86-64-v3 level) and aarch64 (NEON)
+    /// for single precision (f32) reconstructions.
     pub enable_simd: bool,
     /// Parameters for the spatial decomposition of the surface reconstruction
     /// If not provided, no spatial decomposition is performed and a global approach is used instead.
@@ -416,12 +417,11 @@ pub fn reconstruct_surface_inplace<I: Index, R: Real>(
     }
 
     if parameters.enable_simd {
-        if let Some(simd) = utils::detect_simd_support() {
-            let simd_str = match simd {
-                utils::SimdFeatures::Avx2Fma => "AVX2 and FMA",
-                utils::SimdFeatures::Neon => "NEON",
-            };
-            info!("Vectorization enabled with support detected for {simd_str} instructions.");
+        if let Some(simd) = simd::SimdFeatures::detect() {
+            info!(
+                "Vectorization enabled with support detected for {} instructions.",
+                simd.name()
+            );
         } else {
             warn!(
                 "Vectorization was enabled, but no SIMD support was detected on this CPU. Falling back to non-vectorized code."

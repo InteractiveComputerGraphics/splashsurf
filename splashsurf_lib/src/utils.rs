@@ -472,37 +472,6 @@ impl ChunkSize {
     }
 }
 
-/// SIMD instruction set extensions for which this crate has specialized implementations
-#[allow(dead_code)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SimdFeatures {
-    /// AVX2, FMA and POPCNT (every CPU with AVX2 supports POPCNT, it is only checked for completeness)
-    Avx2Fma,
-    Neon,
-}
-
-/// Returns the SIMD instruction set extensions supported by the CPU (detected at runtime) that are used by this crate
-pub(crate) fn detect_simd_support() -> Option<SimdFeatures> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        if is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("fma")
-            && is_x86_feature_detected!("popcnt")
-        {
-            return Some(SimdFeatures::Avx2Fma);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            return Some(SimdFeatures::Neon);
-        }
-    }
-
-    None
-}
-
 /// Returns the reference as a reference to `U` if `T` and `U` are the same type
 ///
 /// Together with the other `try_cast` functions, this allows to use specialized implementations
@@ -596,8 +565,8 @@ const REQUIRE_SIMD_TESTS_ENV: &str = "SPLASHSURF_REQUIRE_SIMD_TESTS";
 /// whose runners all support SIMD). Note that x86 builds running under emulation (e.g. Rosetta 2 on
 /// Apple silicon) do not support AVX2.
 #[cfg(test)]
-pub(crate) fn simd_support_for_tests(test_name: &str) -> Option<SimdFeatures> {
-    let simd = detect_simd_support();
+pub(crate) fn simd_support_for_tests(test_name: &str) -> Option<crate::simd::SimdFeatures> {
+    let simd = crate::simd::SimdFeatures::detect();
     if simd.is_none() {
         assert!(
             std::env::var_os(REQUIRE_SIMD_TESTS_ENV).is_none(),
