@@ -17,7 +17,7 @@
    - [ ] Update `version` (and `blender_version_min` if required) in `splashsurf_studio/src/blender_manifest.toml`
    - [ ] Replace "Unreleased" in the version history of `splashsurf_studio/README.md` with the new version
    - [ ] Update `splashsurf_studio/EXTENSION_DESCRIPTION.md` with any relevant changes
-   - [ ] Update the Blender versions of the CI if there are new releases (in `.github/workflows/blender_addon.yml`, with their checksums in `.github/actions/setup-blender-tests/action.yml`)
+   - [ ] Update the Blender versions of the CI if there are new releases (in `.github/workflows/blender_addon.yml` and `pysplashsurf_CI.yml`, with their checksums in `.github/actions/setup-blender-tests/action.yml`)
    - [ ] Run the test scenes with `pytest` in `splashsurf_studio/tests`
    - [ ] Get the packages (one per platform): download the artifact `splashsurf-studio-packages` of the "Blender add-on" workflow for the release commit, or build them with `--split-platforms` (see `splashsurf_studio/README.md`). `pytest` checks that they contain no unused files
    - [ ] Upload all packages to the [extension page](https://extensions.blender.org/add-ons/splashsurf-studio/) with the entry of the version history as release notes

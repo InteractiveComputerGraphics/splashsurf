@@ -86,5 +86,6 @@ The references are only comparable for the same Blender version, and possibly on
 ## CI
 
 - The workflow [Blender add-on](../../.github/workflows/blender_addon.yml) runs all tests on Linux with the oldest supported and the latest version of Blender if the add-on or the data changed. It provides the renders and logs and the packages for the extension page as artifacts.
+- The job "Test scenes of the Blender add-on" of the workflow [Python bindings](../../.github/workflows/pysplashsurf_CI.yml) runs the scenes with the wheel of the current commit instead of the released one, to find changes of the bindings that break the add-on. It is not required, as the add-on cannot always support both after a breaking change.
 
-The runners have no GPU, so Eevee uses a software renderer. The references are not part of the repository, so `test_matches_reference` and `test_images` are skipped. The versions of Blender and of the Sequence Loader are set with their checksums in the workflow and in the [setup action](../../.github/actions/setup-blender-tests/action.yml).
+The runners have no GPU, so Eevee uses a software renderer. The references are not part of the repository, so `test_matches_reference` and `test_images` are skipped. The versions of Blender and of the Sequence Loader are set with their checksums in the workflows and in the [setup action](../../.github/actions/setup-blender-tests/action.yml).
