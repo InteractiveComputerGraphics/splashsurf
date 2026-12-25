@@ -18,7 +18,7 @@ ADDON_SRC = os.path.join(ADDON_DIR, "src")
 OUT_DIR = os.path.join(TESTS_DIR, "out")
 USER_DIR = os.path.join(OUT_DIR, "blender_user")
 RESULTS_DIR = os.path.join(OUT_DIR, "results")
-SCENES = ["single_object", "sequence", "multi_object"]
+SCENES = ["single_object", "sequence", "multi_object", "updates"]
 # Time limit for every run of Blender in seconds (a scene takes up to about a minute with the software renderer of the CI)
 TIMEOUT = 600
 DEFAULT_BLENDER = {

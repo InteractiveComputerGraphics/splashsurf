@@ -387,9 +387,13 @@ def input_stats(obj, depsgraph=None):
 def scene_stats(scene):
     """Statistics of all registered objects and the state of the add-on"""
     props = scene.splashsurf_studio
-    updater = addon_module("updater")
     depsgraph = bpy.context.evaluated_depsgraph_get()
     entries = []
+    cached_meshes = {}
+    for mesh in bpy.data.meshes:
+        if mesh.cached:
+            names = [e.data_pointer.name for e in props.data_objs if e.data_pointer and e.data_pointer.session_uid == mesh.cached_input]
+            cached_meshes.setdefault(str(mesh.cached_frame), []).extend(names)
     for entry in props.data_objs:
         obj = entry.data_pointer
         surface = entry.surface_pointer
@@ -405,7 +409,7 @@ def scene_stats(scene):
         "rendering_flag": props.rendering,
         "errors": [(e.obj, e.error) for e in props.errors],
         "cached_frames": [f.frame for f in props.cached_frames],
-        "cached_meshes": {str(frame): sorted(o.name for o in objs) for frame, objs in updater.cached_meshes.items()},
+        "cached_meshes": {frame: sorted(names) for frame, names in sorted(cached_meshes.items())},
         "handlers": {
             "frame_change_post": [h.__name__ for h in bpy.app.handlers.frame_change_post],
             "render_init": [h.__name__ for h in bpy.app.handlers.render_init],

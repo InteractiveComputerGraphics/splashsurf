@@ -47,6 +47,12 @@ class SPSF_Data_Obj_Properties(bpy.types.PropertyGroup):
         type=bpy.types.Object
     )
 
+    # The mesh of the surface for uncached frames while the surface shows a cached mesh
+    uncached_mesh: bpy.props.PointerProperty(
+        type=bpy.types.Mesh,
+        options={'HIDDEN'},
+    )
+
     match_transforms: bpy.props.BoolProperty(
         name="Match Transforms",
         description="Constrain the transform of the reconstructed surface to the transform of the input data object. The surface's own transform is applied on top, relative to the input (like for a child of the input)",

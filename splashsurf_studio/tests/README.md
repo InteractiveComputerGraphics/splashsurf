@@ -18,7 +18,7 @@ Blender runs with an isolated user directory (`out/blender_user`, via `BLENDER_U
 
 ## Scenes
 
-The scenes are created by [blender/build_scenes.py](blender/build_scenes.py), the checks are in [blender/run_scene.py](blender/run_scene.py).
+The scenes are created by [blender/build_scenes.py](blender/build_scenes.py), the checks are in [blender/run_scene.py](blender/run_scene.py) and [blender/scenario_updates.py](blender/scenario_updates.py).
 
 ### `single_object`
 
@@ -51,6 +51,16 @@ Several objects with different settings: a knot (mesh AABB with clamping), a Hil
 - color attributes, also in a render with a "Color Attribute" node
 - renders of an input that is moved by Geometry Nodes show the surface of the rendered frame, also if the input is hidden; inputs that are disabled in viewports give a clear error
 - saving and reopening the file, and a deleted surface object is created again
+
+### `updates`
+
+Two small animated boxes of particles. Checks when and how often surfaces are updated:
+
+- one reconstruction per frame in renders with motion blur, and one for operators that change many settings
+- no additional meshes when changing between cached and uncached frames or regenerating the cache
+- right surfaces after undo and after opening a file that was saved on a cached frame
+- rendering a scene that is not the one in the window
+- the entry of a deleted input can be removed
 
 ## Tests
 

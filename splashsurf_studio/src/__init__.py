@@ -1,9 +1,9 @@
 import bpy
-from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms, update_particle_source, search_velocity_attribute
+from .handlers import generate_mesh, toggle_rendering_off, toggle_rendering_on, ensure_frame_change_handlers, migrate_match_transforms, release_cached_meshes, update_particle_source, search_velocity_attribute
 from .properties import *
 from .operators import *
 from .panels import *
-from .updater import cached_meshes
+from . import cache
 
 classes = [
     SPSF_Frame_Properties,
@@ -82,20 +82,28 @@ def register():
         soft_min=1.0,
         soft_max=1000.0,
     )
+    # State of the cached frames, see cache.py
     bpy.types.Mesh.cached = bpy.props.BoolProperty(default=False)
+    bpy.types.Mesh.cached_frame = bpy.props.IntProperty()
+    bpy.types.Mesh.cached_input = bpy.props.IntProperty()
     
     bpy.app.handlers.load_post.append(ensure_frame_change_handlers)
     bpy.app.handlers.load_post.append(migrate_match_transforms)
+    bpy.app.handlers.load_post.append(release_cached_meshes)
 
     # Run once to ensure handlers are added when script is reloaded
     ensure_frame_change_handlers(None)
     
 def unregister():
+    # Only relevant if the add-on is reloaded
+    cache.clear()
+    
     for cls in classes:
         bpy.utils.unregister_class(cls)
     
     bpy.app.handlers.load_post.remove(ensure_frame_change_handlers)
     bpy.app.handlers.load_post.remove(migrate_match_transforms)
+    bpy.app.handlers.load_post.remove(release_cached_meshes)
     
     if generate_mesh in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.remove(generate_mesh)
@@ -114,6 +122,5 @@ def unregister():
     del bpy.types.Object.splashsurf_use_simulation_fps
     del bpy.types.Object.splashsurf_simulation_fps
     del bpy.types.Mesh.cached
-
-    # Unload cached meshes, only relevant if addon is reloaded
-    clear_cache(cached_meshes)
+    del bpy.types.Mesh.cached_frame
+    del bpy.types.Mesh.cached_input
