@@ -1,7 +1,7 @@
 # pyright: reportInvalidTypeForm=false
 import bpy
 
-from .handlers import property_callback, update_callback, get_selected_data_obj_index, set_selected_data_obj_index, get_entry_match_transforms, set_entry_match_transforms, get_all_match_transforms, set_all_match_transforms
+from .handlers import property_callback, attribute_callback, update_callback, get_selected_data_obj_index, set_selected_data_obj_index, get_entry_match_transforms, set_entry_match_transforms, get_all_match_transforms, set_all_match_transforms
 
 class SPSF_Error_Message_Properties(bpy.types.PropertyGroup):
     obj: bpy.props.StringProperty(
@@ -25,7 +25,8 @@ class SPSF_Attribute_Properties(bpy.types.PropertyGroup):
 
     interpolate: bpy.props.BoolProperty(
         name="Interpolate",
-        default=False
+        default=False,
+        update=attribute_callback
     )
     
 class SPSF_Data_Obj_Properties(bpy.types.PropertyGroup):

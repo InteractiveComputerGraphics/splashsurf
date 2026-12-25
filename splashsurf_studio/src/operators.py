@@ -276,13 +276,13 @@ class SPSF_OT_Add_Frames(bpy.types.Operator):
     frame_string: bpy.props.StringProperty(name="Frame", default="0")
     
     def execute(self, context):
-        frames = parse_frame_string(self.frame_string)
-        if frames == []:
-            self.report({'WARNING'}, "No valid frames found in input.")
+        try:
+            frames = parse_frame_string(self.frame_string)
+        except ValueError as e:
+            self.report({'WARNING'}, f"No frames added: {e}")
             return {'CANCELLED'}
         existing_frames = [f.frame for f in context.scene.splashsurf_studio.cached_frames]
-        frames = frames+existing_frames
-        frames.sort()
+        frames = sorted({*frames, *existing_frames})
         context.scene.splashsurf_studio.cached_frames.clear()
         for frame in frames:
             new_frame = context.scene.splashsurf_studio.cached_frames.add()
@@ -309,10 +309,11 @@ class SPSF_OT_Remove_Frame(bpy.types.Operator):
         return len(context.scene.splashsurf_studio.cached_frames) > 0
     
     def execute(self, context):
-        frame = context.scene.splashsurf_studio.cached_frames[context.scene.splashsurf_studio.selected_cached_frame_index].frame
-        
-        cache.remove_frame(frame)
-        context.scene.splashsurf_studio.cached_frames.remove(context.scene.splashsurf_studio.selected_cached_frame_index)
+        props = context.scene.splashsurf_studio
+        index = min(props.selected_cached_frame_index, len(props.cached_frames) - 1)
+        cache.remove_frame(props.cached_frames[index].frame)
+        props.cached_frames.remove(index)
+        props.selected_cached_frame_index = max(min(index, len(props.cached_frames) - 1), 0)
         return {'FINISHED'}
 
 class SPSF_OT_Clear_Cache(bpy.types.Operator):

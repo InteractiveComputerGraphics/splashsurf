@@ -1,6 +1,25 @@
+import re
+from contextlib import contextmanager
+
 import pysplashsurf
 import numpy as np
 import bpy
+
+updates_suspended = False
+
+@contextmanager
+def suspend_updates():
+    """Changing properties in this block does not update the surfaces"""
+    global updates_suspended
+    previous = updates_suspended
+    updates_suspended = True
+    try:
+        yield
+    finally:
+        updates_suspended = previous
+
+def are_updates_suspended():
+    return updates_suspended
 
 def get_selected_entry(context):
     """Get the entry of the registered object of the active object (the input or its surface)."""
@@ -146,24 +165,24 @@ def available_attributes(components):
         names = found if names is None else [n for n in names if n in found]
     return names or []
 
-def refresh_attribute_lists(scene, data_obj, names=None):
+def refresh_attribute_lists(scene, data_obj):
     """Updates the lists of attributes to interpolate to the attributes of the evaluated input
 
     Selections are kept by name, also for attributes that are currently missing (e.g. in some frames of a sequence).
     """
-    if names is None:
-        geometry = evaluated_input_geometry(scene, data_obj)
-        names = available_attributes(particle_components(geometry, data_obj.splashsurf_particle_source))
+    geometry = evaluated_input_geometry(scene, data_obj)
+    names = available_attributes(particle_components(geometry, data_obj.splashsurf_particle_source))
     for props in (data_obj.viewport_reconstruction_properties, data_obj.render_reconstruction_properties):
         selected = [a.name for a in props.attributes if a.interpolate]
         new_names = list(names) + [n for n in selected if n not in names]
         if new_names == [a.name for a in props.attributes]:
             continue
-        props.attributes.clear()
-        for name in new_names:
-            attr = props.attributes.add()
-            attr.name = name
-            attr.interpolate = name in selected
+        with suspend_updates():
+            props.attributes.clear()
+            for name in new_names:
+                attr = props.attributes.add()
+                attr.name = name
+                attr.interpolate = name in selected
         props.selected_attribute_num = min(props.selected_attribute_num, max(len(new_names) - 1, 0))
 
 def read_point_attribute(attribute, n):
@@ -176,10 +195,6 @@ def read_input(scene, data_obj, props):
     """Particle positions and the selected attributes of the evaluated input (mesh vertices and/or points)"""
     geometry = evaluated_input_geometry(scene, data_obj)
     components = particle_components(geometry, data_obj.splashsurf_particle_source)
-    
-    # The list of attributes follows the input (not during rendering, where the UI data is not changed)
-    if not scene.splashsurf_studio.rendering:
-        refresh_attribute_lists(scene, data_obj, available_attributes(components))
     
     sizes = [component_size(c) for c in components]
     if not components:
@@ -457,13 +472,16 @@ def get_args_from_cli_string(cli_string):
             i += 1
             continue
         
-        if "=" in key:
-            key, value = key.split("=", 1)
+        key, has_value, value = key.partition("=")
+        if key in ["a", "interpolate_attribute"]:
+            if not has_value:
+                i += 1
+                value = split_args[i] if i < len(split_args) else ""
+            args.setdefault("a", []).append(value)
+        elif has_value:
             args[key] = value
         else:
-            if key == "a" or key == "interpolate_attribute":
-                args["a"] = args.get("a", []) + [split_args[i + 1]] if i + 1 < len(split_args) else []
-            elif key in ["particle-aabb-min", "particle-aabb-max", "mesh-aabb-min", "mesh-aabb-max"]:
+            if key in ["particle-aabb-min", "particle-aabb-max", "mesh-aabb-min", "mesh-aabb-max"]:
                 args[key] = [float(x) for x in split_args[i + 1:i + 4]] if i + 3 < len(split_args) else []
                 i += 2
             else:
@@ -549,14 +567,16 @@ def props_to_cli_string(props):
     return cli_string
 
 def parse_frame_string(frame_string):
+    """The frames of a list like "4, 10-15, 23" in ascending order, raises a ValueError for invalid parts"""
     frames = set()
-    parts = frame_string.split(',')
-    for part in parts:
-        if '-' in part:
-            start, end = part.split('-')
-            frames.update(range(int(start), int(end) + 1))
-        else:
-            frames.add(int(part))
+    for part in filter(None, map(str.strip, frame_string.split(','))):
+        match = re.fullmatch(r"(-?\d+)(?:\s*-\s*(-?\d+))?", part)
+        if match is None:
+            raise ValueError(f"'{part}' is not a frame or a range like 10-15")
+        start, end = int(match[1]), int(match[2] or match[1])
+        if end < start:
+            raise ValueError(f"'{part}' ends before it starts")
+        frames.update(range(start, end + 1))
     return sorted(frames)
 
 def draw_attribute_list(layout, props):
