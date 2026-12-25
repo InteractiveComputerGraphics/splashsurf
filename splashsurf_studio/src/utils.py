@@ -405,7 +405,7 @@ def set_match_transforms(entry, value):
     elif not value and constraint is not None:
         entry.surface_pointer.constraints.remove(constraint)
 
-def create_empty_surface_object(scene, cloud, entry):
+def create_empty_surface_object(cloud, entry):
     collection = cloud.users_collection[0]
     
     placeholder_mesh = bpy.data.meshes.new("Mesh")
@@ -419,21 +419,21 @@ def create_empty_surface_object(scene, cloud, entry):
     
     return surface
 
-def get_valid_surface_object(scene, cloud, entry):
+def get_valid_surface_object(cloud, entry):
     # Try to get old surface object
     surface = entry.surface_pointer
     
     if surface is None:
-        surface = create_empty_surface_object(scene, cloud, entry)
+        surface = create_empty_surface_object(cloud, entry)
     
     # Only user is this entry, meaning it was deleted and we need to clean up
     if surface.users == 1:
         mesh = surface.data
         bpy.data.objects.remove(surface)
-        if mesh is not None and mesh.users == 0:
+        if mesh is not None and mesh.users == 0 and not mesh.cached:
             bpy.data.meshes.remove(mesh)
             
-        surface = create_empty_surface_object(scene, cloud, entry)
+        surface = create_empty_surface_object(cloud, entry)
         
     return surface
 
@@ -558,19 +558,6 @@ def parse_frame_string(frame_string):
         else:
             frames.add(int(part))
     return sorted(frames)
-
-def clear_cache(cached_meshes):
-    if not cached_meshes:
-        return
-    
-    print("Clearing cached meshes")
-    for frame in cached_meshes:
-        for obj in cached_meshes[frame]:
-            mesh = cached_meshes[frame][obj]
-            if mesh is not None and mesh.users == 0:
-                bpy.data.meshes.remove(cached_meshes[frame][obj])
-    
-    cached_meshes.clear()
 
 def draw_attribute_list(layout, props):
     layout.template_list("SPSF_UL_Attribute_List", "", props, "attributes", props, "selected_attribute_num", rows=4)

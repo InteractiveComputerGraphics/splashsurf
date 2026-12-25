@@ -1,8 +1,17 @@
+from contextlib import contextmanager
+
 import bpy
 from bpy.app.handlers import persistent
 
+from . import cache
 from .utils import get_selected_data_object, find_copy_transforms_constraint, set_match_transforms, refresh_attribute_lists, evaluated_input_geometry, particle_components, vector_attributes, InputNotAvailable
-from .updater import update_entries, update_reconstruction, cached_meshes
+from .updater import update_entries, update_reconstruction
+
+# Scene and frame of the last reconstruction of the current render
+last_rendered = None
+
+# Set while several properties are changed at once, see `single_update`
+updates_suspended = False
 
 def generate_mesh(scene):
     if not scene.splashsurf_studio.active:
@@ -14,9 +23,18 @@ def generate_mesh(scene):
     if scene.frame_subframe != 0.0:
         return
     
+    # With motion blur, the render engines return to the frame after its subframes: the surface is still up to date
+    if scene.splashsurf_studio.rendering:
+        global last_rendered
+        if last_rendered == (scene.session_uid, scene.frame_current):
+            return
+        last_rendered = (scene.session_uid, scene.frame_current)
+    
     update_entries(scene)
 
 def toggle_rendering_on(scene):
+    global last_rendered
+    last_rendered = None
     scene.splashsurf_studio.rendering = True
 
 def toggle_rendering_off(scene):
@@ -33,7 +51,25 @@ def ensure_frame_change_handlers(_):
     if toggle_rendering_off not in bpy.app.handlers.render_cancel:
         bpy.app.handlers.render_cancel.append(toggle_rendering_off)
 
+@persistent
+def release_cached_meshes(_):
+    # Only the shown mesh is part of a saved file, and the identifiers of the inputs are only valid within a session
+    cache.clear()
+
+@contextmanager
+def single_update(props, context):
+    """Updates the surface only once after several reconstruction properties were changed, instead of for each of them"""
+    global updates_suspended
+    updates_suspended = True
+    try:
+        yield
+    finally:
+        updates_suspended = False
+    property_callback(props, context)
+
 def property_callback(self, context):
+    if updates_suspended:
+        return
     if context.scene.splashsurf_studio.update_on_change and context.scene.splashsurf_studio.active:
         obj = get_selected_data_object(context)
         scene = context.scene
@@ -65,21 +101,16 @@ def property_callback(self, context):
                         case 'RENDER':
                             use_render_props = True
                     
-                    # Set cached flag to false so that update_reconstruction reuses the mesh data object
-                    if entry.surface_pointer is not None and entry.surface_pointer.data.cached:
-                        entry.surface_pointer.data.cached = False
-                    
-                    # If the reconstruction fails, the frame is not cached anymore and is reconstructed on the next visit
-                    cached_meshes.get(frame, {}).pop(entry.data_pointer, None)
+                    # The shown mesh is not cached anymore, so it is updated in place. If the reconstruction fails, the
+                    # frame is reconstructed on the next visit
+                    cached_mesh = cache.find(frame, obj)
+                    if cached_mesh is not None:
+                        cache.release(cached_mesh)
                 
                 updated = update_reconstruction(scene, entry, use_render_props)
                 
                 if updated and cache_frame:
-                    if frame not in cached_meshes:
-                        cached_meshes[frame] = {}
-                    
-                    entry.surface_pointer.data.cached = True
-                    cached_meshes[frame][entry.data_pointer] = entry.surface_pointer.data
+                    cache.store(frame, obj, entry.surface_pointer.data)
                 
                 break
 

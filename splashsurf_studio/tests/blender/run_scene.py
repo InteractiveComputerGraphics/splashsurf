@@ -16,6 +16,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common  # noqa: E402
+import scenario_updates  # noqa: E402
 
 PROPERTY_SKIP = {"rna_type", "name", "type", "attributes", "selected_attribute_num"}
 MARKER = "test_marker"
@@ -357,13 +358,13 @@ SEQUENCE_SURFACE_KEYS = {1: ((0.0, 0.0, 0.3), 0.0), 8: ((0.0, 0.0, 0.65), 0.0)}
 def check_failed_reconstruction_is_not_cached(scene, name, expected_vertices):
     """A frame is only cached if its reconstruction succeeded, on a frame change and when a setting is changed"""
     props = scene.splashsurf_studio
-    cached_meshes = common.addon_module("updater").cached_meshes
+    cache = common.addon_module("cache")
     data_obj = bpy.data.objects[name]
     settings = data_obj.render_reconstruction_properties  # used for the cache
     cube_size = settings.cube_size
 
     def is_cached():
-        return data_obj in cached_meshes.get(5, {})
+        return cache.find(5, data_obj) is not None
 
     def check_cached(label):
         mesh = common.entry_for(data_obj).surface_pointer.data
@@ -1132,7 +1133,12 @@ def main():
 
     info = {"scene": scene_name, "blender": bpy.app.version_string, "pysplashsurf": getattr(pysplashsurf, "__version__", "?")}
     try:
-        {"single_object": run_single_object, "sequence": run_sequence, "multi_object": run_multi_object}[scene_name]()
+        {
+            "single_object": run_single_object,
+            "sequence": run_sequence,
+            "multi_object": run_multi_object,
+            "updates": lambda: scenario_updates.run(REC, render),
+        }[scene_name]()
     except Exception:
         REC.check("scenario finished without exception", False, traceback.format_exc())
         traceback.print_exc()

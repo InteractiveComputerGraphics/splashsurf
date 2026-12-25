@@ -3,32 +3,13 @@ import traceback
 import bpy
 import numpy as np
 
+from . import cache
 from .utils import get_reconstructed_mesh_from_props, add_motion_blur_velocity, build_mesh_from_verts_tris, set_custom_normals, copy_materials, get_valid_surface_object
-
-cached_meshes = {}
-uncached_mesh = None
 
 def update_reconstruction(scene, entry, use_render_props):
     """Updates the surface of a registered object, returns False if this failed and the surface was not changed"""
     cloud = entry.data_pointer
-    if cloud is None:
-        print(f"Object '{entry.data_pointer}' not found in the scene.")
-        return False
-    
-    surface = get_valid_surface_object(scene, cloud, entry)
-    
-    if surface.data.cached:
-        global uncached_mesh
-        old_mesh = surface.data
-        if uncached_mesh is not None:
-            surface.data = uncached_mesh
-        else: # Actually should never happen
-            surface.data = bpy.data.meshes.new(name=f"{cloud.name}_Mesh")
-        
-        copy_materials(old_mesh, surface.data)
-            
-        uncached_mesh = None
-    
+    surface = get_valid_surface_object(cloud, entry)
     props = cloud.render_reconstruction_properties if use_render_props else cloud.viewport_reconstruction_properties
     
     mesh_with_data, point_attributes, error = get_reconstructed_mesh_from_props(scene, cloud, props)
@@ -43,6 +24,13 @@ def update_reconstruction(scene, entry, use_render_props):
     verts = mesh.vertices
     tris = mesh.triangles
     point_attributes = add_motion_blur_velocity(scene, cloud, props, point_attributes)
+    
+    # A cached mesh must not be overwritten: use the mesh that was shown before it again
+    if surface.data.cached:
+        old_mesh = surface.data
+        surface.data = entry.uncached_mesh or bpy.data.meshes.new(name=f"{cloud.name}_Mesh")
+        entry.uncached_mesh = None
+        copy_materials(old_mesh, surface.data)
     
     # Update mesh
     mesh = surface.data
@@ -108,39 +96,34 @@ def update_entries(scene):
 
 
 def update_entry(scene, entry, frame, cache_frame, use_render_props, use_cache):
-    if not entry.generate:
+    cloud = entry.data_pointer
+    # Inputs that were deleted stay in the list until they are removed there
+    if not entry.generate or cloud is None or len(cloud.users_collection) == 0:
         return
     
-    if use_cache and frame in cached_meshes and entry.data_pointer in cached_meshes[frame]:
-        cloud = entry.data_pointer
-        if cloud is None:
-            print(f"Object '{entry.data_pointer}' not found in the scene.")
-            return
-        
-        # Try to get old surface object
-        surface = get_valid_surface_object(scene, cloud, entry)
-        
+    surface = get_valid_surface_object(cloud, entry)
+    cached_mesh = cache.find(frame, cloud) if use_cache else None
+    
+    if cached_mesh is not None:
         old_mesh = surface.data
-        if old_mesh is not None and not old_mesh.cached:
-            global uncached_mesh
-            uncached_mesh = old_mesh
-        
-        surface.data = cached_meshes[frame][entry.data_pointer]
+        surface.data = cached_mesh
         # Blender (5.3) can render a cached mesh with garbled normals if its 'custom_normal' attribute was accessed
         # through Python while it was shown before (e.g. by a script); tagging the mesh for an update avoids that
-        surface.data.update()
+        cached_mesh.update()
+        copy_materials(old_mesh, cached_mesh)
         
-        copy_materials(old_mesh, surface.data)
-        
+        # The mesh of the uncached frames is used again for the next one, its geometry is not needed until then
+        if not old_mesh.cached:
+            if old_mesh.users == 0:
+                old_mesh.clear_geometry()
+            unused_mesh = entry.uncached_mesh
+            entry.uncached_mesh = old_mesh
+            if unused_mesh is not None and unused_mesh.users == 0:
+                bpy.data.meshes.remove(unused_mesh)
+    
     else:
         updated = update_reconstruction(scene, entry, use_render_props)
         
         # After an error the surface still shows another frame, which must not be cached for this one
         if updated and use_cache and cache_frame:
-            if frame not in cached_meshes:
-                cached_meshes[frame] = {}
-            
-            mesh = entry.surface_pointer.data
-            mesh.cached = True
-            
-            cached_meshes[frame][entry.data_pointer] = mesh
+            cache.store(frame, cloud, entry.surface_pointer.data)

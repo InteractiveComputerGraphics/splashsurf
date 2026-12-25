@@ -3,7 +3,8 @@ import bpy
 import time
 import numpy as np
 
-from .handlers import generate_mesh, cached_meshes
+from . import cache
+from .handlers import generate_mesh, single_update
 from .utils import *
 
 class SPSF_OT_Register(bpy.types.Operator):
@@ -132,9 +133,9 @@ class SPSF_OT_Copy_To_Render(bpy.types.Operator):
         viewport_props = obj.viewport_reconstruction_properties
         render_props = obj.render_reconstruction_properties
         
-        copy_reconstruction_props(viewport_props, render_props)
-        
-        render_props.type = 'RENDER'
+        with single_update(render_props, context):
+            copy_reconstruction_props(viewport_props, render_props)
+            render_props.type = 'RENDER'
         
         return {'FINISHED'}
 
@@ -150,7 +151,8 @@ class SPSF_OT_Copy_To_Viewport(bpy.types.Operator):
         viewport_props = obj.viewport_reconstruction_properties
         render_props = obj.render_reconstruction_properties
         
-        copy_reconstruction_props(render_props, viewport_props)
+        with single_update(viewport_props, context):
+            copy_reconstruction_props(render_props, viewport_props)
         
         return {'FINISHED'}
 
@@ -214,7 +216,8 @@ class SPSF_OT_Parse_CLI_Args(bpy.types.Operator):
         
         args = get_args_from_cli_string(self.cli_string)
         
-        args_to_props(args, props)
+        with single_update(props, context):
+            args_to_props(args, props)
         
         return {"FINISHED"}
     
@@ -308,13 +311,7 @@ class SPSF_OT_Remove_Frame(bpy.types.Operator):
     def execute(self, context):
         frame = context.scene.splashsurf_studio.cached_frames[context.scene.splashsurf_studio.selected_cached_frame_index].frame
         
-        if frame in cached_meshes:
-            for obj in cached_meshes[frame]:
-                mesh = cached_meshes[frame][obj]
-                if mesh is not None and mesh.users == 0:
-                    bpy.data.meshes.remove(cached_meshes[frame][obj])
-            del cached_meshes[frame]
-        
+        cache.remove_frame(frame)
         context.scene.splashsurf_studio.cached_frames.remove(context.scene.splashsurf_studio.selected_cached_frame_index)
         return {'FINISHED'}
 
@@ -325,7 +322,7 @@ class SPSF_OT_Clear_Cache(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
     
     def execute(self, context):
-        clear_cache(cached_meshes)
+        cache.clear()
         context.scene.splashsurf_studio.cached_frames.clear()
         return {'FINISHED'}
 
@@ -340,7 +337,7 @@ class SPSF_OT_Regenerate_Cache(bpy.types.Operator):
         return len(context.scene.splashsurf_studio.cached_frames) > 0 and context.scene.splashsurf_studio.active
     
     def execute(self, context):
-        clear_cache(cached_meshes)
+        cache.clear()
         
         # The frames are cached in generate_mesh which is called when we set the frame
         current_frame = context.scene.frame_current

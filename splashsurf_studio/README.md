@@ -94,10 +94,14 @@ The motion of the surface object (e.g. keyframes of the input) is blurred like f
    - New: "Match Transforms" can be switched per object, and the surface's own transform is applied on top of the transform of the particle data (like for a child object) instead of being ignored. Constraints of existing files keep their previous behavior
    - New: clearer "Select Input" panel with first steps, the number of particles and the reason why an object cannot be added. The list follows the active object
    - Faster transfer of the surface into Blender (up to about 19x for large meshes with "Set Split Normals", e.g. 10.9 s → 0.6 s for 7.7M vertices)
+   - Faster rendering with motion blur: every frame is reconstructed only once
+   - "Copy to Render/Viewport" and "Parse CLI String" update the surface once instead of for every changed setting
    - Fixed: attribute interpolation for objects with modifiers that change the number of points (e.g. Array)
    - Fixed: an error during the update of one object stopped the update of the other objects (it is now shown in the error panel)
    - Fixed: the first frame of a render showed the surface of the previously shown frame for inputs that are animated by modifiers (e.g. Geometry Nodes)
+   - Fixed: errors after undo or after opening a file that was saved on a cached frame
    - Fixed: frames whose reconstruction failed were cached with the surface of another frame
+   - Fixed: unused meshes accumulated when switching between cached and uncached frames
    - Fixed: "Copy to Render/Viewport" did not copy "Clamp Mesh Vertices"
    - Fixed: a clear error for inputs that are disabled in viewports
  - **Version 1.1.0**: Update to `pySplashsurf 0.15.0.0` (much faster reconstruction, fixed weighted Laplacian smoothing, default smoothing weights normalization changed from 13 to 15), drop macOS on Intel (no `pySplashsurf` wheels anymore), macOS on Apple silicon requires macOS 15 or newer

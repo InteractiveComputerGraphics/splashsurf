@@ -283,6 +283,33 @@ def build_multi_object(out_dir):
     save(os.path.join(out_dir, "multi_object.blend"))
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Scene 4: two small boxes of particles that grow with the frame, for the checks of scenario_updates.py
+
+
+def build_updates(out_dir):
+    scene = common.new_empty_scene()
+    scene.frame_end = 8
+    scene.render.resolution_x = scene.render.resolution_y = 64
+    scene.eevee.taa_render_samples = 1
+    scene.cycles.device, scene.cycles.samples = "CPU", 1
+    points = lattice_box((0.0, 0.0, 0.0), (0.4, 0.4, 0.4))
+    objects = [common.particle_object(scene, name, points) for name in ("A", "B")]
+    for i, obj in enumerate(objects):
+        obj.location.x = i
+        obj.shape_key_add(name="Basis")
+        stretched = obj.shape_key_add(name="Stretched")
+        stretched.data.foreach_set("co", (points * (1.0, 1.0, 1.5)).astype(np.float32).ravel())
+        for frame, value in ((1, 0.0), (8, 1.0)):
+            stretched.value = value
+            stretched.keyframe_insert("value", frame=frame)
+        common.register_object(obj, viewport=dict(BASE, cube_size=1.5, mesh_smoothing_iters=10), render=common.CUBE_SETTINGS)
+    scene.frame_set(1)
+    activate(scene)
+    common.add_light_and_camera(scene, *common.world_bbox(objects))
+    save(os.path.join(out_dir, "updates.blend"))
+
+
 if __name__ == "__main__":
     out_dir = common.args_after_dashes()[0]
     scenes_dir = os.path.join(out_dir, "scenes")
@@ -290,3 +317,4 @@ if __name__ == "__main__":
     build_single_object(scenes_dir)
     build_sequence(scenes_dir, os.path.join(out_dir, "data", "drop"))
     build_multi_object(scenes_dir)
+    build_updates(scenes_dir)
