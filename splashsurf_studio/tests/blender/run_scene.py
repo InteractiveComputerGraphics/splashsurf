@@ -49,8 +49,10 @@ class Recorder:
 
     def write(self, extra=None):
         path = os.path.join(self.out_dir, "results.json")
-        with open(path, "w") as f:
+        # The file only exists if it is complete
+        with open(path + ".tmp", "w") as f:
             json.dump({"steps": self.steps, "checks": self.checks, "notes": self.notes, "events": self.events, **(extra or {})}, f, indent=1)
+        os.replace(path + ".tmp", path)
         print(f"Wrote {path}")
 
 

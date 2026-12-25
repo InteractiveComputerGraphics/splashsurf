@@ -1,8 +1,10 @@
 """Running Blender for the tests and comparing the results with the references (used by conftest.py)"""
 
 import glob
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +19,8 @@ OUT_DIR = os.path.join(TESTS_DIR, "out")
 USER_DIR = os.path.join(OUT_DIR, "blender_user")
 RESULTS_DIR = os.path.join(OUT_DIR, "results")
 SCENES = ["single_object", "sequence", "multi_object"]
+# Time limit for every run of Blender in seconds (a scene takes up to about a minute with the software renderer of the CI)
+TIMEOUT = 600
 DEFAULT_BLENDER = {
     "darwin": "/Applications/Blender.app/Contents/MacOS/Blender",
     "win32": r"C:\Program Files\Blender Foundation\Blender\blender.exe",
@@ -41,7 +45,7 @@ def run_blender(binary, args, check=True):
     """Runs Blender with the isolated user directory; a Python exception in a script makes it exit with an error"""
     cmd = [binary] if args[0] == "--command" else [binary, "--python-exit-code", "1"]
     env = dict(os.environ, BLENDER_USER_RESOURCES=USER_DIR)
-    result = subprocess.run(cmd + args, env=env, capture_output=True, text=True)
+    result = subprocess.run(cmd + args, env=env, capture_output=True, text=True, timeout=TIMEOUT)
     if check and result.returncode != 0:
         raise RuntimeError(f"Blender failed ({' '.join(cmd + args)}):\n{result.stdout[-5000:]}\n{result.stderr[-5000:]}")
     return result
@@ -71,19 +75,75 @@ def download_missing_wheels():
         download_wheels.download_wheels()
 
 
-def install_extensions(binary, reinstall):
-    """Packages the add-on from ../src and the installed Sequence Loader and installs both into the isolated user dir"""
-    if os.path.isdir(os.path.join(USER_DIR, "extensions", "user_default", "splashsurf_studio")) and not reinstall:
-        return
-    download_missing_wheels()
+def addon_source_with_wheel(wheel):
+    """Returns a copy of ../src that contains only the given wheel, also if its version differs from the manifest"""
+    source = os.path.join(OUT_DIR, "addon_with_wheel")
+    shutil.rmtree(source, ignore_errors=True)
+    shutil.copytree(ADDON_SRC, source, ignore=shutil.ignore_patterns("wheels", "__pycache__"))
+    os.makedirs(os.path.join(source, "wheels"))
+    shutil.copy(wheel, os.path.join(source, "wheels"))
+    manifest_path = os.path.join(source, "blender_manifest.toml")
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest = f.read()
+    entry = f'wheels = ["./wheels/{os.path.basename(wheel)}"]'
+    manifest, replaced = re.subn(r"^wheels = \[.*?\]", lambda _: entry, manifest, flags=re.MULTILINE | re.DOTALL)
+    if replaced != 1:
+        raise RuntimeError(f"Expected one list of wheels in the manifest, found {replaced}")
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        f.write(manifest)
+    return source
+
+
+def fingerprint(binary, sources):
+    """Hash of the Blender version and of all files of the extensions"""
+    result = hashlib.sha256(run_blender(binary, ["--version"]).stdout.encode())
+    for source in sources:
+        for path in sorted(glob.glob(os.path.join(source, "**"), recursive=True)):
+            if os.path.isfile(path) and "__pycache__" not in path:
+                result.update(os.path.relpath(path, source).encode())
+                with open(path, "rb") as f:
+                    result.update(f.read())
+    return result.hexdigest()
+
+
+def install_extensions(binary, reinstall, wheel=None):
+    """Packages the add-on from ../src and the installed Sequence Loader and installs both into the isolated user dir
+
+    This is skipped if nothing changed since the last installation.
+    """
+    if wheel:
+        addon_source = addon_source_with_wheel(wheel)
+    else:
+        addon_source = ADDON_SRC
+        download_missing_wheels()
+    sources = (addon_source, find_sequence_loader())
+    fingerprint_path = os.path.join(USER_DIR, "fingerprint")
+    current = fingerprint(binary, sources)
+    if not reinstall and os.path.exists(fingerprint_path):
+        with open(fingerprint_path) as f:
+            if f.read() == current:
+                return
+
     shutil.rmtree(USER_DIR, ignore_errors=True)
     packages = os.path.join(OUT_DIR, "packages")
     shutil.rmtree(packages, ignore_errors=True)
     os.makedirs(packages)
-    for source in (ADDON_SRC, find_sequence_loader()):
+    for source in sources:
         run_blender(binary, ["--command", "extension", "build", "--source-dir", source, "--output-dir", packages])
     for package in sorted(glob.glob(os.path.join(packages, "*.zip"))):
         run_blender(binary, ["--command", "extension", "install-file", "-r", "user_default", "-e", package])
+    with open(fingerprint_path, "w") as f:
+        f.write(current)
+
+
+def build_release_packages(binary):
+    """Builds the packages for the extension page (one per platform) and returns their directory"""
+    download_missing_wheels()
+    packages = os.path.join(OUT_DIR, "release_packages")
+    shutil.rmtree(packages, ignore_errors=True)
+    os.makedirs(packages)
+    run_blender(binary, ["--command", "extension", "build", "--source-dir", ADDON_SRC, "--output-dir", packages, "--split-platforms"])
+    return packages
 
 
 def build_scenes(binary):
@@ -92,17 +152,29 @@ def build_scenes(binary):
 
 
 def run_scene(binary, scene):
-    """Runs the scenario of a scene and returns its results (None if Blender did not write any) and the log"""
-    shutil.rmtree(os.path.join(RESULTS_DIR, scene), ignore_errors=True)
+    """Runs the scenario of a scene, returns its results or raises a RuntimeError; the log is written in both cases"""
+    result_dir = os.path.join(RESULTS_DIR, scene)
+    shutil.rmtree(result_dir, ignore_errors=True)
+    os.makedirs(result_dir)
     scene_file = os.path.join(OUT_DIR, "scenes", f"{scene}.blend")
-    log = run_blender(binary, ["-b", scene_file, "--python", os.path.join(TESTS_DIR, "blender", "run_scene.py"), "--", RESULTS_DIR], check=False)
-    result_file = os.path.join(RESULTS_DIR, scene, "results.json")
-    if not os.path.exists(result_file):
-        return None, log.stdout + log.stderr
-    with open(os.path.join(RESULTS_DIR, scene, "blender.log"), "w") as f:
-        f.write(log.stdout + log.stderr)
+    args = ["-b", scene_file, "--python", os.path.join(TESTS_DIR, "blender", "run_scene.py"), "--", RESULTS_DIR]
+    try:
+        result = run_blender(binary, args, check=False)
+        log, problem = result.stdout + result.stderr, f"exited with code {result.returncode}" if result.returncode != 0 else None
+    except subprocess.TimeoutExpired as e:
+        # The output is not decoded in this case
+        log = "".join(output.decode(errors="replace") for output in (e.stdout, e.stderr) if output)
+        problem = f"did not finish within {TIMEOUT} s"
+    with open(os.path.join(result_dir, "blender.log"), "w") as f:
+        f.write(log)
+
+    result_file = os.path.join(result_dir, "results.json")
+    if problem is None and not os.path.exists(result_file):
+        problem = "did not write results"
+    if problem is not None:
+        raise RuntimeError(f"Blender {problem} ({scene}):\n{log[-5000:]}")
     with open(result_file) as f:
-        return json.load(f), log.stdout + log.stderr
+        return json.load(f)
 
 
 def handler_errors(log):
