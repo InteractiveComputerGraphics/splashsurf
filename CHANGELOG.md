@@ -24,7 +24,7 @@ The following changes are present in the `main` branch of the repository and are
 Surface reconstruction (subdomain grid):
  - Lib: Faster level-set evaluation with a branch-free SIMD kernel, shared by NEON and AVX2 (50% less time on the M5 Pro, 52% less on the Ryzen)
  - Lib: Faster particle densities with SIMD, evaluated directly over the common neighbor candidates of all particles in a grid cell instead of building neighborhood lists (45% and 59% less time)
- - Lib: Much faster reconstruction of scenes with many almost empty subdomains (e.g. spray), as only the parts of the level-set grid that are reached by particles are processed. 200 thousand isolated particles take 0.25 s instead of 0.63 s on the M5 Pro and 0.58 s instead of 9.5 s on the Ryzen
+ - Lib: Much faster reconstruction of scenes with many almost empty subdomains (e.g. spray), as only the parts of the level-set grid that are reached by particles are processed. 200 thousand isolated particles take 0.23 s instead of 0.63 s on the M5 Pro and 0.58 s instead of 9.5 s on the Ryzen
  - Lib: About 1.6–1.8x faster reconstruction in double precision
  - Lib: Faster triangulation that finds the cells crossing the surface with bit masks (about a third less time)
  - Lib: The subdomains reuse their memory, write their densities without a lock and are stitched together in parallel directly in the final mesh
@@ -43,6 +43,10 @@ Output:
  - All: Reconstructed meshes differ slightly from version 0.15.0: the SIMD computations round differently (by far less than the difference between single and double precision) and the cleanup of large meshes performs the collapses in a different order. The results are still deterministic and in single precision now identical on x86 (with AVX2 and FMA) and aarch64
  - Lib: `marching_cubes_cleanup` with `keep_vertices`: the positions of the removed vertices (not used by any triangle) are now unspecified for large meshes
  - Lib: The rounding of scalar quantities interpolated with SIMD can depend on the other interpolation points of the same call
+
+### Other changes
+
+ - Lib: The SIMD code of the level-set evaluation, the densities and the interpolation uses the new dependency [`fearless_simd`](https://github.com/linebender/fearless_simd), which avoids most of the `unsafe` code. On x86 it requires all extensions of the x86-64-v3 level, which every CPU with AVX2 and FMA should support (virtual machines may hide some of them)
 
 ## Version 0.15.0
 

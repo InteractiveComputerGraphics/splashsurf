@@ -33,15 +33,13 @@ use crate::aabb::Aabb3d;
 use crate::kernel::{CubicSplineKernel, CubicSplineKernelFusedF32, SymmetricKernel3d};
 use crate::mesh::{HexMesh3d, MeshWithData, OwnedMeshAttribute};
 use crate::neighborhood_search::{DenseGridBuffers, NeighborhoodList, neighborhood_search_grid};
-use crate::simd::{SimdF32x8, SimdOperation, run_simd};
+use crate::simd::{SimdFeatures, SimdLevel, SimdOperation, run_simd};
 use crate::simd_sums::{CandidateBuffer, SupportKernel};
 use crate::uniform_grid::UniformGrid;
-use crate::utils::{
-    ChunkSize, ParallelPolicy, detect_simd_support, try_cast_ref, try_cast_slice,
-    try_cast_slice_mut,
-};
+use crate::utils::{ChunkSize, ParallelPolicy, try_cast_ref, try_cast_slice, try_cast_slice_mut};
 use crate::{HashState, Index, MapType, ParallelMapType, Real, new_map, profile};
 use dashmap::ReadOnlyView as ReadDashMap;
+use fearless_simd::{f32x8, prelude::*};
 use log::{info, trace, warn};
 use nalgebra::{Scalar, Vector3};
 use rayon::prelude::*;
@@ -392,7 +390,7 @@ pub(crate) fn compute_particle_densities_simd<I: Index, R: Real>(
     ) else {
         return false;
     };
-    if detect_simd_support().is_none() {
+    if SimdFeatures::detect().is_none() {
         return false;
     }
 
@@ -464,7 +462,7 @@ struct ComputeDensities<'a> {
 
 impl SimdOperation for ComputeDensities<'_> {
     #[inline(always)]
-    unsafe fn run<V: SimdF32x8>(mut self) {
+    fn run<S: SimdLevel>(mut self, simd: S) {
         let kernel = CubicSplineKernelFusedF32::new(self.compact_support_radius);
         let [nx, ny, nz] = self.cells_per_dim;
         let flat_cell = |i: usize, j: usize, k: usize| (i * ny + j) * nz + k;
@@ -505,20 +503,18 @@ impl SimdOperation for ComputeDensities<'_> {
                         }
                     }
 
-                    // SAFETY: The instruction set extensions are supported (guaranteed by the caller)
-                    unsafe {
-                        self.candidates.gather::<V, false>(
-                            self.positions,
-                            &[],
-                            &ranges[..num_ranges],
-                            bounds,
-                            self.compact_support_radius,
-                        );
-                        if self.weighted_neighbor_counts.is_some() {
-                            self.evaluate_particles::<V, true>(particles, &kernel);
-                        } else {
-                            self.evaluate_particles::<V, false>(particles, &kernel);
-                        }
+                    self.candidates.gather::<S, false>(
+                        simd,
+                        self.positions,
+                        &[],
+                        &ranges[..num_ranges],
+                        bounds,
+                        self.compact_support_radius,
+                    );
+                    if self.weighted_neighbor_counts.is_some() {
+                        self.evaluate_particles::<S, true>(simd, particles, &kernel);
+                    } else {
+                        self.evaluate_particles::<S, false>(simd, particles, &kernel);
                     }
                 }
             }
@@ -528,52 +524,44 @@ impl SimdOperation for ComputeDensities<'_> {
 
 impl ComputeDensities<'_> {
     /// Computes the values of the selected particles in the range from the collected candidates
-    ///
-    /// # Safety
-    /// The CPU has to support the instruction set extensions of the vector type.
     #[inline(always)]
-    unsafe fn evaluate_particles<V: SimdF32x8, const NEIGHBOR_COUNTS: bool>(
+    fn evaluate_particles<S: SimdLevel, const NEIGHBOR_COUNTS: bool>(
         &mut self,
+        simd: S,
         particles: Range<usize>,
         kernel: &CubicSplineKernelFusedF32,
     ) {
         let (c_outer, c_inner) = kernel.coefficients(self.particle_rest_mass);
         let squared_support = self.compact_support_radius * self.compact_support_radius;
 
-        // SAFETY: The instruction set extensions are supported (guaranteed by the caller), the vectors of
-        // the candidate buffer are only accessed up to their number
-        unsafe {
-            let support_kernel = SupportKernel::<V>::new(kernel);
-            let squared_support_inv = V::splat(squared_support.recip());
-            let one = V::splat(1.0);
-            let zero = V::splat(0.0);
+        let candidates = self.candidates.coordinates();
+        let support_kernel = SupportKernel::new(simd, kernel);
+        let neg_squared_support_inv = f32x8::splat(simd, -squared_support.recip());
 
-            for p in particles {
-                if !self.is_selected[p] {
-                    continue;
-                }
-                let x = &self.positions[p];
-                let x = [V::splat(x.x), V::splat(x.y), V::splat(x.z)];
+        for p in particles {
+            if !self.is_selected[p] {
+                continue;
+            }
+            let x = simd.splat_vector(&self.positions[p]);
 
-                let mut sum_outer = zero;
-                let mut sum_inner = zero;
-                let mut neighbor_count = zero;
-                for i in 0..self.candidates.num_vectors() {
-                    let d = self.candidates.squared_distances(i, x);
-                    let (v, u) = support_kernel.terms(d);
-                    sum_outer = v.mul(v).mul_add(v, sum_outer);
-                    sum_inner = u.mul(u).mul_add(u, sum_inner);
-                    if NEIGHBOR_COUNTS {
-                        let weight = d.neg_mul_add(squared_support_inv, one).max_zero();
-                        neighbor_count = neighbor_count.add(weight);
-                    }
+            let mut sum_outer = f32x8::splat(simd, 0.0);
+            let mut sum_inner = f32x8::splat(simd, 0.0);
+            let mut neighbor_count = f32x8::splat(simd, 0.0);
+            for i in 0..candidates.num_vectors() {
+                let d = candidates.squared_distances(i, x);
+                let (v, u) = support_kernel.terms(simd, d);
+                sum_outer = (v * v).mul_add_precise(v, sum_outer);
+                sum_inner = (u * u).mul_add_precise(u, sum_inner);
+                if NEIGHBOR_COUNTS {
+                    neighbor_count +=
+                        simd.max_zero(d.mul_add_precise(neg_squared_support_inv, 1.0));
                 }
+            }
 
-                self.densities[p] = c_outer * sum_outer.sum() - c_inner * sum_inner.sum();
-                if NEIGHBOR_COUNTS && let Some(counts) = &mut self.weighted_neighbor_counts {
-                    // The particle itself is also a candidate (with a weight of exactly one)
-                    counts[p] = neighbor_count.sum() - 1.0;
-                }
+            self.densities[p] = c_outer * sum_outer.reduce_sum() - c_inner * sum_inner.reduce_sum();
+            if NEIGHBOR_COUNTS && let Some(counts) = &mut self.weighted_neighbor_counts {
+                // The particle itself is also a candidate (with a weight of exactly one)
+                counts[p] = neighbor_count.reduce_sum() - 1.0;
             }
         }
     }

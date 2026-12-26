@@ -98,9 +98,10 @@ pub fn grid_loop_no_simd(c: &mut Criterion) {
 pub fn grid_loop_simd(c: &mut Criterion) {
     // The dispatch falls back to the scalar evaluation without support for one of the instruction sets
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
-    {
-        println!("Skipping SIMD benchmark because the CPU does not support AVX2 and FMA.");
+    if fearless_simd::Level::new().as_avx2().is_none() {
+        println!(
+            "Skipping SIMD benchmark because the CPU does not support the x86-64-v3 instructions."
+        );
         return;
     }
 

@@ -20,8 +20,11 @@
 //! The last vector of a row may extend beyond the range of the row and even into the next row. The squared
 //! distances of these grid points are padded with infinity, so they also get a contribution of zero. Adding zero
 //! does not change their values (they are never `-0.0`), and no other thread accesses the grid of the subdomain.
+//!
+//! The native vector type is used (instead of a fixed number of lanes), because the rows are short, so the shortest
+//! vectors visit the fewest grid points outside of the support.
 
-// There is no implementation of the vector types for other architectures
+// There are no SIMD implementations for other architectures
 #![cfg_attr(
     not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86")),
     allow(dead_code)
@@ -33,15 +36,16 @@ use crate::dense_subdomains::{
 use crate::kernel::{CubicSplineKernel, CubicSplineKernelFusedF32, SymmetricKernel3d};
 use crate::level_set_grid::LevelSetGrid;
 use crate::profile;
-use crate::simd::{LANES, SimdF32, SimdF32x8, SimdOperation};
+use crate::simd::{SimdLevel, SimdOperation};
 use crate::simd_sums::{SUPPORT_SQ_ENLARGEMENT, SupportKernel};
+use fearless_simd::prelude::*;
 use nalgebra::Vector3;
 use std::ops::Range;
 
-/// Enlargement of the ranges of grid points that may be inside of the support in units of cells, covers the rounding errors of the range computation
+/// Enlargement of the ranges of grid points that may be inside of the support in units of cells
 ///
-/// The rounding errors grow with the magnitude of the global grid indices (about `1e-3` cells for `10^4`
-/// cells per dimension of the global grid).
+/// This covers the rounding errors of the range computation, which grow with the magnitude of the global grid indices
+/// (about `1e-3` cells for `10^4` cells per dimension of the global grid).
 const RANGE_SLACK_CELLS: f32 = 0.05;
 
 /// Maximum number of vectors per row that are updated in a single pass over the rows of a plane
@@ -61,18 +65,7 @@ pub(crate) struct EvaluateLevelSet<'a> {
 
 impl SimdOperation for EvaluateLevelSet<'_> {
     #[inline(always)]
-    unsafe fn run<V: SimdF32x8>(self) {
-        // The rows are short, so the shortest vectors visit the fewest grid points outside of the support
-        // SAFETY: Guaranteed by the caller
-        unsafe { self.evaluate::<V::Native>() }
-    }
-}
-
-impl EvaluateLevelSet<'_> {
-    /// # Safety
-    /// The CPU has to support the instruction set extensions of the vector type.
-    #[inline(always)]
-    unsafe fn evaluate<V: SimdF32>(self) {
+    fn run<S: SimdLevel>(self, simd: S) {
         profile!("density grid loop (simd)");
 
         let DensityGridLoopParameters {
@@ -95,41 +88,40 @@ impl EvaluateLevelSet<'_> {
         let support_radius = self.kernel.compact_support_radius();
         let max_squared_distance = support_radius * support_radius * SUPPORT_SQ_ENLARGEMENT;
         let kernel = CubicSplineKernelFusedF32::new(support_radius);
-        // SAFETY: Guaranteed by the caller
-        let simd_kernel = unsafe { SupportKernel::<V>::new(&kernel) };
+        let simd_kernel = SupportKernel::new(simd, &kernel);
 
-        // Coordinates of the grid points per axis, followed by space for the last block of `squared_distances`
-        let coordinates = [0, 1, 2].map(|axis| {
-            let mut table = CachePaddedTable::new(points_per_dim[axis] + LANES);
-            for (index, x) in table.as_mut_slice().iter_mut().enumerate() {
+        // Along each axis, a particle can reach the two grid points of its cell and `cube_radius` more points on both
+        // sides (see `particle_influence_aabb`)
+        let max_influence_points = 2 * cube_radius as usize + 2;
+        // Tables of values per grid point along each axis, followed by space for one vector
+        let [len_x, len_y, len_z] = points_per_dim.map(|n| n + S::f32s::LEN);
+        let len_sq = max_influence_points + S::f32s::LEN;
+        let mut tables = CachePaddedTables::new([len_x, len_y, len_z, len_sq, len_sq, len_sq]);
+        // Coordinates of all grid points of the subdomain, and squared distances between the current particle and the
+        // grid points that it can reach
+        let [xs, ys, zs, dx_sq, dy_sq, dz_sq] = tables.as_mut_slices();
+        for (axis, table) in [&mut *xs, &mut *ys, &mut *zs].into_iter().enumerate() {
+            for (index, x) in table.iter_mut().enumerate() {
                 *x = points.coordinate(axis, index);
             }
-            table
-        });
-        let [xs, ys, zs] = coordinates.each_ref().map(|table| table.as_slice());
-        // Squared distances along the axes between the current particle and the grid points
-        let max_influence_points = 2 * cube_radius as usize + 2;
-        let [mut dx_sq, mut dy_sq, mut dz_sq] =
-            [(); 3].map(|_| CachePaddedTable::new(max_influence_points + LANES));
-        let [dx_sq, dy_sq, dz_sq] = [&mut dx_sq, &mut dy_sq, &mut dz_sq].map(|t| t.as_mut_slice());
+        }
 
         for (particle, density) in self.particles.iter().zip(self.particle_densities) {
             let (lower, upper) = particle_influence_aabb(particle, mc_grid, cube_radius);
             let [is, js, ks] = [0, 1, 2].map(|d| lower[d] as usize..upper[d] as usize);
 
-            squared_distances(particle.x, xs, is.clone(), dx_sq);
-            squared_distances(particle.y, ys, js.clone(), dy_sq);
-            squared_distances(particle.z, zs, ks.clone(), dz_sq);
+            squared_distances(simd, particle.x, xs, is.clone(), dx_sq);
+            squared_distances(simd, particle.y, ys, js.clone(), dy_sq);
+            squared_distances(simd, particle.z, zs, ks.clone(), dz_sq);
             // Overwrites values of previous particles with a larger range, see the module documentation
-            dz_sq[ks.len()..][..V::LANES].fill(f32::INFINITY);
+            dz_sq[ks.len()..][..S::f32s::LEN].fill(f32::INFINITY);
 
-            // SAFETY: Guaranteed by the caller
             let particle_kernel =
-                unsafe { ParticleKernel::new(kernel, simd_kernel, particle_rest_mass / density) };
+                ParticleKernel::new(simd, kernel, simd_kernel, particle_rest_mass / density);
             let [_, particle_y, particle_z] = points.position_in_cells(particle);
 
-            // The distances have to be read from the table: if they are computed in this loop, the compiler may search
-            // the next plane that is not skipped with speculative vector instructions, which is much slower with AVX2
+            // The distances have to be read from the table: if they are computed in this loop, the compiler searches
+            // the next plane that is not skipped with speculative vector instructions, which is 50% slower with AVX2
             for (i, &dx_sq) in is.zip(&*dx_sq) {
                 if dx_sq >= max_squared_distance {
                     continue;
@@ -158,25 +150,23 @@ impl EvaluateLevelSet<'_> {
 
 /// Computes the squared distances along an axis between the position and the grid points in the range
 ///
-/// Only blocks of [`LANES`] values are computed, so that the compiler vectorizes the loop without a remainder. The
-/// values behind the end of the range are unspecified.
+/// Only full vectors are computed, the values behind the end of the range are unspecified.
 #[inline(always)]
-fn squared_distances(
+fn squared_distances<S: SimdLevel>(
+    simd: S,
     position: f32,
     coordinates: &[f32],
     range: Range<usize>,
     squared_distances: &mut [f32],
 ) {
-    let num_blocks = range.len().div_ceil(LANES);
-    let (coordinates, _) = coordinates[range.start..].as_chunks::<LANES>();
-    let (squared_distances, _) = squared_distances.as_chunks_mut::<LANES>();
-    for (squared_distances, coordinates) in squared_distances[..num_blocks]
-        .iter_mut()
-        .zip(&coordinates[..num_blocks])
-    {
-        for (d, x) in squared_distances.iter_mut().zip(coordinates) {
-            *d = (position - x) * (position - x);
-        }
+    let len = range.len().next_multiple_of(S::f32s::LEN);
+    let coordinates = &coordinates[range.start..][..len];
+    let squared_distances = &mut squared_distances[..len];
+    let mut n = 0;
+    while n < len {
+        let distance = S::f32s::from_slice(simd, &coordinates[n..][..S::f32s::LEN]) - position;
+        (distance * distance).store_slice(&mut squared_distances[n..][..S::f32s::LEN]);
+        n += S::f32s::LEN;
     }
 }
 
@@ -191,33 +181,32 @@ fn points_in_range(position: f32, radius: f32, range: Range<usize>) -> Range<usi
 
 /// The fused kernel of a particle weighted with its volume
 #[derive(Copy, Clone)]
-struct ParticleKernel<V: SimdF32> {
+struct ParticleKernel<S: SimdLevel> {
+    simd: S,
     scalar_kernel: CubicSplineKernelFusedF32,
-    kernel: SupportKernel<V>,
+    kernel: SupportKernel<S::f32s>,
     /// Factors of the outer and inner term, see [`CubicSplineKernelFusedF32::coefficients`]
     coefficients: (f32, f32),
-    c_outer: V,
-    c_inner: V,
+    c_outer: S::f32s,
+    neg_c_inner: S::f32s,
 }
 
-impl<V: SimdF32> ParticleKernel<V> {
-    /// # Safety
-    /// The CPU has to support the instruction set extensions of the vector type.
+impl<S: SimdLevel> ParticleKernel<S> {
     #[inline(always)]
-    unsafe fn new(
+    fn new(
+        simd: S,
         scalar_kernel: CubicSplineKernelFusedF32,
-        kernel: SupportKernel<V>,
+        kernel: SupportKernel<S::f32s>,
         volume: f32,
     ) -> Self {
         let coefficients = scalar_kernel.coefficients(volume);
-        // SAFETY: Guaranteed by the caller
-        let [c_outer, c_inner] = unsafe { [V::splat(coefficients.0), V::splat(coefficients.1)] };
         Self {
+            simd,
             scalar_kernel,
             kernel,
             coefficients,
-            c_outer,
-            c_inner,
+            c_outer: S::f32s::splat(simd, coefficients.0),
+            neg_c_inner: S::f32s::splat(simd, -coefficients.1),
         }
     }
 
@@ -226,11 +215,15 @@ impl<V: SimdF32> ParticleKernel<V> {
     /// The inner term is only evaluated if `INNER` is set, it is zero from the
     /// [`outer_min_squared_distance`](CubicSplineKernelFusedF32::outer_min_squared_distance) on.
     #[inline(always)]
-    fn accumulate<const INNER: bool>(&self, values: V, squared_distances: V) -> V {
-        let (v, u) = self.kernel.terms(squared_distances);
-        let values = v.mul(v).mul(v).mul_add(self.c_outer, values);
+    fn accumulate<const INNER: bool>(
+        &self,
+        values: S::f32s,
+        squared_distances: S::f32s,
+    ) -> S::f32s {
+        let (v, u) = self.kernel.terms(self.simd, squared_distances);
+        let values = (v * v * v).mul_add_precise(self.c_outer, values);
         if INNER {
-            u.mul(u).mul(u).neg_mul_add(self.c_inner, values)
+            (u * u * u).mul_add_precise(self.neg_c_inner, values)
         } else {
             values
         }
@@ -264,29 +257,24 @@ struct PlaneRows<'a> {
 impl PlaneRows<'_> {
     /// Adds the contributions of the particle to all rows
     #[inline(always)]
-    fn add_contributions<V: SimdF32>(mut self, kernel: &ParticleKernel<V>) {
-        let num_vectors = self.row_len.div_ceil(V::LANES);
-        let padded_len = num_vectors * V::LANES;
-        assert!(padded_len <= self.dz_sq.len());
-
+    fn add_contributions<S: SimdLevel>(mut self, kernel: &ParticleKernel<S>) {
+        let num_vectors = self.row_len.div_ceil(S::f32s::LEN);
         let last_row = (self.dy_sq.len() - 1) * self.row_stride;
-        if last_row + padded_len > self.values.len() {
+        if last_row + num_vectors * S::f32s::LEN > self.values.len() {
             // At the end of the grid, there is no space for full vectors
             self.add_contributions_scalar(kernel);
             return;
         }
 
         for first in (0..num_vectors).step_by(MAX_VECTORS_PER_PASS) {
-            // SAFETY: The vectors of the last row are inside of the values (checked above) and therefore also those
-            // of all other rows. The computation does not overflow, because the rows are part of the grid, whose
-            // number of points fits into `usize`. The vectors are also inside of the squared distances (checked above).
+            // SAFETY: The vectors of the last row are inside of the values (checked above)
             unsafe {
                 match num_vectors - first {
-                    1 => self.add_contributions_to_columns::<V, 1>(first, kernel),
-                    2 => self.add_contributions_to_columns::<V, 2>(first, kernel),
-                    3 => self.add_contributions_to_columns::<V, 3>(first, kernel),
+                    1 => self.add_contributions_to_columns::<S, 1>(first, kernel),
+                    2 => self.add_contributions_to_columns::<S, 2>(first, kernel),
+                    3 => self.add_contributions_to_columns::<S, 3>(first, kernel),
                     _ => {
-                        self.add_contributions_to_columns::<V, MAX_VECTORS_PER_PASS>(first, kernel)
+                        self.add_contributions_to_columns::<S, MAX_VECTORS_PER_PASS>(first, kernel)
                     }
                 }
             }
@@ -296,40 +284,43 @@ impl PlaneRows<'_> {
     /// Adds the contributions of the particle to the `N` vectors starting with vector `first` in each row
     ///
     /// # Safety
-    /// The values of these vectors have to be inside of `self.values` for all rows and their squared distances
-    /// along z inside of `self.dz_sq`.
+    /// These vectors have to be inside of `self.values` for all rows (checking this for every row is noticeably slower).
     #[inline(always)]
-    unsafe fn add_contributions_to_columns<V: SimdF32, const N: usize>(
+    unsafe fn add_contributions_to_columns<S: SimdLevel, const N: usize>(
         &mut self,
         first: usize,
-        kernel: &ParticleKernel<V>,
+        kernel: &ParticleKernel<S>,
     ) {
-        let offset = first * V::LANES;
+        let offset = first * S::f32s::LEN;
         let outer_min_squared_distance = kernel.scalar_kernel.outer_min_squared_distance();
-        // SAFETY: The pointers are valid (guaranteed by the caller), the CPU supports the instruction set extensions
-        // (`kernel` contains vectors)
-        unsafe {
-            let first_row = self.values.as_mut_ptr();
-            let mut dz_sq = [V::splat(0.0); N];
-            for (n, dz_sq) in dz_sq.iter_mut().enumerate() {
-                *dz_sq = V::load(self.dz_sq.as_ptr().add(offset + n * V::LANES));
-            }
-            for (row, dy_sq) in self.dy_sq.iter().enumerate() {
-                let values = first_row.add(row * self.row_stride + offset);
-                let dxy_sq = self.dx_sq + dy_sq;
-                // All points of a row are at least as far away from the particle as the row itself
-                if dxy_sq >= outer_min_squared_distance {
-                    add_contributions_to_row::<V, N, false>(values, dxy_sq, &dz_sq, kernel);
-                } else {
-                    add_contributions_to_row::<V, N, true>(values, dxy_sq, &dz_sq, kernel);
-                }
+        let mut dz_sq = [S::f32s::splat(kernel.simd, 0.0); N];
+        let dz_sq_values = &self.dz_sq[offset..][..N * S::f32s::LEN];
+        for n in 0..N {
+            dz_sq[n] = S::f32s::from_slice(
+                kernel.simd,
+                &dz_sq_values[n * S::f32s::LEN..][..S::f32s::LEN],
+            );
+        }
+        let (all_values, row_stride) = (&mut *self.values, self.row_stride);
+        for (row, dy_sq) in self.dy_sq.iter().enumerate() {
+            let start = row * row_stride + offset;
+            debug_assert!(start + N * S::f32s::LEN <= all_values.len());
+            // SAFETY: The vectors of the last row are inside of the values (guaranteed by the caller) and therefore
+            // also those of all other rows. The computation does not overflow, because the rows are part of the grid.
+            let values = unsafe { all_values.get_unchecked_mut(start..start + N * S::f32s::LEN) };
+            let dxy_sq = self.dx_sq + dy_sq;
+            // All points of a row are at least as far away from the particle as the row itself
+            if dxy_sq >= outer_min_squared_distance {
+                add_contributions_to_row::<S, N, false>(values, dxy_sq, &dz_sq, kernel);
+            } else {
+                add_contributions_to_row::<S, N, true>(values, dxy_sq, &dz_sq, kernel);
             }
         }
     }
 
     /// Adds the contributions of the particle point by point (with identical results)
     #[inline(always)]
-    fn add_contributions_scalar<V: SimdF32>(&mut self, kernel: &ParticleKernel<V>) {
+    fn add_contributions_scalar<S: SimdLevel>(&mut self, kernel: &ParticleKernel<S>) {
         for (row, dy_sq) in self.values.chunks_mut(self.row_stride).zip(self.dy_sq) {
             for (value, dz_sq) in row[..self.row_len].iter_mut().zip(self.dz_sq) {
                 *value = kernel.accumulate_scalar(*value, self.dx_sq + dy_sq + dz_sq);
@@ -339,62 +330,63 @@ impl PlaneRows<'_> {
 }
 
 /// Adds the contributions of the particle to `N` consecutive vectors of a row, see [`ParticleKernel::accumulate`]
-///
-/// # Safety
-/// The values of the vectors have to be valid for reads and writes.
 #[inline(always)]
-unsafe fn add_contributions_to_row<V: SimdF32, const N: usize, const INNER: bool>(
-    values: *mut f32,
+fn add_contributions_to_row<S: SimdLevel, const N: usize, const INNER: bool>(
+    values: &mut [f32],
     dxy_sq: f32,
-    dz_sq: &[V; N],
-    kernel: &ParticleKernel<V>,
+    dz_sq: &[S::f32s; N],
+    kernel: &ParticleKernel<S>,
 ) {
-    // SAFETY: The pointers are valid (guaranteed by the caller), the CPU supports the instruction set extensions
-    // (`kernel` contains vectors)
-    unsafe {
-        let dxy_sq = V::splat(dxy_sq);
-        for (n, &dz_sq) in dz_sq.iter().enumerate() {
-            let values = values.add(n * V::LANES);
-            kernel
-                .accumulate::<INNER>(V::load(values), dxy_sq.add(dz_sq))
-                .store(values);
-        }
+    for n in 0..N {
+        let values = &mut values[n * S::f32s::LEN..][..S::f32s::LEN];
+        kernel
+            .accumulate::<INNER>(S::f32s::from_slice(kernel.simd, values), dz_sq[n] + dxy_sq)
+            .store_slice(values);
     }
 }
 
-/// Table of `f32` values that occupies whole blocks of 128 bytes (two cache lines on x86, one on Apple Silicon)
+/// Several tables of `f32` values that occupy whole blocks of 128 bytes (two cache lines on x86, one on Apple Silicon)
 ///
 /// The level-set evaluation writes and reads small per-subdomain tables in its innermost loops. As ordinary
 /// heap allocations, these tables could share cache lines with data that other threads write (false sharing),
 /// which noticeably slows down the loops of all threads depending on the state of the heap. Tables that start at a
 /// 128-byte boundary and fill whole blocks of 128 bytes have their cache lines to themselves (128 bytes also
 /// covers the adjacent-line prefetching of x86).
-struct CachePaddedTable {
+///
+/// All tables share one allocation, because separate allocations take a considerable part of the time for subdomains
+/// with only a few particles.
+struct CachePaddedTables<const N: usize> {
     blocks: Vec<CacheBlock>,
-    len: usize,
+    /// Number of values per table
+    lens: [usize; N],
 }
+
+/// Number of `f32` values in a block of 128 bytes
+const CACHE_BLOCK_LEN: usize = 32;
 
 /// One block of 128 bytes of `f32` values
 #[derive(Clone, Copy, bytemuck_derive::Pod, bytemuck_derive::Zeroable)]
 #[repr(C, align(128))]
-struct CacheBlock([f32; 32]);
+struct CacheBlock([f32; CACHE_BLOCK_LEN]);
 
-impl CachePaddedTable {
-    /// Allocates a table of `len` zeros
-    fn new(len: usize) -> Self {
+impl<const N: usize> CachePaddedTables<N> {
+    /// Allocates tables of zeros with the given numbers of values
+    fn new(lens: [usize; N]) -> Self {
+        let num_blocks = lens.iter().map(|len| len.div_ceil(CACHE_BLOCK_LEN)).sum();
         Self {
-            blocks: vec![CacheBlock([0.0; 32]); len.div_ceil(32)],
-            len,
+            blocks: vec![CacheBlock([0.0; CACHE_BLOCK_LEN]); num_blocks],
+            lens,
         }
     }
 
-    /// Returns the values of the table
-    fn as_slice(&self) -> &[f32] {
-        &bytemuck::cast_slice(&self.blocks)[..self.len]
-    }
-
-    /// Returns the values of the table
-    fn as_mut_slice(&mut self) -> &mut [f32] {
-        &mut bytemuck::cast_slice_mut(&mut self.blocks)[..self.len]
+    /// Returns the values of all tables
+    fn as_mut_slices(&mut self) -> [&mut [f32]; N] {
+        let mut remaining = self.blocks.as_mut_slice();
+        self.lens.map(|len| {
+            let blocks = remaining
+                .split_off_mut(..len.div_ceil(CACHE_BLOCK_LEN))
+                .expect("the blocks of all tables were allocated");
+            &mut bytemuck::cast_slice_mut(blocks)[..len]
+        })
     }
 }
