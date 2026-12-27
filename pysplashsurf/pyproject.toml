@@ -2,6 +2,10 @@
 requires = ["maturin>=1,<2"]
 build-backend = "maturin"
 
+[tool.maturin]
+# The docs are located inside the package folder but are not needed by users of the wheels
+exclude = [{ path = "pysplashsurf/docs/**/*", format = "wheel" }]
+
 [project]
 name = "pysplashsurf"
 version = "0.15.0.0"
