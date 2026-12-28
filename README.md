@@ -279,8 +279,8 @@ For now, it is therefore recommended to not parallelize over multiple files if t
 
 Legacy VTK files with the "`.vtk`" extension are loaded using [`vtkio`](https://crates.io/crates/vtkio). 
 The VTK file is loaded as a big endian binary file and has to contain an "Unstructured Grid" with either `f32` or `f64` vertex coordinates. 
-Any other data or attributes are ignored except for those attributes that were specified with the ` --interpolate-attributes` command line argument. 
-Currently supported attribute data types are scalar integers, floats, and three-component float vectors.
+Any other data or attributes are ignored except for those attributes that were specified with the `-a`/`--interpolate_attribute` command line argument. 
+Supported are floating point scalars and vectors with three components, integer attributes cannot be interpolated.
 Only the first "Unstructured Grid" is loaded, other entities are ignored.
 
 Not that currently only the "pure" v4.2 legacy format is supported as documented on [here](https://kitware.github.io/vtk-examples/site/VTKFileFormats/#simple-legacy-formats).
@@ -391,7 +391,7 @@ Interpolation & normals:
       --output-raw-normals=<off|on>
           Enable writing raw normals without smoothing to the output mesh if normal smoothing is enabled [default: off] [possible values: off, on]
   -a, --interpolate_attribute <ATTRIBUTE_NAME>
-          Interpolate a point attribute field with the given name from the input file to the reconstructed surface. Currently, this is only supported for BGEO, VTK and VTU input files. Specify the argument multiple times for each attribute that should be interpolated
+          Interpolate a point attribute field with the given name from the input file to the reconstructed surface. Currently, this is only supported for BGEO, VTK and VTU input files and for floating point scalars and vectors with three components. Specify the argument multiple times for each attribute that should be interpolated
 
 Mesh decimation and cleanup:
       --mesh-cleanup=<off|on>

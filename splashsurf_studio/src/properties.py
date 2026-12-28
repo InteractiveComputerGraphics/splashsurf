@@ -1,7 +1,7 @@
 # pyright: reportInvalidTypeForm=false
 import bpy
 
-from .handlers import property_callback, update_callback, update_copy_transforms_constraints
+from .handlers import property_callback, attribute_callback, update_callback, get_selected_data_obj_index, set_selected_data_obj_index, get_entry_match_transforms, set_entry_match_transforms, get_all_match_transforms, set_all_match_transforms
 
 class SPSF_Error_Message_Properties(bpy.types.PropertyGroup):
     obj: bpy.props.StringProperty(
@@ -25,7 +25,8 @@ class SPSF_Attribute_Properties(bpy.types.PropertyGroup):
 
     interpolate: bpy.props.BoolProperty(
         name="Interpolate",
-        default=False
+        default=False,
+        update=attribute_callback
     )
     
 class SPSF_Data_Obj_Properties(bpy.types.PropertyGroup):
@@ -46,7 +47,26 @@ class SPSF_Data_Obj_Properties(bpy.types.PropertyGroup):
         description="Pointer to the generated surface object",
         type=bpy.types.Object
     )
-    
+
+    # The mesh of the surface for uncached frames while the surface shows a cached mesh
+    uncached_mesh: bpy.props.PointerProperty(
+        type=bpy.types.Mesh,
+        options={'HIDDEN'},
+    )
+
+    match_transforms: bpy.props.BoolProperty(
+        name="Match Transforms",
+        description="Constrain the transform of the reconstructed surface to the transform of the input data object. The surface's own transform is applied on top, relative to the input (like for a child of the input)",
+        get=get_entry_match_transforms,
+        set=set_entry_match_transforms,
+    )
+
+    # Stored setting for surfaces that are (re)created; for an existing surface its constraint is the actual state
+    match_transforms_value: bpy.props.BoolProperty(
+        default=True,
+        options={'HIDDEN'},
+    )
+
 class SPSF_Frame_Properties(bpy.types.PropertyGroup):
     frame: bpy.props.IntProperty(
         name="Frame",
@@ -61,7 +81,15 @@ class SPSF_Scene_Properties(bpy.types.PropertyGroup):
     
     selected_data_obj_index: bpy.props.IntProperty(
         name="Selected Data Object Index",
-        default=0
+        description="The registered object of the active object (its input or its surface); selecting an entry makes its input the active object",
+        get=get_selected_data_obj_index,
+        set=set_selected_data_obj_index,
+    )
+    
+    # The selected entry if its input cannot be the active object (e.g. because it was deleted)
+    unavailable_data_obj_index: bpy.props.IntProperty(
+        default=-1,
+        options={'HIDDEN'},
     )
     
     rendering: bpy.props.BoolProperty(
@@ -120,11 +148,17 @@ class SPSF_Scene_Properties(bpy.types.PropertyGroup):
         default=True
     )
     
+    # Setting of version 1.1.0, only used to read older files (see `migrate_match_transforms`)
     match_transforms: bpy.props.BoolProperty(
-        name="Match Transforms",
-        description="Add constraints to match the transform of each reconstructed surface mesh to the transform of its input data object",
         default=True,
-        update=update_copy_transforms_constraints,
+        options={'HIDDEN'},
+    )
+    
+    match_all_transforms: bpy.props.BoolProperty(
+        name="Match Transforms of All",
+        description="Match the transform of the reconstructed surface to the transform of its input data object for all registered objects (on if it is on for all of them)",
+        get=get_all_match_transforms,
+        set=set_all_match_transforms,
     )
 
 class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
@@ -149,7 +183,7 @@ class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
     
     particle_radius: bpy.props.FloatProperty(
         name="Particle Radius",
-        description="Radius of the particles used in the reconstruction",
+        description="Radius of the particles in the units of the input object, should match the simulation",
         default=0.025,
         step=1,
         precision=3,
@@ -167,7 +201,7 @@ class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
     
     cube_size: bpy.props.FloatProperty(
         name="Cube Size",
-        description="Size of a grid cell for the reconstruction",
+        description="Size of a grid cell in multiples of the particle radius (smaller values give a finer surface and take longer)",
         default=0.5,
         min=0.0,
         update=property_callback
@@ -175,7 +209,7 @@ class SPSF_Reconstruction_Properties(bpy.types.PropertyGroup):
     
     smoothing_length: bpy.props.FloatProperty(
         name="Smoothing Length",
-        description="Smoothing length for the reconstruction",
+        description="Smoothing length of the SPH kernel in multiples of the particle radius",
         default=2.0,
         min=0.0,
         update=property_callback

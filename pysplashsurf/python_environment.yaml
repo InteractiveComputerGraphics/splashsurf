@@ -18,6 +18,7 @@ dependencies:
   - scipy=1.18.1
   - pytest=9.2.0
   - pytest-md=0.2.0
+  - pillow=12.3.0  # image comparison of the splashsurf_studio test scenes
 
   - sphinx=9.2.0
   - sphinx-autodoc-typehints==3.17.13

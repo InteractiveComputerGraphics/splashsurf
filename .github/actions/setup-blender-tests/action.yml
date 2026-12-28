@@ -1,0 +1,59 @@
+name: Set up the tests of the Blender add-on
+description: Installs Blender, the Sequence Loader extension and everything else that the tests in splashsurf_studio/tests need
+
+inputs:
+  blender-version:
+    description: Version of Blender, needs a checksum in this action
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - name: Install Python packages
+      shell: bash
+      run: python -m pip install "pytest>=9" numpy pillow
+    # The runners have no GPU: Eevee renders with the software renderer of Mesa (llvmpipe)
+    - name: Install libraries for Blender
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libegl1 libgl1 libegl-mesa0 libgl1-mesa-dri libglx-mesa0 \
+          libice6 libsm6 libxfixes3 libxi6 libxkbcommon0 libxrender1 libxxf86vm1
+    # Not cached, as Blender (about 400 MB per version) would displace the caches of the Rust builds
+    - name: Download Blender and the Sequence Loader
+      shell: bash
+      env:
+        BLENDER_VERSION: ${{ inputs.blender-version }}
+        SEQUENCE_LOADER_VERSION: 0.5.0
+        # Checksums of Blender: https://download.blender.org/release/Blender<major>.<minor>/blender-<version>.sha256
+        CHECKSUMS: |
+          1109ac2261edee8d1074283ddefc6f150a7590e1d6c73ac00144ce64cc81ffad  blender-4.5.18-linux-x64.tar.xz
+          32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe  blender-5.3.1-linux-x64.tar.xz
+          953b4915fa1888e8c33adebda4d798a68aa5d7915612f16bdaa9252f4ea6f250  sequence_loader-0.5.0.zip
+      run: |
+        BLENDER_ARCHIVE="blender-$BLENDER_VERSION-linux-x64.tar.xz"
+        LOADER_ARCHIVE="sequence_loader-$SEQUENCE_LOADER_VERSION.zip"
+        cd "$RUNNER_TEMP"
+        # The server of Blender sometimes refuses the runners (403), so mirrors are used as fallback
+        for server in https://download.blender.org https://mirrors.dotsrc.org/blender https://mirror.clarkson.edu/blender; do
+          if curl -fsSLO --retry 3 --connect-timeout 30 "$server/release/Blender${BLENDER_VERSION%.*}/$BLENDER_ARCHIVE"; then
+            break
+          fi
+          echo "::warning::Download from $server failed"
+        done
+        curl -fsSLO --retry 3 "https://github.com/InteractiveComputerGraphics/blender-sequence-loader/releases/download/v$SEQUENCE_LOADER_VERSION/$LOADER_ARCHIVE"
+        for file in "$BLENDER_ARCHIVE" "$LOADER_ARCHIVE"; do
+          # Fails if there is no checksum for the file
+          grep -F "  $file" <<< "$CHECKSUMS" | sha256sum --check
+        done
+        mkdir blender sequence_loader
+        tar -xf "$BLENDER_ARCHIVE" -C blender --strip-components=1
+        unzip -q "$LOADER_ARCHIVE" -d sequence_loader
+        rm "$BLENDER_ARCHIVE" "$LOADER_ARCHIVE"
+        echo "BLENDER=$RUNNER_TEMP/blender/blender" >> "$GITHUB_ENV"
+        echo "SEQUENCE_LOADER_DIR=$RUNNER_TEMP/sequence_loader" >> "$GITHUB_ENV"
+        ./blender/blender --version

@@ -1,0 +1,56 @@
+name: Blender add-on
+
+# Not a required check in the branch rules of main, as GitHub waits forever for required workflows that are skipped by a path filter
+on:
+  push:
+    branches: [ main ]
+    paths: &paths
+      - 'splashsurf_studio/**'
+      - 'data/**'
+      - '.github/workflows/blender_addon.yml'
+      - '.github/actions/setup-blender-tests/**'
+  pull_request:
+    branches: [ main ]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Test scenes and packages (Blender ${{ matrix.blender }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported version (blender_version_min in the manifest of the add-on) and the latest one
+        include:
+          - blender: '4.5.18'
+            upload-packages: true
+          - blender: '5.3.1'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Blender and the test environment
+        uses: ./.github/actions/setup-blender-tests
+        with:
+          blender-version: ${{ matrix.blender }}
+      # The comparisons with the reference results are skipped, as these are not part of the repository
+      - name: Run test scenes and check packages
+        run: python -m pytest -ra
+        working-directory: splashsurf_studio/tests
+      - name: Upload renders and logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-blender-${{ matrix.blender }}
+          path: splashsurf_studio/tests/out/results
+          if-no-files-found: warn
+      - name: Upload packages for the extension page
+        if: ${{ matrix.upload-packages }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: splashsurf-studio-packages
+          path: splashsurf_studio/tests/out/release_packages
+          if-no-files-found: error
