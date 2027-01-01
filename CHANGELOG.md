@@ -2,6 +2,10 @@
 
 The following changes are present in the `main` branch of the repository and are not yet part of a release:
 
+ - N/A
+
+## Version 0.16.0
+
 ### Headliners
 
  - About twice as fast again, with about half the peak memory: the "canyon" scene (13.4M particles) with the recommended post-processing is 1.8x faster on an Apple M5 Pro (1.81 s to 0.99 s, see [BENCHMARKS](BENCHMARKS.md)) and 2.1x faster on an AMD Ryzen 9 5950X (4.04 s to 1.93 s), the plain reconstruction is 2.1–2.3x faster. The peak memory drops from 6.4 GB to 2.8 GB on the M5 Pro
@@ -60,6 +64,8 @@ Output:
 ### Other changes
 
  - Lib: The SIMD code of the level-set evaluation, the densities and the interpolation uses the new dependency [`fearless_simd`](https://github.com/linebender/fearless_simd), which avoids most of the `unsafe` code. On x86 it requires all extensions of the x86-64-v3 level, which every CPU with AVX2 and FMA should support (virtual machines may hide some of them)
+ - All: Update itertools to 0.16 and walkdir to 3
+ - Py: The wheels no longer contain the sources of the documentation
 
 ## Version 0.15.0
 

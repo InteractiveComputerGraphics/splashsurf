@@ -21,5 +21,5 @@ abstract: >-
   Splashsurf is a surface reconstruction tool and framework
   for reconstructing surfaces from particle data.
 license: MIT
-version: 0.15.0
-date-released: '2026-12-06'
+version: 0.16.0
+date-released: '2027-01-01'

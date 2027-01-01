@@ -15,7 +15,7 @@ Notes:
  - Each entry shows the run closest to the median total time out of 10 runs. The entries were measured in sessions that ran the binaries of all commits interleaved (alternating order per round). The Mac is about 10% faster during the first minutes of sustained load, so new measurements should start after a few minutes of warm-up runs. Timings of different machines are not comparable, so new entries should be measured on the same machine as the previous ones whenever possible (and old versions can be re-measured for a new machine).
  - To add a new entry, follow the corresponding step in the [release checklist](RELEASE_CHECKLIST.md).
 
-## Unreleased (SIMD code based on `fearless_simd`)
+## v0.16.0
 
 Measured on 2027-01-01 on an Apple M5 Pro (18 cores, macOS 27.3.1, rustc 1.101.0) at commit "Merge pull request #248 from InteractiveComputerGraphics/blender-addon-update".
 Total: **0.99 s** (median of 10 runs, range 0.97 s to 1.00 s).
@@ -133,7 +133,7 @@ The peak memory on the M5 Pro is 2.8 GB instead of 6.4 GB with v0.15.0 (plain: 1
 
 </details>
 
-## Unreleased (SIMD densities and interpolation, mesh cleanup in blocks)
+## v0.16.0 development (SIMD densities and interpolation, mesh cleanup in blocks)
 
 Measured on 2026-12-22 on an Apple M5 Pro (18 cores, macOS 27.2) at commit "Only visit rows of the level-set grid that are reached by particles".
 Total: **1.07 s** (median of 10 runs, range 1.07 s to 1.08 s).
@@ -261,7 +261,7 @@ The mesh cleanup and the smoothing in tiles gain more on the Ryzen, where both s
 
 </details>
 
-## Unreleased (streaming VTK writer, reuse of subdomain memory)
+## v0.16.0 development (streaming VTK writer, reuse of subdomain memory)
 
 Measured on 2026-12-19 on an Apple M5 Pro (18 cores, macOS 27.2) at commit "Compute the triangle normals of vertex normals on the fly".
 Total: **1.45 s** (median of 10 runs, range 1.43 s to 1.46 s).
@@ -398,7 +398,7 @@ The level-set loops only affect their own architecture (NEON on the Mac, AVX2 on
 
 </details>
 
-## Unreleased (faster level-set evaluation, triangulation and VTK writing)
+## v0.16.0 development (faster level-set evaluation, triangulation and VTK writing)
 
 Measured on 2026-12-19 on an Apple M5 Pro (18 cores, macOS 27.2) at commit "Port the fused per-plane level-set loop to AVX2".
 Total: **1.53 s** (median of 10 runs, range 1.51 s to 1.56 s).
