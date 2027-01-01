@@ -86,7 +86,8 @@ The motion of the surface object (e.g. keyframes of the input) is blurred like f
 
 ## Version History
 
- - **Unreleased**:
+ - **Version 1.2.0**:
+   - Update to `pySplashsurf 0.16.0.0`: about twice as fast reconstruction and post-processing with about half the peak memory for large scenes, much faster for spray with many isolated particles. The surfaces differ slightly from the previous version
    - New: point clouds and points from Geometry Nodes as input, with a choice between mesh vertices and points
    - New: motion blur of the fluid in Cycles from the particle velocities ("Motion Blur" panel)
    - New: interpolation of color attributes
