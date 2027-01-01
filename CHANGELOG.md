@@ -2,6 +2,13 @@
 
 The following changes are present in the `main` branch of the repository and are not yet part of a release:
 
+### Headliners
+
+ - About twice as fast again, with about half the peak memory: the "canyon" scene (13.4M particles) with the recommended post-processing is 1.8x faster on an Apple M5 Pro (1.81 s to 0.99 s, see [BENCHMARKS](BENCHMARKS.md)) and 2.1x faster on an AMD Ryzen 9 5950X (4.04 s to 1.93 s), the plain reconstruction is 2.1–2.3x faster. The peak memory drops from 6.4 GB to 2.8 GB on the M5 Pro
+ - Much faster reconstruction of spray and other scenes with many isolated particles: 200 thousand isolated particles are 20x faster on the Ryzen (11.1 s to 0.56 s) and 5.3x faster on the M5 Pro (1.34 s to 0.25 s)
+ - Identical results across platforms: in single precision, the deterministic subdomain-grid reconstruction now gives the same mesh on x86 (with AVX2 and FMA) and aarch64. The meshes differ slightly from version 0.15.0 (see below)
+ - Blender add-on: point clouds as input, motion blur of the fluid in Cycles, interpolation of color attributes and up to 19x faster transfer of large surfaces into Blender
+
 ### New features
 
  - Lib: Add `postprocessing::LaplacianSmoother` to smooth several quantities of the same mesh (e.g. vertex positions and normals) faster than with separate function calls
@@ -18,13 +25,13 @@ The following changes are present in the `main` branch of the repository and are
 
 ### Performance
 
- - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 1.07 s instead of 1.81 s on an Apple M5 Pro (−41%) and 1.94 s instead of 3.95 s on an AMD Ryzen 9 5950X (−51%). The plain reconstruction takes 0.64 s instead of 1.27 s (−50%) and 0.94 s instead of 2.02 s (−53%). See [BENCHMARKS](BENCHMARKS.md) for the effect of the individual changes
+ - All: The canyon scene (13.4M particles, `-c=0.75`) with the recommended post-processing takes 0.99 s instead of 1.81 s on an Apple M5 Pro (−45%) and 1.93 s instead of 4.04 s on an AMD Ryzen 9 5950X (−52%). The plain reconstruction takes 0.61 s instead of 1.25 s (−52%) and 0.93 s instead of 2.10 s (−56%). See [BENCHMARKS](BENCHMARKS.md) for the effect of the individual changes
  - All: Lower peak memory: on the M5 Pro, 2.8 GB instead of 6.4 GB for the canyon scene with post-processing and 1.8 GB instead of 3.5 GB without
 
 Surface reconstruction (subdomain grid):
  - Lib: Faster level-set evaluation with a branch-free SIMD kernel, shared by NEON and AVX2 (50% less time on the M5 Pro, 52% less on the Ryzen)
  - Lib: Faster particle densities with SIMD, evaluated directly over the common neighbor candidates of all particles in a grid cell instead of building neighborhood lists (45% and 59% less time)
- - Lib: Much faster reconstruction of scenes with many almost empty subdomains (e.g. spray), as only the parts of the level-set grid that are reached by particles are processed. 200 thousand isolated particles take 0.23 s instead of 0.63 s on the M5 Pro and 0.58 s instead of 9.5 s on the Ryzen
+ - Lib: Much faster reconstruction of scenes with many almost empty subdomains (e.g. spray), as only the parts of the level-set grid that are reached by particles are processed. 200 thousand isolated particles take 0.25 s instead of 1.34 s on the M5 Pro and 0.56 s instead of 11.1 s on the Ryzen
  - Lib: About 1.6–1.8x faster reconstruction in double precision
  - Lib: Faster triangulation that finds the cells crossing the surface with bit masks (about a third less time)
  - Lib: The subdomains reuse their memory, write their densities without a lock and are stitched together in parallel directly in the final mesh
